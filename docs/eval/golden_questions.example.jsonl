@@ -1,0 +1,10 @@
+# Golden questions for `qa_kb.py eval`. One JSON object per line; lines starting with # are skipped.
+# Replace these examples with real questions about your project. Aim for 200+, with 25-30% unanswerable.
+# gold for code: {"path": ..., "line_start": ..., "line_end": ...}   gold for documents: {"source_id": ..., "page_start": ..., "page_end": ...}
+# Unanswerable categories worth covering: nothing_found, near_miss (related text exists but lacks the answer), out_of_date (true only at an older commit or BRD version).
+{"id": "code-001", "question": "Where is a payment charge created?", "category": "code", "gold": [{"path": "src/services/payment.py", "line_start": 20, "line_end": 95}]}
+{"id": "code-002", "question": "Login ka token kahan verify hota hai?", "category": "code_hinglish", "gold": [{"path": "src/auth/service.py", "line_start": 10, "line_end": 48}]}
+{"id": "brd-001", "question": "What is the refund window?", "category": "brd", "gold": [{"source_id": "src_brd_ab12cd34ef56", "page_start": 12, "page_end": 13}]}
+{"id": "count-001", "question": "How many functional requirements does the BRD define?", "category": "count"}
+{"id": "none-001", "question": "Which GraphQL resolvers does the project expose?", "answerable": false, "category": "near_miss"}
+{"id": "none-002", "question": "What is the on-call escalation policy?", "answerable": false, "category": "nothing_found"}

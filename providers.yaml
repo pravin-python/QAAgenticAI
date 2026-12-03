@@ -1,0 +1,84 @@
+# Dynamic Multi-Provider Configuration for QAAgenticAI
+# Add any OpenAI-compatible provider (NVIDIA NIM, OpenAI, Ollama, OpenRouter, vLLM)
+# or native Gemini without modifying application code.
+
+defaults:
+  llm_provider: nvidia
+  embed_provider: nvidia
+  rerank_provider: nvidia
+
+providers:
+  nvidia:
+    kind: openai_compatible
+    api_base: https://integrate.api.nvidia.com/v1
+    api_key_env: NVIDIA_API_KEY
+    llm:
+      default_model: meta/llama-3.3-70b-instruct
+      models:
+        - nvidia/nemotron-3.5-super-vl-120b-a12b
+        - meta/llama-3.3-70b-instruct
+        - qwen/qwen2.5-coder-32b-instruct
+        - nvidia/llama-3.3-nemotron-super-49b-v1
+        - deepseek-ai/deepseek-r1
+      temperature: 0.1
+      max_tokens: 4096
+    embeddings:
+      default_model: nvidia/nemotron-3.5-embed-1b
+      dimensions: 2048
+      input_type_supported: true
+      truncate: END
+    reranker:
+      default_model: nvidia/nemotron-3.5-rerank-1b
+      endpoint: https://ai.api.nvidia.com/v1/retrieval/nvidia/nemotron-3.5-rerank-1b/reranking
+
+  gemini:
+    kind: google_gemini
+    api_key_env: GEMINI_API_KEY
+    llm:
+      default_model: gemini-2.5-flash
+      models:
+        - gemini-2.5-flash
+        - gemini-2.5-pro
+      temperature: 0.1
+      max_tokens: 4096
+    embeddings:
+      default_model: gemini-embedding-001
+      dimensions: 1024
+    reranker:
+      default_model: null
+
+  openai:
+    kind: openai_compatible
+    api_base: https://api.openai.com/v1
+    api_key_env: OPENAI_API_KEY
+    llm:
+      default_model: gpt-4.1-mini
+      models:
+        - gpt-4.1-mini
+        - gpt-4.1
+        - gpt-4o
+      temperature: 0.1
+      max_tokens: 4096
+    embeddings:
+      default_model: text-embedding-3-small
+      dimensions: 1024
+    reranker:
+      default_model: null
+
+  ollama:
+    kind: openai_compatible
+    api_base: http://localhost:11434/v1
+    api_key_env: OLLAMA_API_KEY
+    api_key_optional: true
+    llm:
+      default_model: qwen2.5-coder:14b
+      models:
+        - qwen2.5-coder:14b
+        - llama3.1:8b
+      temperature: 0.1
+      max_tokens: 4096
+    embeddings:
+      default_model: nomic-embed-text
+      dimensions: 768
+    reranker:
+      default_model: null

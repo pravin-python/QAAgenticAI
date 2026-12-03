@@ -1,0 +1,222 @@
+from __future__ import annotations
+
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from src.config import AppSettings, get_settings
+from src.ingestion.wiki_compiler import WikiCompiler, _git_commit_wiki
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_-]+", "_", text.strip()).strip("_").lower() or "general"
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def record_task(
+    project_id: str,
+    task_id: str,
+    title: str,
+    status: str = "planned",
+    req_ids: Optional[List[str]] = None,
+    commit_sha: Optional[str] = None,
+    test_result: Optional[str] = None,
+    notes: str = "",
+    settings: Optional[AppSettings] = None,
+) -> Dict[str, Any]:
+    """
+    Workflow 3 Event 1/3A: Deterministically record/update an engineering or QA task
+    under `tasks/TASK-*.md`, linked to `REQ-*` IDs, commit SHA, and test results.
+    """
+    settings = settings or get_settings()
+    wiki_dir = settings.wiki_dir / project_id
+    compiler = WikiCompiler(wiki_dir)
+    compiler.ensure_schema()
+    compiler.ensure_living_memory_scaffolds()
+
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", task_id.strip()).upper()
+    rel_path = f"tasks/{safe_id}.md"
+    reqs = [r.strip() for r in (req_ids or []) if r.strip()]
+    req_yaml = "[" + ", ".join(reqs) + "]"
+
+    content = f"""---
+id: {safe_id}
+project_id: {project_id}
+type: task
+status: {status}
+requirements: {req_yaml}
+commit: {commit_sha or 'unlinked'}
+updated_at: {_utc_now()}
+---
+
+# {safe_id}: {title}
+
+- **Status:** `{status}`
+- **Linked Requirements:** {', '.join(f'`{r}`' for r in reqs) if reqs else 'None'}
+- **Commit / PR:** `{commit_sha or 'N/A'}`
+- **QA Test Result:** `{test_result or 'pending'}`
+
+## Notes
+{notes.strip() or 'No additional notes recorded.'}
+"""
+    compiler._write_file(rel_path, content)
+    compiler.append_log(f"Recorded task `{safe_id}` (`{status}`) -> `{rel_path}`")
+    wiki_commit = _git_commit_wiki(wiki_dir, f"Record task {safe_id} ({status})")
+    return {
+        "project_id": project_id,
+        "task_id": safe_id,
+        "status": status,
+        "wiki_file": rel_path,
+        "wiki_commit": wiki_commit,
+    }
+
+
+def record_lesson(
+    project_id: str,
+    module_slug: str,
+    symptom: str,
+    root_cause: str,
+    fix: str,
+    evidence_span: str = "",
+    settings: Optional[AppSettings] = None,
+) -> Dict[str, Any]:
+    """
+    Workflow 3 Event 3B: Deterministically record a scoped QA root-cause & fix learning
+    in `lessons/<module>.md` with a confirmation counter.
+    Strictly NEVER modifies `PROJECT_OVERVIEW.md` (Rule 3).
+    """
+    settings = settings or get_settings()
+    wiki_dir = settings.wiki_dir / project_id
+    compiler = WikiCompiler(wiki_dir)
+    compiler.ensure_schema()
+    compiler.ensure_living_memory_scaffolds()
+
+    safe_mod = _slug(module_slug)
+    rel_path = f"lessons/{safe_mod}.md"
+    full_path = wiki_dir / rel_path
+    now = _utc_now()
+
+    if full_path.exists():
+        existing = full_path.read_text(encoding="utf-8", errors="replace")
+        # If same root_cause already recorded, increment confirmation_count instead of duplicating
+        norm_rc = root_cause.strip().lower()
+        if norm_rc and norm_rc in existing.lower():
+            m = re.search(r"confirmation_count:\s*(\d+)", existing)
+            new_count = (int(m.group(1)) + 1) if m else 2
+            updated = (
+                re.sub(r"confirmation_count:\s*\d+", f"confirmation_count: {new_count}", existing, count=1)
+                if m
+                else existing
+            )
+            updated += f"\n- Confirmed again on `{now}` (evidence: `{evidence_span or 'n/a'}`).\n"
+            compiler._write_file(rel_path, updated)
+            compiler.append_log(f"Confirmed lesson in `{rel_path}` (count={new_count})")
+            wiki_commit = _git_commit_wiki(wiki_dir, f"Confirm lesson for {safe_mod} (count={new_count})")
+            return {
+                "project_id": project_id,
+                "module": safe_mod,
+                "wiki_file": rel_path,
+                "confirmation_count": new_count,
+                "wiki_commit": wiki_commit,
+            }
+        entry = (
+            f"\n## Lesson ({now})\n"
+            f"- **Symptom:** {symptom.strip()}\n"
+            f"- **Root Cause:** {root_cause.strip()}\n"
+            f"- **Fix:** {fix.strip()}\n"
+            f"- **Evidence:** `{evidence_span or 'n/a'}`\n"
+        )
+        m = re.search(r"confirmation_count:\s*(\d+)", existing)
+        count = int(m.group(1)) if m else 1
+        compiler._write_file(rel_path, existing.rstrip() + "\n" + entry)
+        compiler.append_log(f"Appended QA lesson to `{rel_path}`")
+        wiki_commit = _git_commit_wiki(wiki_dir, f"Append QA lesson for {safe_mod}")
+        return {
+            "project_id": project_id,
+            "module": safe_mod,
+            "wiki_file": rel_path,
+            "confirmation_count": count,
+            "wiki_commit": wiki_commit,
+        }
+
+    content = f"""---
+id: lesson-{safe_mod}
+project_id: {project_id}
+type: lesson
+module: {safe_mod}
+confirmation_count: 1
+updated_at: {now}
+---
+
+# QA Lessons Learned — `{safe_mod}`
+
+## Lesson ({now})
+- **Symptom:** {symptom.strip()}
+- **Root Cause:** {root_cause.strip()}
+- **Fix:** {fix.strip()}
+- **Evidence:** `{evidence_span or 'n/a'}`
+"""
+    compiler._write_file(rel_path, content)
+    compiler.append_log(f"Created scoped QA lesson `{rel_path}`")
+    wiki_commit = _git_commit_wiki(wiki_dir, f"Create QA lesson for {safe_mod}")
+    return {
+        "project_id": project_id,
+        "module": safe_mod,
+        "wiki_file": rel_path,
+        "confirmation_count": 1,
+        "wiki_commit": wiki_commit,
+    }
+
+
+def record_decision(
+    project_id: str,
+    adr_id: str,
+    title: str,
+    context: str,
+    decision: str,
+    consequences: str = "",
+    status: str = "accepted",
+    settings: Optional[AppSettings] = None,
+) -> Dict[str, Any]:
+    """Deterministically record an Architecture Decision Record under `decisions/ADR-*.md`."""
+    settings = settings or get_settings()
+    wiki_dir = settings.wiki_dir / project_id
+    compiler = WikiCompiler(wiki_dir)
+    compiler.ensure_schema()
+    compiler.ensure_living_memory_scaffolds()
+
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", adr_id.strip()).upper()
+    rel_path = f"decisions/{safe_id}.md"
+    content = f"""---
+id: {safe_id}
+project_id: {project_id}
+type: decision
+status: {status}
+updated_at: {_utc_now()}
+---
+
+# {safe_id}: {title}
+
+## Context
+{context.strip()}
+
+## Decision
+{decision.strip()}
+
+## Consequences
+{consequences.strip() or 'Not specified.'}
+"""
+    compiler._write_file(rel_path, content)
+    compiler.append_log(f"Recorded ADR `{safe_id}` (`{status}`) -> `{rel_path}`")
+    wiki_commit = _git_commit_wiki(wiki_dir, f"Record ADR {safe_id}")
+    return {
+        "project_id": project_id,
+        "adr_id": safe_id,
+        "status": status,
+        "wiki_file": rel_path,
+        "wiki_commit": wiki_commit,
+    }

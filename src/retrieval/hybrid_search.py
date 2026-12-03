@@ -1,0 +1,560 @@
+from __future__ import annotations
+
+import logging
+import re
+from collections import defaultdict
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+from src.config import AppSettings, get_settings
+from src.db.connection import PostgresCapabilities, detect_capabilities, get_connection
+from src.providers.registry import ProviderRegistry, get_provider_registry
+from src.retrieval.evidence import code_citation, doc_citation, get_ledger
+
+logger = logging.getLogger(__name__)
+
+# Words that are Hindi in practice. One is enough to treat the query as Hinglish.
+HINGLISH_STRONG_HINTS = {
+    "kya", "kaise", "kahan", "kaun", "kaunse", "kaunsi", "kitne", "kitna",
+    "hai", "hain", "batao", "samjhao", "nahi", "kiske", "kiska", "mein",
+}
+# Words that also occur in English text or identifiers ("kare", "hua"). Two are needed.
+HINGLISH_WEAK_HINTS = {"hota", "hoti", "karna", "kare", "karo", "chalta", "hua", "hui"}
+HINGLISH_HINTS = HINGLISH_STRONG_HINTS | HINGLISH_WEAK_HINTS
+
+# Share of top_k that generated wiki chunks may take when scope is "all".
+WIKI_RESULT_SHARE = 4
+
+
+def _looks_hinglish(query: str) -> bool:
+    tokens = set(re.findall(r"[a-zA-Z]+", query.lower()))
+    if tokens & HINGLISH_STRONG_HINTS:
+        return True
+    return len(tokens & HINGLISH_WEAK_HINTS) >= 2
+
+
+def maybe_rewrite_hinglish_query(
+    query: str,
+    settings: AppSettings,
+    registry: ProviderRegistry,
+) -> Optional[str]:
+    """Rewrite Hinglish/code-switched queries into plain English while keeping code identifiers verbatim."""
+    if not settings.enable_hinglish_rewrite or not _looks_hinglish(query):
+        return None
+    try:
+        llm = registry.get_llm_client()
+        rewritten = llm.complete(
+            prompt=(
+                "Restate the following user query in concise plain English for technical search. "
+                "Keep all code identifiers, file paths, requirement IDs (e.g. REQ-*), and product names unchanged. "
+                "Output ONLY the rewritten English query.\n\n"
+                f"Query: {query}"
+            ),
+            temperature=0.0,
+            max_tokens=120,
+        )
+        cleaned = rewritten.strip().strip('"').strip("'")
+        if cleaned and cleaned.lower() != query.strip().lower():
+            return cleaned
+    except Exception as exc:
+        logger.warning("Hinglish rewrite failed, searching with the original query only: %s", exc)
+        return None
+    return None
+
+
+def _build_or_tsquery(query: str) -> str:
+    tokens = [t for t in re.findall(r"[a-zA-Z0-9_]+", query) if len(t) >= 2]
+    if not tokens:
+        return ""
+    return " | ".join(tokens[:24])
+
+
+def _scope_unit_types(scope: str) -> Optional[List[str]]:
+    s = (scope or "all").lower().strip()
+    if s == "code":
+        return ["code_symbol", "code_file"]
+    if s == "brd":
+        return ["brd_section", "brd_table", "outline_node"]
+    if s == "wiki":
+        return ["wiki_chunk"]
+    return None
+
+
+def _lexical_search(
+    conn: Any,
+    caps: PostgresCapabilities,
+    project_id: str,
+    snapshot_id: int,
+    query: str,
+    unit_types: Optional[List[str]],
+    limit: int = 40,
+) -> Tuple[List[Tuple[str, float]], str]:
+    """Returns (hits, engine) where engine is 'bm25' or 'fts_or' (built-in ranking, weaker)."""
+    or_q = _build_or_tsquery(query)
+    if not or_q:
+        return [], "none"
+    type_clause = "AND unit_type = ANY(%s)" if unit_types else ""
+    with conn.cursor() as cur:
+        if caps.has_pg_textsearch:
+            try:
+                cur.execute(
+                    f"""
+                    SELECT unit_id, -(indexed_text <@> %s) AS score
+                    FROM knowledge_units
+                    WHERE project_id = %s
+                      AND snapshot_id = %s
+                      AND valid_until IS NULL
+                      {type_clause}
+                    ORDER BY indexed_text <@> %s
+                    LIMIT %s
+                    """,
+                    [query, project_id, snapshot_id]
+                    + ([unit_types] if unit_types else [])
+                    + [query, limit],
+                )
+                return [(r["unit_id"], float(r["score"])) for r in cur.fetchall()], "bm25"
+            except Exception as exc:
+                conn.rollback()
+                logger.warning("BM25 query failed, falling back to built-in full-text ranking: %s", exc)
+
+        # Built-in PostgreSQL FTS with OR semantics (never AND semantics, which collapses recall)
+        params = [or_q, project_id, snapshot_id]
+        if unit_types:
+            params.append(unit_types)
+        params.append(or_q)
+        params.append(limit)
+        cur.execute(
+            f"""
+            SELECT unit_id,
+                   ts_rank_cd(to_tsvector('english', indexed_text), to_tsquery('english', %s)) AS score
+            FROM knowledge_units
+            WHERE project_id = %s
+              AND snapshot_id = %s
+              AND valid_until IS NULL
+              {type_clause}
+              AND to_tsvector('english', indexed_text) @@ to_tsquery('english', %s)
+            ORDER BY score DESC
+            LIMIT %s
+            """,
+            params,
+        )
+        return [(r["unit_id"], float(r["score"])) for r in cur.fetchall()], "fts_or"
+
+
+def _symbol_search(
+    conn: Any,
+    caps: PostgresCapabilities,
+    project_id: str,
+    snapshot_id: int,
+    query: str,
+    unit_types: Optional[List[str]],
+    limit: int = 25,
+) -> List[Tuple[str, float]]:
+    tokens = [t for t in re.findall(r"[A-Za-z0-9_./:-]{3,}", query) if t.lower() not in HINGLISH_HINTS]
+    if not tokens:
+        return []
+    type_clause = "AND unit_type = ANY(%s)" if unit_types else ""
+    best_scores: Dict[str, float] = {}
+    with conn.cursor() as cur:
+        for tok in tokens[:5]:
+            like_pat = f"%{tok}%"
+            if caps.has_pg_trgm:
+                params: List[Any] = [tok, project_id, snapshot_id]
+                if unit_types:
+                    params.append(unit_types)
+                params.extend([like_pat, tok, limit])
+                cur.execute(
+                    f"""
+                    SELECT unit_id, similarity(symbol_or_path, %s) AS score
+                    FROM knowledge_units
+                    WHERE project_id = %s
+                      AND snapshot_id = %s
+                      AND valid_until IS NULL
+                      AND symbol_or_path IS NOT NULL
+                      {type_clause}
+                      AND (symbol_or_path ILIKE %s OR symbol_or_path %% %s)
+                    ORDER BY score DESC
+                    LIMIT %s
+                    """,
+                    params,
+                )
+            else:
+                params = [project_id, snapshot_id]
+                if unit_types:
+                    params.append(unit_types)
+                params.extend([like_pat, limit])
+                cur.execute(
+                    f"""
+                    SELECT unit_id, 1.0 AS score
+                    FROM knowledge_units
+                    WHERE project_id = %s
+                      AND snapshot_id = %s
+                      AND valid_until IS NULL
+                      AND symbol_or_path IS NOT NULL
+                      {type_clause}
+                      AND symbol_or_path ILIKE %s
+                    LIMIT %s
+                    """,
+                    params,
+                )
+            for row in cur.fetchall():
+                uid = row["unit_id"]
+                sc = float(row["score"] or 0.5)
+                if sc > best_scores.get(uid, -1.0):
+                    best_scores[uid] = sc
+    return sorted(best_scores.items(), key=lambda x: x[1], reverse=True)[:limit]
+
+
+def _vector_search(
+    conn: Any,
+    caps: PostgresCapabilities,
+    project_id: str,
+    snapshot_id: int,
+    model_id: str,
+    query_vec: List[float],
+    unit_types: Optional[List[str]],
+    limit: int = 40,
+) -> Tuple[List[Tuple[str, float]], str]:
+    """Returns (hits, engine) where engine is 'pgvector' or 'numpy_scan' (dev fallback)."""
+    type_clause = "AND ku.unit_type = ANY(%s)" if unit_types else ""
+    with conn.cursor() as cur:
+        if caps.has_pgvector:
+            vec_literal = "[" + ",".join(f"{x:.6f}" for x in query_vec) + "]"
+            try:
+                params: List[Any] = [vec_literal, project_id, snapshot_id, model_id]
+                if unit_types:
+                    params.append(unit_types)
+                params.extend([vec_literal, limit])
+                cur.execute(
+                    f"""
+                    SELECT ku.unit_id, 1.0 - (ue.embedding_halfvec <=> %s::halfvec) AS score
+                    FROM knowledge_units ku
+                    JOIN unit_embeddings ue
+                      ON ue.project_id = ku.project_id AND ue.unit_id = ku.unit_id
+                    WHERE ku.project_id = %s
+                      AND ku.snapshot_id = %s
+                      AND ku.valid_until IS NULL
+                      AND ue.model_id = %s
+                      AND ue.embed_status = 'ready'
+                      AND ue.embedding_halfvec IS NOT NULL
+                      {type_clause}
+                    ORDER BY ue.embedding_halfvec <=> %s::halfvec
+                    LIMIT %s
+                    """,
+                    params,
+                )
+                return [(r["unit_id"], float(r["score"])) for r in cur.fetchall()], "pgvector"
+            except Exception as exc:
+                conn.rollback()
+                logger.warning("pgvector query failed, falling back to NumPy scan: %s", exc)
+
+        # Portable NumPy cosine similarity fallback (works on local Postgres even without pgvector installed)
+        params = [project_id, snapshot_id, model_id]
+        if unit_types:
+            params.append(unit_types)
+        cur.execute(
+            f"""
+            SELECT ku.unit_id, ue.embedding_arr
+            FROM knowledge_units ku
+            JOIN unit_embeddings ue
+              ON ue.project_id = ku.project_id AND ue.unit_id = ku.unit_id
+            WHERE ku.project_id = %s
+              AND ku.snapshot_id = %s
+              AND ku.valid_until IS NULL
+              AND ue.model_id = %s
+              AND ue.embed_status = 'ready'
+              AND ue.embedding_arr IS NOT NULL
+              {type_clause}
+            """,
+            params,
+        )
+        rows = cur.fetchall()
+
+    if not rows:
+        return [], "numpy_scan"
+
+    q = np.asarray(query_vec, dtype=np.float32)
+    q_norm = float(np.linalg.norm(q)) or 1.0
+    scored: List[Tuple[str, float]] = []
+    for r in rows:
+        arr = r["embedding_arr"]
+        if not arr or len(arr) != len(q):
+            continue
+        v = np.asarray(arr, dtype=np.float32)
+        v_norm = float(np.linalg.norm(v)) or 1.0
+        sim = float(np.dot(q, v) / (q_norm * v_norm))
+        scored.append((r["unit_id"], sim))
+    scored.sort(key=lambda x: x[1], reverse=True)
+    return scored[:limit], "numpy_scan"
+
+
+def _select_with_wiki_cap(
+    ranked: List[Tuple[Dict[str, Any], float]],
+    top_k: int,
+    cap_wiki: bool,
+) -> List[Tuple[Dict[str, Any], float]]:
+    """
+    Take the top_k results in rank order. When cap_wiki is set, generated wiki chunks may fill
+    at most top_k // WIKI_RESULT_SHARE slots (minimum 1), so navigation aids never crowd out
+    raw code and document spans. If raw results run out, remaining wiki chunks fill the gap.
+    """
+    if not cap_wiki:
+        return ranked[:top_k]
+    wiki_limit = max(1, top_k // WIKI_RESULT_SHARE)
+    chosen: List[Tuple[Dict[str, Any], float]] = []
+    overflow: List[Tuple[Dict[str, Any], float]] = []
+    wiki_taken = 0
+    for unit, score in ranked:
+        if len(chosen) >= top_k:
+            break
+        if unit.get("unit_type") == "wiki_chunk":
+            if wiki_taken >= wiki_limit:
+                overflow.append((unit, score))
+                continue
+            wiki_taken += 1
+        chosen.append((unit, score))
+    for item in overflow:
+        if len(chosen) >= top_k:
+            break
+        chosen.append(item)
+    return chosen
+
+
+def hybrid_search(
+    project_id: str,
+    query: str,
+    scope: str = "all",
+    top_k: int = 8,
+    merge_siblings: bool = False,
+    settings: Optional[AppSettings] = None,
+    registry: Optional[ProviderRegistry] = None,
+) -> Dict[str, Any]:
+    """
+    Unified Hybrid Search Router:
+    1. Optional Hinglish -> English dual-branch rewrite
+    2. BM25/FTS (OR semantics) + pg_trgm Symbol Search + Vector Cosine Search
+    3. Reciprocal Rank Fusion (RRF)
+    4. Cross-Encoder Reranking (NVIDIA NIM default / NoOp fallback)
+    5. Optional HiChunk sibling auto-merge
+    """
+    settings = settings or get_settings()
+    registry = registry or get_provider_registry()
+    unit_types = _scope_unit_types(scope)
+
+    with get_connection(settings.database_url) as conn:
+        caps = detect_capabilities(conn)
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT active_snapshot_id, active_embed_model FROM projects WHERE project_id = %s",
+                (project_id,),
+            )
+            proj = cur.fetchone()
+        if not proj or not proj["active_snapshot_id"]:
+            return {
+                "project_id": project_id,
+                "snapshot_id": None,
+                "rewritten_query": None,
+                "results": [],
+                "message": f"Project '{project_id}' has no published knowledge snapshot yet.",
+            }
+
+        snapshot_id = int(proj["active_snapshot_id"])
+        active_model_id = proj.get("active_embed_model")
+
+        ledger = get_ledger()
+        if ledger is not None:
+            ledger.note_search(query)
+
+        rewritten = maybe_rewrite_hinglish_query(query, settings, registry)
+        queries = [query] + ([rewritten] if rewritten else [])
+
+        rrf_scores: Dict[str, float] = defaultdict(float)
+        branch_ranks: Dict[str, Dict[str, int]] = defaultdict(dict)
+        rrf_k = 60.0
+        engines: Dict[str, str] = {"lexical": "none", "vector": "off", "reranker": "none"}
+        degraded: List[str] = []
+
+        # Lexical & Symbol branches
+        for q_idx, qtext in enumerate(queries):
+            lex_hits, lex_engine = _lexical_search(
+                conn, caps, project_id, snapshot_id, qtext, unit_types, limit=40
+            )
+            if lex_engine != "none":
+                engines["lexical"] = lex_engine
+            for rank, (uid, _score) in enumerate(lex_hits, start=1):
+                rrf_scores[uid] += 1.0 / (rrf_k + rank)
+                branch_ranks[uid][f"lexical_q{q_idx}"] = rank
+
+            sym_hits = _symbol_search(conn, caps, project_id, snapshot_id, qtext, unit_types, limit=25)
+            for rank, (uid, _score) in enumerate(sym_hits, start=1):
+                rrf_scores[uid] += 1.2 / (rrf_k + rank)
+                branch_ranks[uid][f"symbol_q{q_idx}"] = rank
+
+        # Vector branch (matched to the snapshot's active embedding model)
+        if active_model_id:
+            try:
+                embed_provider = active_model_id.split(":")[0]
+                embedder = registry.get_embedder(
+                    provider_name=embed_provider,
+                    allow_offline_fallback=True,
+                )
+                for q_idx, qtext in enumerate(queries):
+                    qvec = embedder.embed_query(qtext)
+                    vec_hits, vec_engine = _vector_search(
+                        conn, caps, project_id, snapshot_id, active_model_id, qvec, unit_types, limit=40
+                    )
+                    engines["vector"] = vec_engine
+                    for rank, (uid, _score) in enumerate(vec_hits, start=1):
+                        rrf_scores[uid] += 1.0 / (rrf_k + rank)
+                        branch_ranks[uid][f"vector_q{q_idx}"] = rank
+            except Exception as exc:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                engines["vector"] = "failed"
+                degraded.append(f"vector_branch_failed:{type(exc).__name__}")
+                logger.warning("Vector branch failed for project %s: %s", project_id, exc)
+        else:
+            degraded.append("vector_branch_off:no_embedding_model")
+
+        if engines["lexical"] == "fts_or":
+            degraded.append("lexical_fallback:builtin_fts_ranking")
+
+        if not rrf_scores:
+            return {
+                "project_id": project_id,
+                "snapshot_id": snapshot_id,
+                "rewritten_query": rewritten,
+                "engines": engines,
+                "degraded": degraded,
+                "results": [],
+                "message": "No matching units found.",
+            }
+
+        fused_ids = [uid for uid, _ in sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True)[:50]]
+
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT unit_id, source_id, unit_type, parent_unit_id, outline_node_id,
+                       symbol_or_path, heading_path, content, context_prefix,
+                       commit_sha, line_start, line_end, pdf_page_start, pdf_page_end,
+                       printed_page_label, is_generated, trust_tier, metadata
+                FROM knowledge_units
+                WHERE project_id = %s AND unit_id = ANY(%s)
+                """,
+                (project_id, fused_ids),
+            )
+            by_id = {r["unit_id"]: r for r in cur.fetchall()}
+
+        ordered_units = [by_id[uid] for uid in fused_ids if uid in by_id]
+
+        # Cross-Encoder Reranking over top candidates
+        reranker = registry.get_reranker()
+        rerank_query = rewritten or query
+        rerank_used = f"{reranker.provider_name}:{reranker.model_name}"
+        cap_wiki = unit_types is None
+        # Rerank a wider pool than top_k so the wiki cap can drop chunks without starving results.
+        rerank_pool = min(len(ordered_units), top_k * 2 if cap_wiki else top_k)
+        try:
+            passages = [
+                f"{u.get('context_prefix') or ''}\n{u['content'][:3500]}".strip()
+                for u in ordered_units
+            ]
+            reranked = reranker.rerank(rerank_query, passages, top_k=rerank_pool)
+            ranked_pairs = [(ordered_units[item.index], item.score) for item in reranked]
+        except Exception as exc:
+            rerank_used = "rrf_fallback"
+            degraded.append(f"rerank_failed:{type(exc).__name__}")
+            logger.warning("Reranker failed, using RRF order: %s", exc)
+            ranked_pairs = [(u, rrf_scores[u["unit_id"]]) for u in ordered_units[:rerank_pool]]
+        engines["reranker"] = rerank_used
+        final_pairs = _select_with_wiki_cap(ranked_pairs, top_k, cap_wiki)
+
+        # Optional HiChunk Auto-Merge for dense BRD sections when multiple siblings hit
+        merged_outline_content: Dict[str, str] = {}
+        if merge_siblings:
+            outline_counts: Dict[str, int] = defaultdict(int)
+            for u, _ in final_pairs:
+                if u.get("outline_node_id"):
+                    outline_counts[u["outline_node_id"]] += 1
+            dense_outlines = [oid for oid, cnt in outline_counts.items() if cnt >= 2]
+            if dense_outlines:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT outline_node_id, content
+                        FROM knowledge_units
+                        WHERE project_id = %s AND snapshot_id = %s AND outline_node_id = ANY(%s)
+                        ORDER BY unit_id
+                        """,
+                        (project_id, snapshot_id, dense_outlines),
+                    )
+                    grouped: Dict[str, List[str]] = defaultdict(list)
+                    for row in cur.fetchall():
+                        grouped[row["outline_node_id"]].append(row["content"])
+                    for oid, parts in grouped.items():
+                        merged_outline_content[oid] = "\n\n".join(parts)[:6000]
+
+        results = []
+        seen_outlines = set()
+        for u, score in final_pairs:
+            oid = u.get("outline_node_id")
+            content_out = u["content"][:1800]
+            if oid and oid in merged_outline_content:
+                if oid in seen_outlines:
+                    continue
+                seen_outlines.add(oid)
+                content_out = merged_outline_content[oid]
+
+            # Only raw, non-generated spans are citable evidence. Wiki chunks are navigation aids.
+            citable = False
+            is_generated = bool(u.get("is_generated"))
+            if (
+                u["unit_type"] in {"code_symbol", "code_file"}
+                and u.get("commit_sha")
+                and u.get("line_start")
+            ):
+                path_only = (u.get("symbol_or_path") or "").split("::")[0]
+                l_end = u.get("line_end") or u["line_start"]
+                citation = code_citation(path_only, u["line_start"], l_end, u["commit_sha"])
+                citable = not is_generated
+                if citable and ledger is not None:
+                    ledger.add_code(path_only, u["line_start"], l_end, u["commit_sha"], origin="search")
+            elif u.get("pdf_page_start") and u["unit_type"] != "wiki_chunk":
+                p_end = u.get("pdf_page_end") or u["pdf_page_start"]
+                citation = doc_citation(u["source_id"], u["pdf_page_start"], p_end)
+                citable = not is_generated
+                if citable and ledger is not None:
+                    ledger.add_doc(u["source_id"], u["pdf_page_start"], p_end, origin="search")
+            else:
+                citation = f"wiki:{u.get('symbol_or_path') or u['unit_id']} (navigation aid - verify raw source)"
+
+            results.append(
+                {
+                    "unit_id": u["unit_id"],
+                    "unit_type": u["unit_type"],
+                    "citation": citation,
+                    "citable": citable,
+                    "symbol_or_path": u.get("symbol_or_path"),
+                    "heading_path": u.get("heading_path"),
+                    "is_generated": bool(u.get("is_generated")),
+                    "trust_tier": u.get("trust_tier"),
+                    "score": round(float(score), 4),
+                    "branch_ranks": branch_ranks.get(u["unit_id"], {}),
+                    "excerpt": content_out,
+                }
+            )
+
+        return {
+            "project_id": project_id,
+            "snapshot_id": snapshot_id,
+            "rewritten_query": rewritten,
+            "reranker": rerank_used,
+            "engines": engines,
+            "degraded": degraded,
+            "citation_rule": "Copy a result's `citation` string verbatim inside [ ]. Only results with citable=true are evidence.",
+            "results": results,
+        }

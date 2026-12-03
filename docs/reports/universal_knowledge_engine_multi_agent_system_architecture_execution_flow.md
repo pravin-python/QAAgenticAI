@@ -1,0 +1,355 @@
+# Universal Project & Document Knowledge Engine — Multi-Agent System Architecture & Execution Flow
+
+> **Revision (2026-12-03):** Ye document deep research ke nateejon ke hisab se update hua hai. Har badlav ka evidence `docs/reports/Agent knowledge base improvements.md` mai source links ke saath hai. Jahan kuchh hamara apna anumaan hai, wahan "(anumaan)" likha hai.
+
+---
+
+## 1. Complete System Architecture (Visual Pipeline Flow)
+
+```text
++---------------------------------------------------------------------------------------------------+
+|                                          INPUT SOURCES                                            |
+|       BRD  •  SRS  •  PDF  •  DOCX  •  Books (1000p)  •  GitHub  •  API Docs  •  DB Schema        |
++---------------------------------------------------------------------------------------------------+
+                                                 │
+                                                 ▼
++---------------------------------------------------------------------------------------------------+
+|                                   1. SOURCE INGESTION ENGINE                                      |
+|         Upload  •  Git Clone  •  Parsing (Docling)  •  OCR  •  Commit Tracking  •  Page Gates     |
++---------------------------------------------------------------------------------------------------+
+                                                 │
+                        ┌────────────────────────┴────────────────────────┐
+                        ▼                                                 ▼
++-----------------------------------------------+ +-------------------------------------------------+
+|             2A. DOCUMENT ANALYZER             | |                2B. CODE ANALYZER                |
+|  BRD, chapters, requirements, tables,         | |  Graphify, AST, dependencies, modules, APIs,    |
+|  diagrams, outline tree, business rules       | |  Leiden communities, code execution flows       |
++-----------------------------------------------+ +-------------------------------------------------+
+                        │                                                 │
+                        └────────────────────────┬────────────────────────┘
+                                                 ▼
++---------------------------------------------------------------------------------------------------+
+|                                     3. KNOWLEDGE COMPILER                                         |
+|      LLM Compiler   •  Knowledge Extraction  •  Entity Resolution  •  Relationships  •  Summaries |
++---------------------------------------------------------------------------------------------------+
+                                                 │
+                                                 ▼
++---------------------------------------------------------------------------------------------------+
+|                                4. KNOWLEDGE VALIDATION ENGINE                                     |
+|       Source Verification  •  BRD vs Code Comparison  •  Evidence  •  Contradiction Detection     |
++---------------------------------------------------------------------------------------------------+
+                                                 │
+                                                 ▼
++---------------------------------------------------------------------------------------------------+
+|                                  5. UNIFIED KNOWLEDGE STORAGE                                     |
+|  ┌───────────────────────────────────────────┐ ┌───────────────────────────────────────────────┐  |
+|  │ Markdown Wiki (Git Repo)                  │ │ PostgreSQL (Canonical State & Facts)          │  |
+|  │ Human & agent-readable structured wiki    │ │ Bi-temporal facts, graph edges, trace links   │  |
+|  └───────────────────────────────────────────┘ └───────────────────────────────────────────────┘  |
+|  ┌───────────────────────────────────────────┐ ┌───────────────────────────────────────────────┐  |
+|  │ pgvector + BM25 (Semantic Search)         │ │ Object Storage                                │  |
+|  │ Contextual chunks, 1 partition / project  │ │ Immutable original files & bare Git mirror    │  |
+|  └───────────────────────────────────────────┘ └───────────────────────────────────────────────┘  |
++---------------------------------------------------------------------------------------------------+
+                                                 │
+                                                 ▼
++---------------------------------------------------------------------------------------------------+
+|                 7. AGENT LAYER (start with 1 agent, add more only if measured)                    |
+|      Grounded Answers  •  Source Citations  •  File Paths  •  Page Numbers  •  Commit Hashes      |
++---------------------------------------------------------------------------------------------------+
+                                                 │
+                                                 ▼
++---------------------------------------------------------------------------------------------------+
+|                              8. CHANGE DETECTION & KNOWLEDGE SYNC                                 |
+|        New BRD Version  •  GitHub Commits  •  Impact Analysis  •  Incremental Reprocessing        |
++---------------------------------------------------------------------------------------------------+
+```
+
+Teen clarifications:
+
+* **Storage mai ek hi PostgreSQL:** facts, links, full-text/BM25 aur pgvector sab ek jagah. Isse ek fact aur uska vector ek hi transaction mai update hote hain. Alag vector database tabhi, jab chunks kai million ho jayein.
+* **Knowledge Compiler hamara apna hai.** `llm-wiki-compiler` sirf design reference hai (templates, `INDEX.md`, `schema.md`, `log.md`): wo ek Claude Code plugin hai, backend library nahi, aur uska change detection undefined hai. Outline tree bhi Docling ke headings se banta hai (PageIndex ka technique, uski library nahi).
+* **Box 3 ke alawa har box ka bada hissa code hai, LLM nahi.** Sirf Compiler LLM hai, aur wo sirf "proposer" hai (section 3 dekhein).
+
+---
+
+## 2. Knowledge Base Folder Structure (Unified & Self-Updating)
+
+Har project ka knowledge base 3 synchronized layers mein store hota hai, jisme `knowledge/<project_id>/` Git-versioned Markdown layer hoti hai:
+
+```text
+universal-knowledge-engine/
+├── storage/                                  # Immutable Raw Store (Plane 1)
+│   └── <project_id>/
+│       ├── raw_docs/                         # Original BRDs (v1, v2), SRS, 1000p Books
+│       └── git_mirror/                       # Complete bare Git repo (every commit & branch)
+│
+├── database/                                 # PostgreSQL + Vector Store (Plane 2), one partition per project
+│   ├── sources & units                       # Page-level doc units & AST symbol units (parser name/version, page range)
+│   ├── kg_nodes & kg_edges                   # Graphify AST edges (EXTRACTED/INFERRED/HUMAN_VERIFIED)
+│   ├── trace_links                           # REQ <-> task <-> commit <-> test, with source of link + end hashes
+│   ├── bi_temporal_facts                     # Time-stamped facts (valid_from, valid_until, scope)
+│   ├── events                                # Append-only: commits, BRD versions, test runs, QA results
+│   ├── hybrid_index                          # pgvector (halfvec) + BM25 + pg_trgm on symbols/paths
+│   └── eval_questions & eval_runs            # Golden questions with gold evidence spans, run history
+│
+└── knowledge/<project_id>/                   # Git-Versioned Markdown Wiki (Plane 3)
+    ├── PROJECT_OVERVIEW.md                   # 100-200 lines, facts store se generate; lessons kabhi append nahi
+    ├── INDEX.md                              # Live catalog of every article, version & status
+    ├── schema.md                             # Naming conventions, ID rules & domain glossary
+    ├── log.md                                # Append-only event history (commits, BRDs, tests)
+    ├── sources/                              # Ek card per source: version, hash, parser, kitna process hua
+    ├── outline/                              # ToC trees for 400p BRDs & 1000p books (page ranges)
+    ├── architecture/                         # System topology, DB schema, API & deployment maps
+    ├── modules/                              # Subsystem articles mapped to Graphify communities
+    ├── workflows/                            # End-to-end execution & business process flows
+    ├── requirements/                         # Atomic REQ-* files with BRD pages, lineage & status
+    ├── concepts/                             # Book concepts: definitions, full worked solutions, provenance per field
+    ├── tasks/                                # Active & completed project tasks linked to commits
+    ├── decisions/                            # ADRs (status: proposed / accepted / superseded)
+    └── lessons/                              # Admitted lessons only (section 8 ke rules ke baad)
+```
+
+Har markdown file ke upar metadata: `id`, `type`, `status` (`draft | verified | stale`), `derived_from` (source path/page + **content hash** + commit), `valid_from`, `superseded_by`. Source ka koi hash badle to file apne aap `stale` ho jati hai.
+
+---
+
+## 3. Complete Roster: 4 Pipeline Workers + 7 Execution Agents
+
+Pehle ye farq: jo kaam code kar sakta hai (parse, hash, diff, existence check), wo **deterministic worker** hai, LLM agent nahi. LLM ka likha har text galti ki jagah hai, isliye pipeline mai LLM sirf wahan hai jahan samajhna zaroori hai.
+
+* **Tier A — Knowledge Pipeline (4 workers, Celery):** knowledge banate, verify karte aur update karte hain.
+* **Tier B — Execution & Problem-Solving (7 agents, LLM):** queries, tasks, design, QA aur teaching.
+
+| # | Name | Type | Core Responsibility | Tools | Write access |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **1** | **Ingestion & Parser Worker** | Code | Docling se parse; page gates (section 10); Graphify `--code-only`; Repomix secret check. | Docling, Graphify, Repomix | Sirf staging units |
+| **2** | **Knowledge Compiler** | **LLM (proposer)** | Units + code graph + real code lines se template ke hisab se article draft likhta hai. | Templates, `read_source` | Sirf draft articles (staging) |
+| **3** | **Verifier** | Code first, small model, LLM judge last | Tiered check (section 6): entity existence, span/quote match, claim-vs-span support. | AST symbol tracer, span matcher, HHEM/MiniCheck-type checker | Status flags: `verified / stale / rejected` |
+| **4** | **Sync & Impact Worker** | Code | Git diff, symbol-body hash, caller-set change, suspect links; rebuild queue banata hai. | Git, hash store, Doorstop-style fingerprints | Rebuild queue, `log.md` |
+| **5** | **Coordinator & Router** | LLM | Request classify karta hai, Hinglish sawaal ko English mai rewrite karta hai, plan banata hai. | `INDEX.md`, intent classifier | Kuchh nahi |
+| **6** | **Project Manager (PM)** | LLM | Goals ko tasks mai todta hai, requirement coverage dekhta hai, release readiness. | `query_facts`, `tasks/`, `requirements/` | Tasks ka proposal |
+| **7** | **Business Analyst (BA)** | LLM | BRD requirements aur business rules, BRD-vs-code gaps, BRD version delta. | `outline/`, `requirements/`, `search` | Link/requirement proposals (review queue) |
+| **8** | **Solutions Architect** | LLM | Design, dependencies, blast radius, ADR draft. | `graph`, `architecture/`, `decisions/` | ADR proposal (`proposed`) |
+| **9** | **Technical Lead** | LLM | Code-level solution, PR review, module fixes. | `read_source`, `modules/`, `lessons/` | PR/patch proposal; merge nahi |
+| **10** | **Troubleshooter / QA** | LLM | Browser/API tests chalata hai, bug ka root cause nikalta hai. | Playwright/API runner (sandbox) | **Wiki mai nahi**; sirf lesson-candidate event |
+| **11** | **Teacher** | LLM | 1000p book se step-by-step padhata hai (section 13). | `outline/`, `concepts/`, `read_source`, calculator | Learner attempt log |
+
+**Rollout rule:** Shuruat **ek hi agent** se karo, jiske paas 4 tools aur role prompts (BA / Architect / Tech Lead modes) hon. Alag agents tabhi banao jab evaluation (section 11) dikhaye ki isse sahi jawab badhe. Research mai complex scaffolds simple loop se consistently behtar nahi nikle, aur teen parallel agents ka kharcha teen guna hota hai.
+
+---
+
+## 4. Execution Topology: Kaun Parallel, Kaun Sequential?
+
+### A. Parallel Execution Groups
+
+1. **Parallel Group 1 — Ingestion (Knowledge Build):** Document Analyzer (`2A`) aur Code Analyzer (`2B`) parallel, kyunki BRD/book parsing aur AST parsing ek doosre pe dependent nahi.
+2. **Parallel Group 2 — Multi-perspective analysis (sirf complex change requests pe, aur sirf agar evaluation mai fayda dikhe):** BA, Architect aur Tech Lead parallel. Simple sawaalon pe ek hi agent.
+3. **Parallel Group 3 — Hybrid retrieval branches (`search` ke andar):** Vector, BM25, symbol trigram aur graph traversal parallel, fir fusion aur reranking.
+
+### B. Sequential Chains
+
+1. **Knowledge Compilation Chain:**
+   `Ingestion Worker` ──► `Compiler (draft)` ──► `Verifier` ──► `Publish (snapshot cut-over)`
+   *(Verifier pass nahi karta to article publish nahi hota.)*
+2. **Action & QA Chain:**
+   `Analysis` ──► `PM (task breakdown)` ──► `Troubleshooter/QA (sandbox test)` ──► `Verifier (citation & evidence check)` ──► `Final Output`
+3. **Knowledge Upgrade Chain:**
+   `Event (PR merge / test result / new BRD)` ──► `Sync Worker` ──► `Compiler` ──► `Verifier` ──► `Snapshot Cut-Over`
+   *(Har commit pe nahi: PR merge pe, debounce ke saath, warna updates ki baadh aur kharcha dono badhte hain.)*
+
+---
+
+## 5. End-to-End Agentic Workflow (Step-by-Step)
+
+```text
+[User Query / New Task / Git Commit / QA Failure]
+                       │
+                       ▼
+┌─────────────────────────────────────────────┐
+│ STEP 1: Coordinator & Router Agent (Serial) │  ──► Intent classify + Project Scope lock + Hinglish sawaal ko
+└──────────────────────┬──────────────────────┘      English mai rewrite (original query bhi search mai rehti hai)
+                       │
+        ┌──────────────┼──────────────┐             (STEP 2: PARALLEL FAN-OUT, sirf complex requests pe)
+        ▼              ▼              ▼
+┌──────────────┐ ┌──────────────┐ ┌──────────────┐
+│  BA Agent    │ │  Architect   │ │  Tech Lead   │  ──► Teeno apne domain ka knowledge retrieve karte hain
+│ (BRD & REQs) │ │ (Graph/ADRs) │ │ (Code/Bugs)  │      (search, read_source, graph, query_facts)
+└──────┬───────┘ └──────┬───────┘ └──────┬───────┘
+       └──────────────┼──────────────┘             (FAN-IN SYNTHESIS)
+                      ▼
+┌─────────────────────────────────────────────┐
+│ STEP 3: PM / Troubleshooter / Teacher Agent │  ──► Task plan banata hai / QA test run karta hai /
+│                 (Serial)                    │      ya Book se step-by-step concept samjhata hai
+└──────────────────────┬──────────────────────┘
+                       │
+                       ▼
+┌─────────────────────────────────────────────┐
+│ STEP 4: Validation & Verifier Gate (Serial) │  ──► Har file path, line, page aur quote raw store se cross-verify;
+│                                             │      final jawab raw source cite karta hai, wiki page nahi
+└──────────────────────┬──────────────────────┘
+                       │
+          ┌────────────┴────────────┐
+          ▼ (Verified)              ▼ (Failed / Missing Evidence)
+┌──────────────────────┐  ┌──────────────────────────────────────┐
+│ Grounded Response +  │  │ Retry max 2 times, phir Abstain      │
+│ Exact Citations      │  │ ("No evidence found") jawab          │
+└──────────┬───────────┘  └──────────────────────────────────────┘
+           │
+           ▼ (If New Fix / New Commit / New Task)
+┌─────────────────────────────────────────────┐
+│ STEP 5: Sync & Impact Worker (Async Loop)   │  ──► tasks/, modules/ incrementally; lessons/ sirf admission
+│                                             │      gate ke baad (purani history safe rakh kar)
+└─────────────────────────────────────────────┘
+```
+
+---
+
+## 6. Hallucination Roknay ke Rules (Verifier aur Grounding)
+
+1. **Citation API se nikle:** Tools Claude `search_result` blocks return karte hain (`source` = `path@commit` ya `document:page`, ek block = ek line/chhoti unit). API khud `cited_text` nikalta hai, to har pointer asli text ko point karta hai. Do limits: ye guarantee support ki nahi hai (sirf pointer ki), aur citations structured outputs ke saath nahi chalte.
+2. **Verifier ke teen tier:** (a) code: cited span exist karta hai aur quote match karta hai; (b) chhota checker model har (claim, cited span) pair ko screen karta hai; (c) LLM judge sirf disputed cases ke liye. Threshold apne labelled sample pe tune karo; "wrong answer" aur "wrong refusal" alag report karo.
+3. **Wiki article ki verification:** pehle deterministic check ki article mai jo function, class, file, flag, config key aaye wo graph mai us commit pe maujood hain; fir sentence-by-sentence check code aur ek-hop dependency context ke against. Ek akeli "kya ye summary sahi hai?" call kamzor hai (research mai F1 0.28 vs 0.73).
+4. **Wiki page retrieval aid hai, citation nahi.** Final jawab raw source span cite karta hai.
+5. **Abstention mechanism:** jab claim citation ya support check fail kare, code jawab ko "No evidence found" mai badal de. Sirf prompt mai permission kaafi nahi: context mai jawab na ho tab bhi models 15-40% sawaalon pe galat jawab dete hain, aur retrieved context unhe kam abstain karata hai.
+6. **Ek jawab, ek snapshot:** purana aur naya version mix nahi hota (`snapshot_id`).
+
+---
+
+## 7. Agents Knowledge Base se Data Kaise Get Karte Hain? (4-Tool Interface)
+
+Koi agent direct database ya raw folder dump nahi padhta. Sab ek **Knowledge Retrieval Engine (4 read-only tools)** se data lete hain. Tools ki sankhya 4 hi rahe: routing `search` ke andar hoti hai, kyunki agents alag semantic tool ko bahut kam use karte hain.
+
+1. **`search(query, scope)`:** Vector + BM25 (OR semantics) + symbol trigram parallel, reciprocal rank fusion, fir cross-encoder reranking (top 50-100). Per-project partition ke andar. Results `search_result` blocks.
+2. **`read_source(source_id, start, end)`:** Raw store se exact lines (`commit:path:line`) ya exact pages (`page_start–page_end`).
+3. **`graph(symbol, relation_type, depth)`:** Callers, callees, impacted files aur `REQ-*` trace links, har edge pe tag (`EXTRACTED / INFERRED / HUMAN_VERIFIED`).
+4. **`query_facts(structured_filter)`:** Counting aur listing wale sawaal ("kitne tasks pending", "kaunsi requirements failed") seedha SQL se.
+
+Prompt mai sirf `PROJECT_OVERVIEW.md` (100-200 lines, jo repo khud nahi dikhata wahi: build/test, non-obvious rules, tools ki index). LLM-generated context files se kharcha ~20% badha aur success nahi, isliye ise facts store se generate karo aur isme lessons kabhi append mat karo.
+
+---
+
+## 8. Continuous Learning & Real-Time Upgrade Loop
+
+Har SDLC aur QA event ek **append-only event** hai, aur status sirf saboot se aage badhta hai:
+
+| Event | Status / badlav | Knowledge mai kya hota hai |
+| :--- | :--- | :--- |
+| Task create | `planned` | `tasks/TASK-<id>.md`, requirement se link (task banate waqt chuna hua) |
+| PR merge | `implemented` | Sync Worker changed functions aur unke callers ka hash check karta hai; sirf impacted `modules/*.md` stale; Compiler → Verifier se rebuild |
+| Test pass (requirement-marked) | `tested` | Test evidence requirement aur module pe jud jata hai |
+| Test fail | `failed` | Lesson **candidate** event (seedha lesson nahi) |
+| Naya BRD version | `changed` | Badli requirements ke purane links band; naye `not_verified` |
+
+**Status ke niyam:**
+* `tested` sirf tab jab test par requirement marker ho. Coverage sirf dikhata hai ki code chala, ye nahi ki requirement poori hui.
+* Link ka type uske source se aata hai (merged PR, passing test), kisi model ke shabdon se nahi.
+* Purana fact kabhi delete nahi hota, usko closing date milti hai.
+
+**Lessons admission rules** (kismat se hui failure se bana lesson agle session ko 11.6% baar galat raaste le gaya, jabki waise 0.4%):
+1. Lessons safal fix aur passing run se bhi bante hain, sirf failure se nahi; "no lesson" ek valid outcome hai.
+2. Har lesson ek chhota record: `id`, source events, root cause ka evidence, scope, aur confirm/contradict counters.
+3. Merge aur update deterministic code se. Poora LLM rewrite nahi: ek rewrite mai playbook 18,282 se 122 tokens ho gaya aur accuracy baseline se neeche gayi.
+4. Consolidation job reviewable diff propose karta hai, in-place edit nahi.
+5. Lessons module ke hisab se tab dikhte hain jab agent usi module ko chhue; overview mai nahi.
+6. Raw events wiki ke saath search ho sakte rahein: distilled memory mai evidence kho jata hai.
+7. Flaky test lesson loop ko galat lessons dega, isliye flaky tests alag mark hon.
+
+---
+
+## 9. Requirement ↔ Task ↔ Code ↔ Test Links
+
+LLM se "ye code ye requirement implement karta hai" nikalna abhi bharosemand nahi hai (sabse achhi peer-reviewed pipeline ka average F1 0.32; GPT-5 lagane se bhi sudhar nahi). Isliye links **kaam ke waqt banein**, inference sirf candidate de:
+
+| Link | Kahan se aata hai | Kamzori |
+| :--- | :--- | :--- |
+| Requirement → task | Task banate waqt chuna jata hai | Insaan ki galti |
+| Task → commit/PR | Branch ya PR title mai task ID, **merge pe enforce** | Bina enforcement ke ~60% commits pe ID nahi hoti; bundled PR links ko mota kar deta hai |
+| Commit → files | Git diff | 40 files badli to 40 link |
+| Files → tests | coverage.py per-test contexts | Coverage execution dikhata hai, verification nahi |
+| Test → requirement | Test pe requirement marker, tool se checked | Marker iraada batata hai, sahi hona nahi |
+
+**Suspect links:** har link pe dono sire ka hash accept karte waqt store hota hai (Doorstop model). Koi sira badle to link `suspect` aur requirement `needs_reverification` jab tak insaan ya naya passing test clear na kare. Hash function body aur requirement ke normative text ka ho, poori file ka nahi.
+
+**Purane code ke liye:** inference sirf candidates deta hai jo **human review queue** mai jaate hain. Do cheezein accuracy badhati hain: reviewed glossary (business term → component → files; F1 0.86 vs 0.06) aur issue→commit matching (top-1 precision 0.82-0.95). **"Link nahi mila" ka matlab "implement nahi hua" nahi hai**, wo "unknown" hai.
+
+**BRD requirements:** BRD ko section aur numbering se deterministic units mai todo (re-run par same units), LLM sirf chhote snippets ke audit ke liye. ID ek baar assign, kabhi content se nahi. Naye version mai ID tabhi aage badhe jab similarity bahut high ho, baaki review mai; `supersedes / split-from / merged-into` lineage likho. Jis requirement ke numbers ya "shall/may" badle ho use hamesha review karo.
+
+---
+
+## 10. Ingestion Gates (Parsing Quality)
+
+Parsers chupchaap galti karte hain (ek AI parser ne jaan-boojhkar galat likhe shabdon mai se 58.6% "theek" kar diye), isliye parsing aur indexing ke beech gates:
+
+1. Parsed page count = raw PDF ka page count. **DOCX ko pehle PDF mai badlo**, tabhi page numbers asli hote hain.
+2. Har page ka text PDF ke text layer se match: length ratio, shared words, numbers aur units.
+3. Detected headings PDF bookmarks ya printed contents page se match, outline tree banne se pehle.
+4. Repeated paragraphs nahi; page ke neeche khatam hui table agle page ki table se check.
+5. Fail hone par: doosra parser (MinerU / Azure Document Intelligence), fir insaan. Ye gates hamara anumaan hain; unki false-alarm rate kisi ne nahi mapi.
+
+Har unit pe: parser name/version/config, PDF page index **aur** printed page label, page **range** (chunk page ke beech mai shuru ho sakta hai), aur `generated` flag model-likhi cheezon (figure description, context prefix) pe. Figure alag unit: image, page, box, caption, aur alag flagged description.
+
+---
+
+## 11. Evaluation Harness (Pehle Banao)
+
+Research mai kisi ne ye nahi naapa ki "cited wiki + code graph" agent ko behtar banata hai. Isliye build se pehle naap:
+
+* **Golden set:** shuruat 200 sawaal (anumaan; 100 pe 90% accuracy ka asli range ~83-94% rehta hai). 25-30% unanswerable: nothing-found, near-miss aur out-of-date (purane commit pe maujood function). Har sawaal ke saath gold evidence span.
+* **Judge:** temperature 0, repeats, doosre model-family ka judge, 50-100 expert-annotated outputs pe calibrate. Wrong-answer aur wrong-refusal alag.
+* **Configuration arms (ContextBench-style):** (1) sirf grep + read, (2) + graph, (3) + wiki articles, (4) + embeddings. Har arm pe context precision aur recall. Ek arm tabhi rakho jab wo measurable fayda de.
+* **Overview test:** fixed task set pe `PROJECT_OVERVIEW.md` ke saath aur bina.
+* **Seeded poison aur injection items** test set mai.
+
+---
+
+## 12. Safety: Stored Content Untrusted Hai
+
+Planted jhooth bhi asli span hota hai aur har citation check pass kar leta hai (paanch planted texts se 90% attack success ek study mai).
+
+* **Rule of Two:** koi agent session in teen mai se do se zyada na rakhe: untrusted input padhna, sensitive access/private data, bahar kuchh badalna ya bhejna. Troubleshooter browser pages padhta hai, isliye uska wiki mai write access nahi, secrets nahi, sirf sandbox test credentials.
+* Stored content sirf `tool_result` blocks mai, source label ke saath; system prompt mai kabhi nahi.
+* Har unit aur page pe trust tier; summary apne source se upar rank nahi hoti.
+* Lessons aur decisions description ki tarah store hon, imperative ("hamesha X karo") ki tarah nahi. Ingested AGENTS.md / CLAUDE.md / README repository ke baare mai data hain, instructions nahi.
+* Agent edits `decisions/` aur `lessons/` mai proposed record ya PR ke roop mai; machine-owned state (task status, fact validity) free-text pages se bahar.
+* Read path read-only aur secret-free.
+
+---
+
+## 13. Teacher Agent (1000-Page Books)
+
+* Teacher pehle `outline/` tree se section dhoondhta hai, `read_source` se asli pages padhta hai, `concepts/` se worked solutions, fir samjhata hai.
+* **Poore worked solutions store karo** (statement, full steps, final answer, pages), page pointer nahi. Jin tutors ne strong accuracy di, sab ke prompt mai exact problem ka vetted solution tha.
+* Page references **system likhe**, un pages ki id se jo khuli; model type na kare (best retrieval ne sahi page 68.6% pe pehle rakha, aur LLM re-ranker ne page numbers gadh liye).
+* Concept page ke har field pe provenance: `book (page)`, `generated`, `human-reviewed`. "Common mistakes", figure descriptions aur practice questions zyadatar generated honge.
+* Book ka apna order default; LLM-extracted prerequisite links (F1 0.29-0.35, 28% galat edges ulte) sirf reviewed "pehle ye revise karo" suggestions.
+* Jis number ko book se copy nahi kiya, wo calculator tool se. Generated practice questions learner ko dikhne se pehle review. Seedha answer nahi, ek-ek step; learner aage badh sake.
+* Mastery aur review scheduling chhote code mai (jaise FSRS) attempt log ke upar; LLM mastery estimate chance level pe hai.
+* Out-of-book sawaalon ke liye alag test set: kisi published tutor ne uski refusal accuracy nahi mapi.
+
+---
+
+## 14. Inter-Agent Dependency Matrix
+
+| Consumer | Depends On | Kya Input Leta Hai? | Dependency Type |
+| :--- | :--- | :--- | :--- |
+| **Compiler** | `Ingestion & Parser Worker` | Parsed units, `outline/`, `graph.json`, real code lines | **Hard Blocking (Sequential)** |
+| **Verifier** | `Compiler` + execution agents | Draft articles, proposed answers, cited spans | **Hard Blocking (Gatekeeper)** |
+| **BA / Architect / Tech Lead** | `Coordinator` | Rewritten sub-queries, `project_id`, `snapshot_id` | **Parallel Trigger (agar eval mai fayda)** |
+| **PM Agent** | `BA` + `Architect` | `REQ-*` list, effort aur blast radius | **Fan-In Aggregation** |
+| **Troubleshooter / QA** | `Tech Lead` + `BA` | Expected behavior (BRD), endpoints/locators, past lessons | **Sequential Execution** |
+| **Sync & Impact Worker** | Git webhooks (PR merge) + QA results | Merged diffs, requirement-marked test results | **Event-Driven Async** |
+| **Teacher** | `outline/` + `concepts/` | Chapter hierarchy, page ranges, vetted solutions | **On-Demand Sequential** |
+
+---
+
+## 15. Build Order (Research ke Hisab se)
+
+1. **Measurement harness** (section 11): golden set aur grep+read baseline.
+2. **Retrieval aur ingestion, jo schema nahi badalte:** BM25 extension (pg_textsearch), reranker, ingestion gates, `search_result` citations, per-project partition.
+3. **Verifier ke tiers** aur wiki ke liye entity-existence check.
+4. **Link enforcement:** task ID merge gate, coverage contexts, suspect links, review queue.
+5. **Lesson loop sabse aakhir mai,** admission gate ke peeche; iska coding mai evidence sabse kamzor aur hazard sabse saaf hai.
+6. **Multi-agent split** sirf tab jab step 1 ka harness fayda dikhaye.
+
+Language-server se Graphify ke `INFERRED` edges ki batch confirmation baad ka option hai (har language ke liye alag toolchain chahiye).

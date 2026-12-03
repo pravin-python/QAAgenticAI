@@ -1,0 +1,139 @@
+# QAAgenticAI — 10-Agent Team & Google ADK Workflow Specification
+
+> **Design Principle:** Use **deterministic zero-LLM Python engines** wherever static parsing, hashing, graph math, or verification suffices; reserve **LLM agents (Google ADK)** for synthesis, reasoning, multi-source correlation, and interactive problem-solving.
+
+---
+
+## 1. The 10-Agent Team
+
+The system is organized into two distinct groups:
+- **Group A (6 Backend Knowledge Construction & Maintenance Agents):** Build, verify, and incrementally synchronize the Tri-Store.
+- **Group B (4 User & SDLC Execution Agents):** Consume the verified Tri-Store via read-only tools to answer questions, design systems, audit BRDs, and troubleshoot QA issues.
+
+### Group A: Knowledge Construction & Maintenance Agents (Backend Pipeline)
+
+| # | Agent Name | Execution Type | Core Responsibility | Output / Deliverable | Code Module |
+|---|---|---|---|---|---|
+| **1** | **Ingestion & Security Agent** | Deterministic Python | Receives Git repos, BRDs, and reference books; computes SHA-256 fingerprints; quarantines `.env`, private keys, and secrets before parsing. | Clean raw files in `raw_store/<project>/` + `sources/*.md` metadata cards. | [git_ingestor.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/git_ingestor.py), [secrets_gate.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/secrets_gate.py) |
+| **2** | **Document & Book Analyst Agent** | Deterministic Python (Docling / pypdf + 5 Gates) | Converts DOCX→PDF (LibreOffice), parses PDFs/DOCX/MD, runs 5 per-page quality gates against PDF text layer, builds PageIndex ToC tree, extracts atomic `REQ-*` items. | `outline/*.md`, `outline_nodes`, `requirements/REQ-*.md`, page-grounded `brd_chunk` units. | [brd_parser.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/brd_parser.py) |
+| **3** | **Code & Graph Analyst Agent** | Deterministic Python (Graphify CLI / AST + NetworkX) | Runs `graphify extract . --code-only` (Python 3.11+) or built-in zero-LLM AST + multi-lang extractor + Louvain/Leiden clustering; computes `body_sha256` & `callers_sha256`; extracts API endpoints & manifests. | `kg_nodes`, `kg_edges`, logical module communities, endpoint/manifest `facts`. | [code_analyzer.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/code_analyzer.py) |
+| **4** | **Knowledge Compiler Agent** | Deterministic + Optional LLM (NVIDIA NIM default) | Compiles structured Markdown wiki articles (`PROJECT_OVERVIEW.md`, `INDEX.md`, `architecture/`, `modules/`, `workflows/`, `requirements/`, `concepts/`) with `derived_from` hashes and contextual search chunks. | Draft wiki articles + `wiki_chunk` units for hybrid search. | [wiki_compiler.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/wiki_compiler.py) |
+| **5** | **Citation & Fact Verifier Agent** | Deterministic Gatekeeper | Validates every compiled article (ETF entity-existence check against the code graph) and every agent answer: each citation must match a span the tools returned during that question (the evidence ledger). Answers that fail are retried once and then replaced by an abstention. | Promotes articles to `status: verified` OR rejects with exact error list (max 2 compiler retries before `status: draft` quarantine). For answers: `grounded`, `abstained` or `rejected`. | [wiki_compiler.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/wiki_compiler.py), [citation_verifier.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/citation_verifier.py) |
+| **6** | **Sync & Impact Agent** | Deterministic Hash-Diff Engine | Triggered on Git commit/webhook, BRD v2 upload, or QA test result; diffs `body_sha256` & `callers_sha256` and traverses reverse dependencies to mark only affected modules/requirements `stale` and rebuild incrementally. | Incremental `snapshots` publish + updated `INDEX.md` & `log.md`. | [pipeline.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/pipeline.py) *(Phase 1.5 incremental diff)* |
+
+---
+
+### Group B: Execution & Problem-Solving Agents (Google ADK Team)
+
+| # | Agent Name | Google ADK Role | Core Responsibility | Primary KB Artifacts & Tools |
+|---|---|---|---|---|
+| **7** | **Project Coordinator & PM Agent** | Root `LlmAgent` / Router | Reads `PROJECT_OVERVIEW.md`, classifies intent (Quick Q&A, BRD Audit, Architecture Design, Bug Investigation, Book Teaching), routes simple questions directly or fans out complex tasks to specialists. | `PROJECT_OVERVIEW.md`, `INDEX.md`, `tasks/`, `list_projects` |
+| **8** | **Business Analyst (BA) Agent** | Specialist `LlmAgent` (Parallel branch) | Analyzes BRD specs, business rules, edge cases, acceptance criteria, and BRD-vs-Code contradictions. | `outline/`, `requirements/`, `workflows/`, `search(scope="brd")`, `query_facts("requirements")` |
+| **9** | **Solutions Architect & Tech Lead Agent** | Specialist `LlmAgent` (Parallel branch + Synthesizer) | Produces system design, API/DB change plans, call-graph blast-radius analysis, and step-by-step technical implementation plans. | `architecture/`, `modules/`, `decisions/`, `graph(...)`, `read_source(...)`, `query_facts("endpoints")` |
+| **10** | **Troubleshooter, QA & Teacher Agent** | Specialist `LlmAgent` (Parallel branch / Teaching mode) | Investigates bugs, validates live/code behavior, records root-cause learnings in `lessons/`, and teaches step-by-step worked examples from 1000-page reference books. | `lessons/`, `concepts/`, `modules/`, `read_source(...)`, `search(scope="all")` |
+
+> **Phase 1 Optimization:** In Phase 1, a single grounded Google ADK `LlmAgent` ([qa_agent/agent.py](file:///e:/Django_project/internal/QAAgenticAI/qa_agent/agent.py)) handles direct repo + BRD Q&A cleanly and cheaply. In Phase 2, the Coordinator adds Google ADK `ParallelAgent` + `SequentialAgent` fan-out for complex multi-domain requests.
+>
+> **Gate for the fan-out:** it ships only if `qa_kb.py eval --with-agent` shows it beats the single agent on the same golden questions (higher evidence hit, no worse abstention) by more than the confidence interval. Published benchmarks do not show complex scaffolds consistently beating a simple tool loop, and three parallel specialists cost roughly three times the tokens.
+>
+> **Write boundary:** Group B agents read through the tools and never write to the wiki or database directly. Where a row above says an agent "records" something (tasks, decisions, lessons), it emits a proposal event that the deterministic pipeline admits or rejects.
+>
+> **Framework knowledge (Phase 1.6):** a second pipeline identifies the framework of a repository and builds a reusable framework pack with a parallel research fan-out (Framework Detector, Research Coordinator, parallel Researchers, Report Writer, Pack Synthesizer, Pack Verifier, Conformance Runner). The research step runs the repository's `deep-research` skill. See [04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md); the Magento 2 wiring extractor is specified in [05_MAGENTO2_WIRING_EXTRACTOR.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/05_MAGENTO2_WIRING_EXTRACTOR.md).
+
+---
+
+## 2. End-to-End Agentic Workflows
+
+### Workflow 1: Knowledge Creation Flow (New Repo, BRD, or Book)
+
+```mermaid
+flowchart TD
+    IN["New Source<br/>(GitHub Repo / BRD PDF-DOCX / Book)"] --> A1["Step 1 [Sequential]<br/>Agent 1: Ingestion & Security<br/>SHA-256 + Raw Archive + Secrets Gate"]
+    A1 --> A2["Step 2A [Parallel]<br/>Agent 2: Document & Book Analyst<br/>Docling + 5 Page Gates + PageIndex + REQ-*"]
+    A1 --> A3["Step 2B [Parallel]<br/>Agent 3: Code & Graph Analyst<br/>Graphify / AST + Louvain Communities + Hashes"]
+    A2 --> A4["Step 3 [Sequential]<br/>Agent 4: Knowledge Compiler<br/>Generate modules/, outline/, architecture/,<br/>workflows/, requirements/ + Hybrid Chunks"]
+    A3 --> A4
+    A4 --> A5{"Step 4 [Sequential]<br/>Agent 5: Citation & Fact Verifier<br/>(ETF + Line/Page Bounds Gate)"}
+    A5 -->|"FAIL (retry < 2)"| A4
+    A5 -->|"FAIL (retry == 2)"| Q["Mark status: draft<br/>Log unverified entities"]
+    A5 -->|"PASS"| A6["Step 5 [Atomic Publish]<br/>Agent 6: Sync & Impact<br/>Flip active_snapshot_id in PostgreSQL +<br/>Git commit Wiki + Update INDEX.md & log.md"]
+    Q --> A6
+```
+
+---
+
+### Workflow 2: Query & Problem-Solving Flow (Google ADK)
+
+```mermaid
+flowchart TD
+    U["User / Developer / QA Query<br/>(English or Hinglish)"] --> C["Agent 7: Project Coordinator<br/>Reads PROJECT_OVERVIEW.md + Intent Classification"]
+    C -->|"Simple Fact / Lookup<br/>(Fast Path - Phase 1)"| FAST["Single Grounded ADK LlmAgent<br/>5 Read-Only Tools"]
+    C -->|"Complex Design / Audit / Debug<br/>(Parallel Fan-Out - Phase 2)"| PAR["Google ADK ParallelAgent"]
+    subgraph PAR["Parallel Specialist Evidence Gathering"]
+        BA["Agent 8: BA Agent<br/>BRD Rules & REQ-*"]
+        TL["Agent 9: Tech Lead Agent<br/>Graph Blast Radius & APIs"]
+        QA["Agent 10: Troubleshooter Agent<br/>Past Lessons & Edge Cases"]
+    end
+    PAR --> SYN["Solutions Architect Synthesis<br/>Unified Plan + Exact Raw Spans"]
+    FAST --> VER{"Deterministic Citation Verifier<br/>every citation must be in the evidence ledger"}
+    SYN --> VER
+    VER -->|"All citations retrieved"| OUT["Grounded Response +<br/>Verbatim Citations"]
+    VER -->|"Invalid / missing citations"| RETRY["One retry with the list<br/>of rejected citations"]
+    RETRY --> VER2{"Verifier again"}
+    VER2 -->|"Pass"| OUT
+    VER2 -->|"Fail"| ABS["Answer replaced by:<br/>No evidence found in the knowledge base<br/>+ what was searched"]
+```
+
+---
+
+### Workflow 3: Real-Time SDLC Upgrade Loop (Living Memory)
+
+```mermaid
+sequenceDiagram
+    participant Dev as Developer / QA / CI
+    participant PM as Agent 7 (Coordinator/PM)
+    participant Sync as Agent 6 (Sync & Impact)
+    participant QA as Agent 10 (Troubleshooter/QA)
+    participant KB as Tri-Store (Postgres + Git Wiki)
+
+    Dev->>PM: Event 1: New Task Created
+    PM->>KB: Write tasks/TASK-101.md linked to REQ-PAY-001 (status: planned)
+
+    Dev->>Sync: Event 2: Git Commit / PR Merged
+    Sync->>KB: Diff body_sha256 & callers_sha256 via reverse graph
+    Sync->>KB: Rebuild ONLY affected modules/*.md & requirements/*.md (~5% of wiki)
+
+    Dev->>QA: Event 3A: QA Tests PASS
+    QA->>KB: Update REQ-* status -> verified + attach test evidence
+
+    Dev->>QA: Event 3B: QA Test FAIL & Root-Cause Fix
+    QA->>KB: Append structured root cause + fix to lessons/<module>.md (confirmation_count++)
+```
+
+---
+
+## 3. Parallel vs. Sequential Execution & Dependency Matrix
+
+| Phase / Task | Execution Mode | Active Agents | Strict Dependency Rule |
+|---|---|---|---|
+| **Source Ingestion** | Sequential | Agent 1 (Ingestion & Security) | Runs first; blocks all downstream analyzers until secrets gate & SHA-256 lock pass. |
+| **Repo & Document Parsing** | Parallel | Agent 2 (Doc Analyst) ‖ Agent 3 (Code Analyst) | Both depend on Agent 1; fully independent of each other. |
+| **Wiki Compilation** | Sequential | Agent 4 (Knowledge Compiler) | Depends on both Agent 2 & Agent 3 so BRD `REQ-*` and code communities can be cross-linked. |
+| **Verification & Publish** | Sequential | Agent 5 (Verifier) → Agent 6 (Sync) | Depends on Agent 4; no snapshot flips `ready` before verification gates complete. |
+| **Simple Q&A Lookup** | Sequential (Fast Path) | Grounded ADK Q&A Agent → Citation Verifier | Single LLM loop using 5 read-only tools for low latency & token cost. |
+| **Complex Design / Audit** | Parallel Fan-Out → Merge | Coordinator → `[BA ‖ Tech Lead ‖ Troubleshooter]` → Architect → Verifier | Specialists gather raw evidence concurrently; Architect merges only verified spans. |
+| **1000-Page Book Teaching** | Sequential | Agent 10 (Teacher mode) | `outline/` ToC → `read_source` exact pages → `concepts/` worked examples → step-by-step explanation. |
+
+---
+
+## 4. Read-Only Retrieval Tool Contract (Used by All Group B Agents)
+
+Group B agents NEVER directly write to PostgreSQL or read arbitrary unindexed files. They interact strictly through 5 scoped, read-only tools ([src/retrieval/tools.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/tools.py)):
+
+1. **`list_projects()`** — Lists ingested projects, active snapshot IDs, and source counts.
+2. **`search(project_id, query, scope="all", top_k=8, merge_siblings=False)`** — Hybrid retrieval (BM25 or OR-FTS + `pg_trgm` + vector, RRF, cross-encoder reranker, Hinglish rewrite kept beside the original query). `scope` ∈ `all | code | brd | wiki`. Each result carries a ready `citation` and a `citable` flag; the response carries `engines` and `degraded` so weaker modes are visible.
+3. **`read_source(project_id, ref, start_line=1, end_line=120)`** — `ref` is a `unit_id`, `brd_page:<n>`, a wiki path, or a repo file path. Code is read with `git show` at the active snapshot's commit. Returns the text and its `citation`.
+4. **`graph(project_id, operation, target="", depth=2)`** — `operation` ∈ `callers | callees | affected | community_members | communities` over `kg_nodes` and `kg_edges`.
+5. **`query_facts(project_id, query_type, filter_value="")`** — Exact SQL rows for `summary`, `sources`, `requirements`, `outline`, `endpoints`, `tech_stack`, `files`, `modules`. `count` is the true total; `truncated` says when the listed rows are only the first part.
+
+**Citation contract.** Tools emit one format per kind, `[path:start-end@commit]` for code and `[doc:<source_id> p.start-end]` for documents, and record every citable span in a per-question evidence ledger. The agent copies citation strings; the verifier accepts only citations the ledger covers. Wiki chunks are `citable: false`. Full details: [02_DATA_SCHEMA_AND_RETRIEVAL.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/02_DATA_SCHEMA_AND_RETRIEVAL.md), section 3.

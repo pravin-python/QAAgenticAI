@@ -1,0 +1,326 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
+
+import typer
+from dotenv import load_dotenv
+from rich.console import Console
+from rich.json import JSON
+from rich.panel import Panel
+from rich.table import Table
+
+from src.config import ROOT_DIR, get_settings
+from src.db.schema import init_database
+from src.ingestion.living_memory import record_decision, record_lesson, record_task
+from src.ingestion.pipeline import ingest_brd, ingest_project, ingest_repository, sync_repository
+from src.providers.registry import get_provider_registry
+from src.retrieval.tools import list_projects as tool_list_projects
+from src.retrieval.tools import query_facts as tool_query_facts
+from src.retrieval.tools import search as tool_search
+
+load_dotenv(ROOT_DIR / ".env")
+
+app = typer.Typer(
+    name="qa-kb",
+    help="QAAgenticAI CLI — Tri-Store Knowledge Engine & Google ADK Multi-Agent Team",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+@app.command("init-db")
+def cmd_init_db() -> None:
+    """Initialize PostgreSQL tables and auto-detect extensions (pgvector, pg_textsearch, pg_trgm)."""
+    settings = get_settings()
+    caps = init_database(settings.database_url)
+    table = Table(title="PostgreSQL Knowledge Engine Initialized")
+    table.add_column("Extension / Capability")
+    table.add_column("Status")
+    table.add_row("pgcrypto", "Enabled" if caps.has_pgcrypto else "Fallback")
+    table.add_row("pg_trgm (symbol search)", "Enabled" if caps.has_pg_trgm else "ILIKE Fallback")
+    table.add_row("pg_textsearch (BM25)", "Enabled" if caps.has_pg_textsearch else "OR-FTS Fallback")
+    table.add_row("pgvector (halfvec)", "Enabled" if caps.has_pgvector else "NumPy Cosine Fallback")
+    console.print(table)
+
+
+@app.command("providers")
+def cmd_providers() -> None:
+    """Show configured dynamic providers (NVIDIA NIM, Gemini, OpenAI, Ollama) and active selections."""
+    registry = get_provider_registry(refresh=True)
+    summary = registry.summary()
+    console.print(Panel(JSON.from_data(summary), title="Dynamic Provider Configuration"))
+
+
+@app.command("ingest-repo")
+def cmd_ingest_repo(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug (e.g. ecommerce-app)"),
+    repo: str = typer.Option(..., "--repo", "-r", help="GitHub URL or local repository path"),
+    branch: Optional[str] = typer.Option(None, "--branch", "-b", help="Git branch to track"),
+    compile_wiki: bool = typer.Option(
+        False,
+        "--compile-wiki/--no-compile-wiki",
+        help="Use active LLM to enrich module wiki summaries (with ETF entity verification)",
+    ),
+    skip_embeddings: bool = typer.Option(
+        False,
+        "--skip-embeddings",
+        help="Skip dense embedding generation (lexical/graph only)",
+    ),
+) -> None:
+    """Clone/update a GitHub repo, build AST code graph, compile wiki, embed chunks, and publish snapshot."""
+    console.print(f"[bold cyan]Ingesting repository[/bold cyan] `{repo}` into project `{project}`...")
+    stats = ingest_repository(
+        project_id=project,
+        repo_source=repo,
+        branch=branch,
+        compile_wiki_with_llm=compile_wiki,
+        skip_embeddings=skip_embeddings,
+    )
+    console.print(Panel(JSON.from_data(stats), title=f"Repo Ingested: {project}"))
+
+
+@app.command("ingest-brd")
+def cmd_ingest_brd(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug (same slug as repo to link both)"),
+    file: Path = typer.Option(..., "--file", "-f", help="Path to BRD PDF, DOCX, or Markdown file"),
+    version: str = typer.Option("v1", "--version", "-v", help="BRD version label (e.g. v1, v2)"),
+    skip_embeddings: bool = typer.Option(False, "--skip-embeddings", help="Skip dense embeddings"),
+) -> None:
+    """Parse a BRD with per-page validation gates, build PageIndex outline, extract REQ-*, and publish snapshot."""
+    console.print(f"[bold cyan]Ingesting BRD[/bold cyan] `{file}` ({version}) into project `{project}`...")
+    stats = ingest_brd(
+        project_id=project,
+        brd_file=file,
+        version_label=version,
+        skip_embeddings=skip_embeddings,
+    )
+    console.print(Panel(JSON.from_data(stats), title=f"BRD Ingested: {project}"))
+
+
+@app.command("status")
+def cmd_status(
+    project: Optional[str] = typer.Option(None, "--project", "-p", help="Project slug (omit to list all projects)"),
+) -> None:
+    """Inspect ingested projects, snapshot counts, sources, and parsed coverage."""
+    if not project:
+        data = tool_list_projects()
+        console.print(Panel(JSON.from_data(data), title="Ingested Projects"))
+        return
+    summary = tool_query_facts(project_id=project, query_type="summary")
+    sources = tool_query_facts(project_id=project, query_type="sources")
+    console.print(Panel(JSON.from_data({"summary": summary, "sources": sources}), title=f"Project Status: {project}"))
+
+
+@app.command("search")
+def cmd_search(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    query: str = typer.Argument(..., help="Search query (English or Hinglish)"),
+    scope: str = typer.Option("all", "--scope", "-s", help="all | code | brd | wiki"),
+    top_k: int = typer.Option(6, "--top-k", "-k", help="Number of results"),
+) -> None:
+    """Test hybrid search + reranker directly without calling the chat agent."""
+    res = tool_search(project_id=project, query=query, scope=scope, top_k=top_k)
+    console.print(Panel(JSON.from_data(res), title=f"Hybrid Search ({scope})"))
+
+
+@app.command("sync-repo")
+def cmd_sync_repo(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    repo: Optional[str] = typer.Option(None, "--repo", "-r", help="Optional repo URL/path override"),
+    branch: Optional[str] = typer.Option(None, "--branch", "-b", help="Git branch to sync"),
+    compile_wiki: bool = typer.Option(
+        False,
+        "--compile-wiki/--no-compile-wiki",
+        help="Use active LLM to enrich impacted module wiki summaries",
+    ),
+    skip_embeddings: bool = typer.Option(False, "--skip-embeddings", help="Skip dense embeddings"),
+) -> None:
+    """Agent 6 (Sync & Impact): diff body/caller hashes and rebuild only impacted modules."""
+    console.print(f"[bold cyan]Incremental Sync (Agent 6)[/bold cyan] for project `{project}`...")
+    stats = sync_repository(
+        project_id=project,
+        repo_source=repo,
+        branch=branch,
+        compile_wiki_with_llm=compile_wiki,
+        skip_embeddings=skip_embeddings,
+    )
+    console.print(Panel(JSON.from_data(stats), title=f"Incremental Sync Complete: {project}"))
+
+
+@app.command("ingest-project")
+def cmd_ingest_project(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    repo: str = typer.Option(..., "--repo", "-r", help="GitHub URL or local repository path"),
+    brd: Path = typer.Option(..., "--brd", "-f", help="Path to BRD PDF, DOCX, or Markdown file"),
+    branch: Optional[str] = typer.Option(None, "--branch", "-b", help="Git branch to track"),
+    version: str = typer.Option("v1", "--version", "-v", help="BRD version label"),
+    compile_wiki: bool = typer.Option(False, "--compile-wiki/--no-compile-wiki", help="LLM wiki enrichment"),
+    skip_embeddings: bool = typer.Option(False, "--skip-embeddings", help="Skip dense embeddings"),
+) -> None:
+    """Workflow 1: Parse GitHub repo & BRD in parallel (Agent 2 || Agent 3) and publish one atomic snapshot."""
+    console.print(f"[bold cyan]Parallel Workflow 1 Ingest[/bold cyan] for `{project}`...")
+    stats = ingest_project(
+        project_id=project,
+        repo_source=repo,
+        brd_file=brd,
+        branch=branch,
+        version_label=version,
+        compile_wiki_with_llm=compile_wiki,
+        skip_embeddings=skip_embeddings,
+    )
+    console.print(Panel(JSON.from_data(stats), title=f"Project Ingested: {project}"))
+
+
+@app.command("ask")
+def cmd_ask(
+    question: str = typer.Argument(..., help="Question about the repo, BRD, or both"),
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    mode: str = typer.Option(
+        "auto",
+        "--mode",
+        help="Agent execution mode: auto (intent-routed) | single (fast) | team (parallel BA+TechLead+QA)",
+    ),
+    provider: Optional[str] = typer.Option(
+        None,
+        "--provider",
+        help="Override LLM provider dynamically (nvidia | gemini | openai | ollama)",
+    ),
+    model: Optional[str] = typer.Option(None, "--model", help="Override LLM model name"),
+) -> None:
+    """Ask the Google ADK agent (single or parallel multi-agent team) over the project's Knowledge Base."""
+    from qa_agent.agent import ask_agent
+
+    console.print(f"[bold green]Asking Google ADK ({mode})[/bold green] (project=`{project}`)...")
+    result = ask_agent(
+        question=question,
+        project_id=project,
+        provider_name=provider,
+        model_name=model,
+        mode=mode,
+    )
+    title = (
+        f"Grounded Answer [{result.get('agent_mode', mode)}]"
+        if result["grounded"]
+        else f"Answer ({result['verdict']})"
+    )
+    console.print(Panel(result["answer"], title=title))
+    meta = {
+        "agent_mode": result.get("agent_mode"),
+        "agents_invoked": result.get("agents_invoked", []),
+        "verdict": result["verdict"],
+        "verdict_reason": result["verdict_reason"],
+        "verification_mode": result["verification_mode"],
+        "attempts": result["attempts"],
+        "tool_calls": result["tool_calls"],
+        "searched": result["searched"],
+        "evidence": result["evidence"],
+        "valid_citations": result["valid_citations"],
+        "invalid_citations": result["invalid_citations"],
+    }
+    console.print(Panel(JSON.from_data(meta), title="Verification & Tool Trace"))
+
+
+@app.command("record-task")
+def cmd_record_task(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    task_id: str = typer.Option(..., "--id", help="Task ID (e.g. TASK-101)"),
+    title: str = typer.Option(..., "--title", help="Task title"),
+    status: str = typer.Option("planned", "--status", help="planned | in_progress | verified | blocked"),
+    reqs: str = typer.Option("", "--reqs", help="Comma-separated REQ-* IDs"),
+    commit: Optional[str] = typer.Option(None, "--commit", help="Linked Git commit SHA"),
+    test_result: Optional[str] = typer.Option(None, "--test-result", help="QA test status/summary"),
+    notes: str = typer.Option("", "--notes", help="Additional notes"),
+) -> None:
+    """Workflow 3: Record or update a task in tasks/TASK-*.md linked to REQ-* and commits."""
+    req_list = [r.strip() for r in reqs.split(",") if r.strip()]
+    out = record_task(
+        project_id=project,
+        task_id=task_id,
+        title=title,
+        status=status,
+        req_ids=req_list,
+        commit_sha=commit,
+        test_result=test_result,
+        notes=notes,
+    )
+    console.print(Panel(JSON.from_data(out), title=f"Task Recorded: {out['task_id']}"))
+
+
+@app.command("record-lesson")
+def cmd_record_lesson(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    module: str = typer.Option(..., "--module", "-m", help="Target module slug (scoped lesson file)"),
+    symptom: str = typer.Option(..., "--symptom", help="Observed QA failure or bug symptom"),
+    root_cause: str = typer.Option(..., "--root-cause", help="Verified root cause"),
+    fix: str = typer.Option(..., "--fix", help="Verified fix"),
+    evidence: str = typer.Option("", "--evidence", help="Code/test evidence span"),
+) -> None:
+    """Workflow 3: Append a scoped root-cause learning to lessons/<module>.md (never modifies PROJECT_OVERVIEW.md)."""
+    out = record_lesson(
+        project_id=project,
+        module_slug=module,
+        symptom=symptom,
+        root_cause=root_cause,
+        fix=fix,
+        evidence_span=evidence,
+    )
+    console.print(Panel(JSON.from_data(out), title=f"Lesson Recorded: {out['module']}"))
+
+
+@app.command("record-decision")
+def cmd_record_decision(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    adr_id: str = typer.Option(..., "--id", help="ADR ID (e.g. ADR-001)"),
+    title: str = typer.Option(..., "--title", help="Decision title"),
+    context: str = typer.Option(..., "--context", help="Architectural context"),
+    decision: str = typer.Option(..., "--decision", help="Chosen decision"),
+    consequences: str = typer.Option("", "--consequences", help="Trade-offs and consequences"),
+) -> None:
+    """Workflow 3: Record an Architecture Decision Record in decisions/ADR-*.md."""
+    out = record_decision(
+        project_id=project,
+        adr_id=adr_id,
+        title=title,
+        context=context,
+        decision=decision,
+        consequences=consequences,
+    )
+    console.print(Panel(JSON.from_data(out), title=f"ADR Recorded: {out['adr_id']}"))
+
+
+@app.command("eval")
+def cmd_eval(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    file: Path = typer.Option(..., "--file", "-f", help="Golden questions file (JSON Lines)"),
+    with_agent: bool = typer.Option(
+        False, "--with-agent", help="Also run the agent on every question (costs LLM calls)"
+    ),
+    mode: str = typer.Option("single", "--mode", help="Agent mode for --with-agent: single | team | auto"),
+    scope: str = typer.Option("all", "--scope", "-s", help="all | code | brd | wiki"),
+    top_k: int = typer.Option(8, "--top-k", "-k", help="Results per search"),
+    provider: Optional[str] = typer.Option(None, "--provider", help="Override LLM provider for --with-agent"),
+    model: Optional[str] = typer.Option(None, "--model", help="Override LLM model for --with-agent"),
+) -> None:
+    """Measure retrieval hit rate and, with --with-agent, compare single vs multi-agent team grounding."""
+    from src.eval.harness import run_eval
+
+    report = run_eval(
+        project_id=project,
+        golden_file=file,
+        with_agent=with_agent,
+        scope=scope,
+        top_k=top_k,
+        provider_name=provider,
+        model_name=model,
+        mode=mode,
+    )
+    console.print(Panel(JSON.from_data(report), title="Evaluation Report"))
+
+
+def main() -> None:
+    app()
+
+
+if __name__ == "__main__":
+    main()

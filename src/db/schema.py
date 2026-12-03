@@ -1,0 +1,400 @@
+from __future__ import annotations
+
+import re
+from typing import Optional
+
+import psycopg
+
+from src.db.connection import PostgresCapabilities, detect_capabilities, get_connection
+
+
+CORE_SCHEMA_SQL = """
+-- 1. Projects & Atomic Snapshot Registry
+CREATE TABLE IF NOT EXISTS projects (
+    project_id          TEXT PRIMARY KEY,
+    name                TEXT NOT NULL,
+    active_snapshot_id  BIGINT,
+    active_embed_model  TEXT,
+    wiki_path           TEXT,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS snapshots (
+    snapshot_id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    project_id          TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    status              TEXT NOT NULL CHECK (status IN ('building','validating','published','rolled_back','failed')),
+    wiki_git_commit     TEXT,
+    trigger_type        TEXT NOT NULL,
+    stats_json          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    published_at        TIMESTAMPTZ
+);
+
+-- 2. Immutable Source Registry (Git Mirrors, BRDs, Docs)
+CREATE TABLE IF NOT EXISTS sources (
+    source_id           TEXT PRIMARY KEY,
+    project_id          TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    source_type         TEXT NOT NULL CHECK (source_type IN ('github_repo','brd','book','tech_doc','api_spec','db_schema')),
+    display_name        TEXT NOT NULL,
+    uri                 TEXT NOT NULL,
+    version_label       TEXT NOT NULL,
+    content_sha256      TEXT NOT NULL,
+    parser_name         TEXT,
+    parser_version      TEXT,
+    page_count          INT,
+    pages_passed_gates  INT,
+    quarantined_pages   INT[] NOT NULL DEFAULT '{}',
+    trust_tier          TEXT NOT NULL DEFAULT 'raw_authoritative',
+    metadata            JSONB NOT NULL DEFAULT '{}'::jsonb,
+    ingested_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 3. Hierarchical Document Outline (PageIndex ToC Tree)
+CREATE TABLE IF NOT EXISTS outline_nodes (
+    node_id             TEXT PRIMARY KEY,
+    project_id          TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    snapshot_id         BIGINT NOT NULL,
+    source_id           TEXT NOT NULL REFERENCES sources(source_id) ON DELETE CASCADE,
+    parent_node_id      TEXT,
+    section_number      TEXT,
+    title               TEXT NOT NULL,
+    level               INT NOT NULL DEFAULT 1,
+    page_start          INT,
+    page_end            INT,
+    printed_page_label  TEXT,
+    summary             TEXT,
+    is_generated        BOOLEAN NOT NULL DEFAULT FALSE
+);
+CREATE INDEX IF NOT EXISTS idx_outline_proj_snap ON outline_nodes (project_id, snapshot_id, source_id);
+
+-- 4. Project-Partitioned Knowledge Units (Verbatim Code Symbols, BRD Clauses, Tables, Wiki Chunks)
+CREATE TABLE IF NOT EXISTS knowledge_units (
+    unit_id             TEXT NOT NULL,
+    project_id          TEXT NOT NULL,
+    snapshot_id         BIGINT NOT NULL,
+    source_id           TEXT NOT NULL,
+    unit_type           TEXT NOT NULL CHECK (unit_type IN (
+                            'code_symbol','code_file','brd_section','brd_table',
+                            'figure','wiki_chunk','outline_node'
+                        )),
+    parent_unit_id      TEXT,
+    outline_node_id     TEXT,
+    symbol_or_path      TEXT,
+    heading_path        TEXT,
+    content             TEXT NOT NULL,
+    context_prefix      TEXT,
+    indexed_text        TEXT NOT NULL,
+    content_sha256      TEXT NOT NULL,
+    commit_sha          TEXT,
+    line_start          INT,
+    line_end            INT,
+    pdf_page_start      INT,
+    pdf_page_end        INT,
+    printed_page_label  TEXT,
+    bbox_json           JSONB,
+    parser_version      TEXT NOT NULL,
+    is_generated        BOOLEAN NOT NULL DEFAULT FALSE,
+    trust_tier          TEXT NOT NULL DEFAULT 'raw_authoritative',
+    scope               TEXT NOT NULL DEFAULT 'default',
+    valid_from          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    valid_until         TIMESTAMPTZ,
+    metadata            JSONB NOT NULL DEFAULT '{}'::jsonb,
+    PRIMARY KEY (project_id, unit_id)
+) PARTITION BY LIST (project_id);
+
+-- 5. Reversible Embedding Side Table (Keyed by project + unit + model)
+CREATE TABLE IF NOT EXISTS embedding_models (
+    model_id            TEXT PRIMARY KEY,
+    provider            TEXT NOT NULL,
+    model_name          TEXT NOT NULL,
+    dimensions          INT NOT NULL,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS unit_embeddings (
+    project_id          TEXT NOT NULL,
+    unit_id             TEXT NOT NULL,
+    model_id            TEXT NOT NULL REFERENCES embedding_models(model_id),
+    content_sha256      TEXT NOT NULL,
+    embedding_arr       DOUBLE PRECISION[],
+    embed_status        TEXT NOT NULL CHECK (embed_status IN ('pending','ready','failed')) DEFAULT 'pending',
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (project_id, unit_id, model_id)
+) PARTITION BY LIST (project_id);
+
+-- 6. Code Knowledge Graph (Hydrated from Graphify / Tree-sitter AST)
+CREATE TABLE IF NOT EXISTS kg_nodes (
+    project_id          TEXT NOT NULL,
+    snapshot_id         BIGINT NOT NULL,
+    node_id             TEXT NOT NULL,
+    node_kind           TEXT NOT NULL,
+    name                TEXT NOT NULL,
+    community_id        TEXT,
+    source_path         TEXT,
+    line_start          INT,
+    line_end            INT,
+    commit_sha          TEXT,
+    body_sha256         TEXT,
+    callers_sha256      TEXT,
+    properties          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    PRIMARY KEY (project_id, snapshot_id, node_id)
+);
+CREATE INDEX IF NOT EXISTS idx_kg_nodes_lookup ON kg_nodes (project_id, snapshot_id, name);
+CREATE INDEX IF NOT EXISTS idx_kg_nodes_comm ON kg_nodes (project_id, snapshot_id, community_id);
+
+CREATE TABLE IF NOT EXISTS kg_edges (
+    project_id          TEXT NOT NULL,
+    snapshot_id         BIGINT NOT NULL,
+    src_node_id         TEXT NOT NULL,
+    dst_node_id         TEXT NOT NULL,
+    edge_kind           TEXT NOT NULL,
+    scope               TEXT NOT NULL DEFAULT 'global',
+    provenance_tag      TEXT NOT NULL CHECK (provenance_tag IN ('EXTRACTED','LSP_CONFIRMED','ORACLE_CONFIRMED','INFERRED','AMBIGUOUS','HUMAN_VERIFIED')),
+    confidence          REAL NOT NULL DEFAULT 1.0,
+    evidence_span       TEXT,
+    properties          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    PRIMARY KEY (project_id, snapshot_id, src_node_id, dst_node_id, edge_kind, scope)
+);
+CREATE INDEX IF NOT EXISTS idx_kg_edges_src ON kg_edges (project_id, snapshot_id, src_node_id);
+CREATE INDEX IF NOT EXISTS idx_kg_edges_dst ON kg_edges (project_id, snapshot_id, dst_node_id);
+
+-- 7. Extracted BRD Requirements (Permanent UID + Normative Hash)
+CREATE TABLE IF NOT EXISTS requirements (
+    req_uid             TEXT NOT NULL,
+    project_id          TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    snapshot_id         BIGINT NOT NULL,
+    source_id           TEXT NOT NULL REFERENCES sources(source_id) ON DELETE CASCADE,
+    section_anchor      TEXT NOT NULL,
+    title               TEXT NOT NULL,
+    statement           TEXT NOT NULL,
+    normative_sha256    TEXT NOT NULL,
+    category            TEXT NOT NULL DEFAULT 'functional',
+    status              TEXT NOT NULL DEFAULT 'not_verified',
+    pdf_page_start      INT,
+    pdf_page_end        INT,
+    evidence_unit_id    TEXT,
+    valid_from          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    valid_until         TIMESTAMPTZ,
+    PRIMARY KEY (project_id, req_uid, valid_from)
+);
+CREATE INDEX IF NOT EXISTS idx_reqs_active ON requirements (project_id, snapshot_id) WHERE valid_until IS NULL;
+
+-- 8. Bi-Temporal Scoped Facts (Exact SQL counts/listings for query_facts)
+CREATE TABLE IF NOT EXISTS facts (
+    fact_id             TEXT PRIMARY KEY,
+    project_id          TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    snapshot_id         BIGINT NOT NULL,
+    fact_type           TEXT NOT NULL,
+    subject_key         TEXT NOT NULL,
+    predicate           TEXT NOT NULL,
+    object_value        JSONB NOT NULL,
+    evidence_unit_id    TEXT,
+    evidence_span       TEXT NOT NULL,
+    confidence_tag      TEXT NOT NULL DEFAULT 'EXTRACTED',
+    scope               TEXT NOT NULL DEFAULT 'global',
+    valid_from          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    valid_until         TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_facts_active ON facts (project_id, snapshot_id, fact_type) WHERE valid_until IS NULL;
+
+-- 9. Append-only event log (tasks, merges, test runs, BRD versions, lesson candidates)
+CREATE TABLE IF NOT EXISTS events (
+    event_id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    project_id          TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    event_type          TEXT NOT NULL,
+    subject_key         TEXT,
+    payload             JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_events_subject ON events (project_id, event_type, subject_key);
+
+-- 10. Tasks
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id             TEXT NOT NULL,
+    project_id          TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    title               TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'planned',
+    requirement_ids     TEXT[] NOT NULL DEFAULT '{}',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (project_id, task_id)
+);
+
+-- 11. Requirement <-> task <-> commit <-> test <-> code links. Each link stores the fingerprint of
+--     both ends at the moment it was accepted; a changed end makes the link suspect.
+CREATE TABLE IF NOT EXISTS trace_links (
+    link_id             TEXT NOT NULL,
+    project_id          TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    src_kind            TEXT NOT NULL,
+    src_key             TEXT NOT NULL,
+    dst_kind            TEXT NOT NULL,
+    dst_key             TEXT NOT NULL,
+    link_type           TEXT NOT NULL,
+    origin              TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('candidate','active','suspect','closed')),
+    src_hash            TEXT,
+    dst_hash            TEXT,
+    evidence_span       TEXT,
+    valid_from          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    valid_until         TIMESTAMPTZ,
+    PRIMARY KEY (project_id, link_id)
+);
+CREATE INDEX IF NOT EXISTS idx_links_src ON trace_links (project_id, src_kind, src_key) WHERE valid_until IS NULL;
+CREATE INDEX IF NOT EXISTS idx_links_dst ON trace_links (project_id, dst_kind, dst_key) WHERE valid_until IS NULL;
+
+-- 12. Lessons learned from fixes and test results. Only 'admitted' lessons are shown to agents.
+CREATE TABLE IF NOT EXISTS lessons (
+    lesson_id           TEXT NOT NULL,
+    project_id          TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    module              TEXT NOT NULL,
+    scope               TEXT NOT NULL,
+    symptom             TEXT NOT NULL,
+    root_cause          TEXT NOT NULL,
+    fix                 TEXT,
+    origin              TEXT NOT NULL CHECK (origin IN ('fix_confirmed','failure_only')),
+    evidence            JSONB NOT NULL DEFAULT '[]'::jsonb,
+    source_event_ids    BIGINT[] NOT NULL DEFAULT '{}',
+    confirmations       INT NOT NULL DEFAULT 0,
+    contradictions      INT NOT NULL DEFAULT 0,
+    status              TEXT NOT NULL DEFAULT 'candidate' CHECK (status IN ('candidate','admitted','retired')),
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (project_id, lesson_id)
+);
+CREATE INDEX IF NOT EXISTS idx_lessons_module ON lessons (project_id, module) WHERE status = 'admitted';
+"""
+
+# Brings a database created by an earlier version up to date. Safe to run on every init.
+MIGRATIONS_SQL = """
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'kg_edges' AND column_name = 'scope'
+    ) THEN
+        ALTER TABLE kg_edges ADD COLUMN scope TEXT NOT NULL DEFAULT 'global';
+        ALTER TABLE kg_edges ADD COLUMN properties JSONB NOT NULL DEFAULT '{}'::jsonb;
+        ALTER TABLE kg_edges DROP CONSTRAINT IF EXISTS kg_edges_pkey;
+        ALTER TABLE kg_edges ADD PRIMARY KEY (project_id, snapshot_id, src_node_id, dst_node_id, edge_kind, scope);
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'kg_edges_provenance_tag_check'
+          AND conrelid = 'kg_edges'::regclass
+          AND pg_get_constraintdef(oid) LIKE '%ORACLE_CONFIRMED%'
+    ) THEN
+        ALTER TABLE kg_edges DROP CONSTRAINT IF EXISTS kg_edges_provenance_tag_check;
+        ALTER TABLE kg_edges ADD CONSTRAINT kg_edges_provenance_tag_check CHECK (
+            provenance_tag IN ('EXTRACTED','LSP_CONFIRMED','ORACLE_CONFIRMED','INFERRED','AMBIGUOUS','HUMAN_VERIFIED')
+        );
+    END IF;
+END $$;
+"""
+
+
+def _safe_partition_suffix(project_id: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "_", project_id.lower()).strip("_")
+    return cleaned[:40] or "default"
+
+
+def init_database(database_url: Optional[str] = None) -> PostgresCapabilities:
+    """Create all core tables and enable any available extensions (pgvector, pg_textsearch, pg_trgm)."""
+    with get_connection(database_url) as conn:
+        caps = detect_capabilities(conn)
+        with conn.cursor() as cur:
+            cur.execute(CORE_SCHEMA_SQL)
+            cur.execute(MIGRATIONS_SQL)
+            if caps.has_pgvector:
+                cur.execute(
+                    """
+                    ALTER TABLE unit_embeddings
+                    ADD COLUMN IF NOT EXISTS embedding_halfvec halfvec
+                    """
+                )
+        conn.commit()
+    return caps
+
+
+def ensure_project_partitions(
+    conn: psycopg.Connection,
+    project_id: str,
+    caps: Optional[PostgresCapabilities] = None,
+) -> None:
+    """Create isolated LIST partitions & indexes for a single project (eliminates cross-project BM25/vector leakage)."""
+    caps = caps or detect_capabilities(conn)
+    suffix = _safe_partition_suffix(project_id)
+    ku_part = f"knowledge_units_p_{suffix}"
+    emb_part = f"unit_embeddings_p_{suffix}"
+
+    from psycopg import sql
+
+    with conn.cursor() as cur:
+        cur.execute(
+            sql.SQL(
+                "CREATE TABLE IF NOT EXISTS {} PARTITION OF knowledge_units FOR VALUES IN ({})"
+            ).format(sql.Identifier(ku_part), sql.Literal(project_id))
+        )
+        cur.execute(
+            sql.SQL(
+                "CREATE TABLE IF NOT EXISTS {} PARTITION OF unit_embeddings FOR VALUES IN ({})"
+            ).format(sql.Identifier(emb_part), sql.Literal(project_id))
+        )
+
+        # Snapshot + active filter index
+        cur.execute(
+            f"""
+            CREATE INDEX IF NOT EXISTS idx_{suffix}_ku_snap
+            ON {ku_part} (snapshot_id, unit_type) WHERE valid_until IS NULL
+            """
+        )
+
+        # Lexical index: pg_textsearch BM25 if installed, else PostgreSQL GIN tsvector
+        if caps.has_pg_textsearch:
+            try:
+                cur.execute(
+                    f"""
+                    CREATE INDEX IF NOT EXISTS idx_{suffix}_ku_bm25
+                    ON {ku_part} USING bm25 (indexed_text)
+                    """
+                )
+            except Exception:
+                conn.rollback()
+                cur.execute(
+                    f"""
+                    CREATE INDEX IF NOT EXISTS idx_{suffix}_ku_fts
+                    ON {ku_part} USING gin (to_tsvector('english', indexed_text))
+                    """
+                )
+        else:
+            cur.execute(
+                f"""
+                CREATE INDEX IF NOT EXISTS idx_{suffix}_ku_fts
+                ON {ku_part} USING gin (to_tsvector('english', indexed_text))
+                """
+            )
+
+        # Symbol / path trigram index
+        if caps.has_pg_trgm:
+            cur.execute(
+                f"""
+                CREATE INDEX IF NOT EXISTS idx_{suffix}_ku_trgm
+                ON {ku_part} USING gin (symbol_or_path gin_trgm_ops)
+                """
+            )
+        else:
+            cur.execute(
+                f"""
+                CREATE INDEX IF NOT EXISTS idx_{suffix}_ku_sym
+                ON {ku_part} (symbol_or_path)
+                """
+            )
+
+        # Content hash cache lookup on embeddings
+        cur.execute(
+            f"""
+            CREATE INDEX IF NOT EXISTS idx_{suffix}_emb_hash
+            ON {emb_part} (model_id, content_sha256) WHERE embed_status = 'ready'
+            """
+        )
+
+    conn.commit()

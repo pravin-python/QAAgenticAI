@@ -1,0 +1,249 @@
+from __future__ import annotations
+
+"""Shared context and helpers for framework wiring extractors (Magento 2 today)."""
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
+
+from lxml import etree
+
+from src.frameworks.detector import SKIP_DIRS
+from src.ingestion.php_analyzer import PhpClass, PhpFile
+
+XSI_TYPE = "{http://www.w3.org/2001/XMLSchema-instance}type"
+AREAS = {"frontend", "adminhtml", "graphql", "webapi_rest", "webapi_soap", "crontab", "base"}
+MAX_FILE_BYTES = 2_000_000
+# directories that hold dependencies or build output and are never part of the project's own wiring
+WIRING_SKIP_DIRS = SKIP_DIRS | {"lib", "dev", "setup", "pub"}
+
+
+@dataclass
+class ModuleInfo:
+    name: str
+    root: str  # repo-relative posix dir; "." when the repository is the module
+    module_xml: str
+    sequence: List[str] = field(default_factory=list)
+
+
+class WiringContext:
+    """Collects nodes, edges, facts and findings while the extractors run."""
+
+    def __init__(
+        self,
+        repo_dir: Path,
+        commit_sha: str,
+        php_model: Dict[str, PhpClass],
+        php_files: Dict[str, PhpFile],
+        hyva_dirs: Optional[List[str]] = None,
+    ) -> None:
+        self.repo_dir = Path(repo_dir)
+        self.commit_sha = commit_sha
+        self.php_model = php_model
+        self.php_files = php_files
+        self.hyva_dirs = [d.rstrip("/") for d in (hyva_dirs or [])]
+        self.files: List[str] = []
+        self.modules: Dict[str, ModuleInfo] = {}
+        self.module_order: List[str] = []
+        self.themes: List[Tuple[str, str]] = []  # (repo-relative dir, area)
+        self.vtypes: Dict[str, str] = {}  # virtual type name -> base class
+        self.nodes: Dict[str, Dict[str, Any]] = {}
+        self.edges: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
+        self.facts: List[Dict[str, Any]] = []
+        self.notes: List[Dict[str, Any]] = []
+        self.children: Dict[str, List[str]] = {}
+        self._build_hierarchy()
+
+    # -- discovery ------------------------------------------------------
+    def scan_files(self) -> None:
+        found: List[str] = []
+        for dirpath, dirnames, filenames in os.walk(self.repo_dir):
+            dirnames[:] = sorted(d for d in dirnames if d not in WIRING_SKIP_DIRS)
+            for name in sorted(filenames):
+                full = Path(dirpath) / name
+                try:
+                    if full.stat().st_size > MAX_FILE_BYTES:
+                        continue
+                except OSError:
+                    continue
+                found.append(full.relative_to(self.repo_dir).as_posix())
+        self.files = found
+
+    def _build_hierarchy(self) -> None:
+        for fqcn, cls in self.php_model.items():
+            for parent in cls.extends + cls.implements:
+                self.children.setdefault(parent, []).append(fqcn)
+
+    def descendants(self, fqcn: str) -> List[str]:
+        seen: Set[str] = set()
+        stack = list(self.children.get(fqcn, []))
+        while stack:
+            c = stack.pop()
+            if c in seen:
+                continue
+            seen.add(c)
+            stack.extend(self.children.get(c, []))
+        return sorted(seen)
+
+    def ancestors(self, fqcn: str) -> List[str]:
+        seen: List[str] = []
+        stack = [fqcn]
+        while stack:
+            c = stack.pop(0)
+            cls = self.php_model.get(c)
+            if cls is None:
+                continue
+            for parent in cls.extends + cls.implements + cls.traits:
+                if parent not in seen:
+                    seen.append(parent)
+                    stack.append(parent)
+        return seen
+
+    def declaring_class(self, fqcn: str, method: str) -> Optional[str]:
+        """The class in the repository (the class itself or an ancestor) that declares `method`."""
+        for candidate in [fqcn] + self.ancestors(fqcn):
+            cls = self.php_model.get(candidate)
+            if cls and cls.method(method):
+                return candidate
+        return None
+
+    def module_for_path(self, rel: str) -> Optional[str]:
+        best: Optional[ModuleInfo] = None
+        for info in self.modules.values():
+            root = info.root
+            inside = root == "." or rel == root or rel.startswith(root + "/")
+            if inside and (best is None or len(info.root) > len(best.root) or best.root == "."):
+                best = info
+        return best.name if best else None
+
+    def in_hyva_dir(self, rel: str) -> bool:
+        return any(rel == d or rel.startswith(d + "/") for d in self.hyva_dirs)
+
+    # -- output ---------------------------------------------------------
+    def span(self, path: Optional[str], line: Optional[int]) -> str:
+        return f"{path or 'unknown'}:{line or 1}@{self.commit_sha[:10]}"
+
+    def node(
+        self,
+        node_id: str,
+        kind: str,
+        name: Optional[str] = None,
+        path: Optional[str] = None,
+        line: Optional[int] = None,
+        **props: Any,
+    ) -> str:
+        existing = self.nodes.get(node_id)
+        if existing is None:
+            self.nodes[node_id] = {
+                "node_id": node_id,
+                "node_kind": kind,
+                "name": name or node_id.split(":", 1)[-1],
+                "source_path": path,
+                "line_start": line,
+                "line_end": line,
+                "properties": dict(props),
+            }
+        else:
+            if path and not existing.get("source_path"):
+                existing["source_path"], existing["line_start"], existing["line_end"] = path, line, line
+            existing["properties"].update({k: v for k, v in props.items() if v is not None})
+        return node_id
+
+    def edge(
+        self,
+        src: str,
+        dst: str,
+        kind: str,
+        scope: str = "global",
+        provenance: str = "EXTRACTED",
+        path: Optional[str] = None,
+        line: Optional[int] = None,
+        **props: Any,
+    ) -> None:
+        key = (src, dst, kind, scope)
+        existing = self.edges.get(key)
+        decl = {"path": path, "line": line}
+        if existing is None:
+            self.edges[key] = {
+                "src": src,
+                "dst": dst,
+                "kind": kind,
+                "scope": scope,
+                "provenance": provenance,
+                "path": path,
+                "line": line,
+                "props": {**props, "declared_in": [decl] if path else []},
+            }
+            return
+        if path and decl not in existing["props"]["declared_in"]:
+            existing["props"]["declared_in"].append(decl)
+        existing["props"].update({k: v for k, v in props.items() if v is not None})
+        if provenance == "EXTRACTED":
+            existing["provenance"] = "EXTRACTED"
+
+    def note(self, kind: str, path: Optional[str], line: Optional[int], detail: str) -> None:
+        self.notes.append({"kind": kind, "path": path, "line": line, "detail": detail})
+
+    # -- classes --------------------------------------------------------
+    def class_ref(self, name: str) -> str:
+        n = (name or "").strip().lstrip("\\")
+        return f"mg:vtype:{n}" if n in self.vtypes else f"php:{n}"
+
+    def ensure_class(self, fqcn: str) -> str:
+        nid = f"php:{fqcn.lstrip(chr(92))}"
+        if nid not in self.nodes and fqcn.lstrip("\\") not in self.php_model:
+            self.node(nid, "php_external", fqcn.lstrip("\\"), external=True)
+        return nid
+
+    def ensure_ref(self, name: str) -> str:
+        ref = self.class_ref(name)
+        if ref.startswith("php:"):
+            self.ensure_class(ref[4:])
+        return ref
+
+    def ensure_method(self, fqcn: str, method: str) -> str:
+        nid = f"php:{fqcn}::{method}"
+        if nid not in self.nodes and not (self.php_model.get(fqcn) and self.php_model[fqcn].method(method)):
+            self.ensure_class(fqcn)
+            self.node(nid, "php_external_method", f"{fqcn}::{method}", fqcn=fqcn, method=method, external=True)
+        return nid
+
+
+# ----------------------------------------------------------------------
+# XML helpers
+# ----------------------------------------------------------------------
+def parse_xml(path: Path) -> Optional[Any]:
+    parser = etree.XMLParser(resolve_entities=False, no_network=True, load_dtd=False, remove_comments=True, huge_tree=False)
+    try:
+        return etree.parse(str(path), parser).getroot()
+    except (etree.XMLSyntaxError, OSError, ValueError):
+        return None
+
+
+def elements(parent: Any) -> Iterator[Any]:
+    for child in parent:
+        if isinstance(child.tag, str):
+            yield child
+
+
+def local(el: Any) -> str:
+    tag = el.tag
+    return tag.split("}", 1)[1] if isinstance(tag, str) and "}" in tag else tag
+
+
+def area_of_etc(rel: str) -> str:
+    """etc/di.xml -> global; etc/frontend/di.xml -> frontend."""
+    parts = rel.split("/")
+    if "etc" in parts:
+        idx = parts.index("etc")
+        rest = parts[idx + 1 : -1]
+        if rest and rest[0] in AREAS:
+            return rest[0]
+    return "global"
+
+
+def as_bool(value: Optional[str], default: bool = False) -> bool:
+    if value is None:
+        return default
+    return value.strip().lower() in {"true", "1", "yes"}

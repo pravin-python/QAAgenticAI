@@ -1,0 +1,137 @@
+from __future__ import annotations
+
+import re
+from typing import Optional
+
+from google.adk.agents import LlmAgent, ParallelAgent, SequentialAgent
+
+from qa_agent.team.specialists import (
+    build_ba_agent,
+    build_qa_troubleshooter_agent,
+    build_synthesizer_agent,
+    build_tech_lead_agent,
+)
+from src.config import get_settings
+from src.providers.registry import get_provider_registry
+from src.retrieval.tools import list_projects, query_facts
+
+
+# Deterministic complexity signals for Workflow 2 intent routing (fast path vs parallel fan-out)
+_MULTI_DOMAIN_PATTERNS = [
+    r"\b(design|architect|architecture|plan|refactor|migrate|migration)\b",
+    r"\b(blast\s*radius|impact\s*analysis|what\s+will\s+break|kya\s+break|affected)\b",
+    r"\b(audit|contradict|gap|mismatch|compare|drift|vs\.?|versus)\b",
+    r"\b(test\s*plan|test\s*cases|edge\s*cases|regression|root\s*cause|troubleshoot|investigate)\b",
+    r"\b(brd.*code|code.*brd|requirements?.*implement|implement.*requirements?)\b",
+]
+
+
+def classify_query_complexity(question: str) -> str:
+    """
+    Deterministic intent router for Workflow 2:
+    Returns 'team' for multi-domain design / audit / blast-radius / QA planning queries,
+    or 'single' for fast direct lookups (saving ~3x tokens on simple queries).
+    """
+    text = (question or "").lower()
+    hits = sum(1 for pat in _MULTI_DOMAIN_PATTERNS if re.search(pat, text))
+    if hits >= 1:
+        return "team"
+    if len(text.split()) >= 22 and any(w in text for w in ("and", "aur", "both", "dono", "also")):
+        return "team"
+    return "single"
+
+
+def _load_project_overview(project_id: Optional[str]) -> str:
+    if not project_id:
+        return ""
+    settings = get_settings()
+    overview_file = settings.wiki_dir / project_id / "PROJECT_OVERVIEW.md"
+    if not overview_file.exists():
+        return ""
+    lines = overview_file.read_text(encoding="utf-8", errors="replace").splitlines()[:180]
+    return "\n\n## Active Project Overview\n" + "\n".join(lines)
+
+
+def build_parallel_research_pipeline(
+    project_id: Optional[str] = None,
+    provider_name: Optional[str] = None,
+    model_name: Optional[str] = None,
+) -> SequentialAgent:
+    """
+    Workflow 2 Parallel Fan-Out Pipeline:
+      ParallelAgent([BA Agent, Tech Lead Agent, QA Troubleshooter Agent])
+        -> Solutions Architect Synthesizer
+    """
+    ba = build_ba_agent(project_id=project_id, provider_name=provider_name, model_name=model_name)
+    tech_lead = build_tech_lead_agent(
+        project_id=project_id, provider_name=provider_name, model_name=model_name
+    )
+    qa = build_qa_troubleshooter_agent(
+        project_id=project_id, provider_name=provider_name, model_name=model_name
+    )
+    fanout = ParallelAgent(
+        name="specialist_parallel_fanout",
+        description=(
+            "Runs Business Analyst (Agent 8), Tech Lead (Agent 9), and QA Troubleshooter (Agent 10) "
+            "concurrently to gather grounded evidence from BRDs, code graphs, and QA lessons."
+        ),
+        sub_agents=[ba, tech_lead, qa],
+    )
+    synthesizer = build_synthesizer_agent(
+        project_id=project_id, provider_name=provider_name, model_name=model_name
+    )
+    return SequentialAgent(
+        name="multi_agent_analysis_team",
+        description=(
+            "End-to-end multi-agent workflow: fans out to BA, Tech Lead, and QA Troubleshooter in "
+            "parallel, then synthesizes one citation-verified technical answer or plan."
+        ),
+        sub_agents=[fanout, synthesizer],
+    )
+
+
+def build_coordinator_agent(
+    single_agent: LlmAgent,
+    project_id: Optional[str] = None,
+    provider_name: Optional[str] = None,
+    model_name: Optional[str] = None,
+) -> LlmAgent:
+    """
+    Agent 7 — Project Coordinator & PM Agent (Root Agent for `adk web .`).
+    Routes simple lookups to `qa_knowledge_agent` (fast path) and complex multi-domain
+    design, BRD-vs-code audit, blast-radius, or QA planning queries to `multi_agent_analysis_team`.
+    """
+    adk_model = get_provider_registry().get_adk_model(
+        provider_name=provider_name, model_name=model_name
+    )
+    team_pipeline = build_parallel_research_pipeline(
+        project_id=project_id,
+        provider_name=provider_name,
+        model_name=model_name,
+    )
+    instruction = (
+        "You are Agent 7 (Project Coordinator & PM Agent) for QAAgenticAI.\n"
+        "Your job is to understand the user's request and delegate to the right sub-agent:\n"
+        "1. For **simple factual lookups** (single endpoint, single file, single REQ-*, quick explanation), "
+        "transfer to `qa_knowledge_agent` (fast single-agent path).\n"
+        "2. For **complex multi-domain requests** (new feature design, BRD-vs-Code audit, blast-radius / "
+        "impact analysis, regression/test planning, multi-module debugging), transfer to "
+        "`multi_agent_analysis_team` (parallel BA + Tech Lead + QA Troubleshooter fan-out + Synthesizer).\n"
+        "3. If the user asks which projects exist in the KB, call `list_projects()` directly.\n"
+        "4. Never answer code or BRD questions from memory — always delegate to a grounded sub-agent.\n"
+        + _load_project_overview(project_id)
+    )
+    if project_id:
+        instruction += f"\n\nDefault active `project_id`: `{project_id}`."
+
+    return LlmAgent(
+        name="qa_coordinator_agent",
+        model=adk_model,
+        description=(
+            "Agent 7 (Project Coordinator & PM): routes simple queries to the fast Q&A agent "
+            "and complex design/audit/QA queries to the parallel multi-agent specialist team."
+        ),
+        instruction=instruction,
+        tools=[list_projects, query_facts],
+        sub_agents=[single_agent, team_pipeline],
+    )

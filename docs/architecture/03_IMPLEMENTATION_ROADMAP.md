@@ -1,0 +1,128 @@
+# QAAgenticAI — Phased Implementation Roadmap & Acceptance Gates
+
+This roadmap sequences the full Tri-Store + 10-Agent architecture into clean, independently testable milestones so each phase delivers immediate value without over-engineering.
+
+---
+
+## Phase 1 — Core GitHub + BRD Knowledge Base & Grounded ADK Q&A (DONE)
+
+**Goal:** Ingest a GitHub repo and BRD into PostgreSQL 17 + Git-backed wiki, and answer questions via Google ADK with verbatim citations and dynamic provider switching (NVIDIA NIM default).
+
+### Delivered Components
+- [x] **Dynamic Multi-Provider Registry:** [providers.yaml](file:///e:/Django_project/internal/QAAgenticAI/providers.yaml), [src/providers/registry.py](file:///e:/Django_project/internal/QAAgenticAI/src/providers/registry.py) (`nvidia` default, `gemini`, `openai`, `ollama`, runtime registration).
+- [x] **PostgreSQL 17 Canonical Store:** [src/db/schema.py](file:///e:/Django_project/internal/QAAgenticAI/src/db/schema.py), [src/db/repository.py](file:///e:/Django_project/internal/QAAgenticAI/src/db/repository.py) (`pgvector 0.8.2` enabled, `pg_trgm 1.6` enabled, `LIST` partitioning, atomic snapshots, carry-forward, `embedding_cache`).
+- [x] **GitHub & BRD Ingestion + Quality Gates:** [secrets_gate.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/secrets_gate.py), [git_ingestor.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/git_ingestor.py), [code_analyzer.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/code_analyzer.py), [brd_parser.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/brd_parser.py).
+- [x] **Core Wiki Compiler:** [wiki_compiler.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/wiki_compiler.py) (`PROJECT_OVERVIEW.md`, `INDEX.md`, `schema.md`, `log.md`, `sources/`, `outline/`, `modules/`, `requirements/` + ETF entity verification).
+- [x] **Hybrid Search + 5 Read-Only ADK Tools + Agent + CLI:** [hybrid_search.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/hybrid_search.py), [citation_verifier.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/citation_verifier.py), [tools.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/tools.py), [qa_agent/agent.py](file:///e:/Django_project/internal/QAAgenticAI/qa_agent/agent.py), [src/cli.py](file:///e:/Django_project/internal/QAAgenticAI/src/cli.py).
+- [x] **Grounding Gate:** [evidence.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/evidence.py) (per-question evidence ledger, one citation format per kind), [citation_verifier.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/citation_verifier.py) (a citation must match a retrieved span), [grounding.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/grounding.py) (one retry, then programmatic abstention; `STRICT_GROUNDING`).
+- [x] **Retrieval Hardening:** `read_source` pinned to the active snapshot's commit with no working-tree fallback; `engines` / `degraded` on every search; wiki cap; exact totals in `query_facts`; failed builds return carried-forward rows to the active snapshot.
+- [x] **Evaluation Harness:** [src/eval/harness.py](file:///e:/Django_project/internal/QAAgenticAI/src/eval/harness.py) and `qa_kb.py eval` (retrieval hit rate, evidence hit, abstention recall, false abstention, each with a 95% interval). Example file: `docs/eval/golden_questions.example.jsonl`.
+- [x] **Unit Test Suite:** 25/25 passing tests across providers, secrets gate, BRD page gates, ETF and citation verifiers, AST analyzer, evidence ledger, grounding gate (with a scripted ADK runner), search degradation reporting, commit pinning, and the evaluation harness. **Not covered:** anything that needs a live PostgreSQL (the SQL in `read_source`, `query_facts`, `restore_carried_rows`) or a live LLM.
+
+### Phase 1 Live Smoke Test Gate (Run Next)
+1. Paste real `NVIDIA_API_KEY` into `.env`.
+2. Ingest 1 real GitHub repo (`qa_kb.py ingest-repo --project <slug> --repo <url-or-path>`).
+3. Ingest 1 real BRD (`qa_kb.py ingest-brd --project <slug> --file <brd.pdf>`).
+4. Run `qa_kb.py search --project <slug> "..."` and check `engines` and `degraded`. An empty `degraded` list means BM25, vectors and the reranker all ran; `lexical_fallback:builtin_fts_ranking` means `pg_textsearch` is missing.
+5. Verify `qa_kb.py ask --project <slug> "..."` returns `verdict: grounded` with `[path:lines@commit]` and `[doc:<source_id> p.X-Y]` citations and `verification_mode: ledger`, and returns `"No evidence found in the knowledge base."` for an out-of-scope query.
+6. Write the first golden file (start with 30–50 real questions, a quarter of them unanswerable) and record the baseline: `qa_kb.py eval --project <slug> --file <golden.jsonl> --with-agent`. Every later retrieval change is compared with this run. Grow the file toward 200+; small sets only show large changes.
+
+### Known Phase 1 Limits
+- While an ingest is running, the active snapshot does not see rows of the sources that are being carried forward; older snapshots keep no rows, so there is no rollback or "as of" query.
+- Vector search is an exact scan (no ANN index). `pgvector` is at 0.8.2; move to 0.8.4 or later before adding an HNSW index, because 0.8.3 and 0.8.4 fixed HNSW corruption and graph-repair bugs.
+- Citation verification proves a span was retrieved, not that it supports the sentence citing it.
+
+---
+
+## Phase 1.5 — Full 14-Folder Tri-Store Wiki, Verifier Retry Loop & Incremental Sync (NEXT)
+
+**Goal:** Align Plane 1 & Plane 3 100% with the Master Tri-Store spec and add Agent 6 incremental diff syncing.
+
+### Engineering Tasks
+1. **Tri-Store Folder Alignment:**
+   - Standardize `<DATA_DIR>/raw_store/<project_id>/` and `<DATA_DIR>/knowledge/<project_id>/` (keeping backward compatibility with existing `data/raw` & `data/wiki` via config).
+   - Scaffold & maintain all 14 wiki artifacts:
+     - Auto-compile `architecture/API_CATALOG.md`, `architecture/TECH_STACK.md`, `architecture/DATA_MODELS.md` from extracted code facts & manifests.
+     - Auto-compile `workflows/*.md` by tracing `endpoint -> handler -> service -> repository` call chains from `graph_edges`.
+     - Initialize clean templates + schema headers for `concepts/`, `tasks/`, `decisions/`, and `lessons/`.
+2. **Compiler ↔ Verifier Retry Loop (Agent 4 ↔ Agent 5):**
+   - When ETF entity verification fails on an LLM-generated wiki draft, feed the exact list of ungrounded symbols back to the Compiler for **up to 2 retries**; quarantine as `status: draft` if retry 2 still fails.
+3. **Agent 6 — Incremental Sync & Impact (`qa_kb.py sync-repo`):**
+   - Compare incoming `body_sha256` & `callers_sha256` against the previous ready snapshot.
+   - Traverse reverse `graph_edges` to identify impacted modules & linked `REQ-*` items.
+   - Recompile and re-embed **only** affected units/modules; publish a new atomic snapshot and append diff summary to `log.md`.
+4. **Optional Dedicated KB GitHub Sync (`qa_kb.py push-wiki`):**
+   - Push `<DATA_DIR>/knowledge/<project_id>/` to a separate team KB GitHub repository without touching the application's source repo.
+5. **Parallel Ingestion Runner (`qa_kb.py ingest-project`):**
+   - Run Agent 2 (BRD) and Agent 3 (Code) in parallel via `concurrent.futures` when both repo & BRD are supplied together.
+6. **Retrieval Hardening, part 2:**
+   - **Snapshot carry-forward inside the publish transaction** (or row validity ranges instead of moving `snapshot_id`), so the active snapshot is complete during a build and earlier snapshots stay queryable.
+   - **`pg_textsearch` required outside development**; `init-db` fails loudly when it is missing in a production profile.
+   - **Per-claim support check:** after the ledger check, a small checker model screens each (claim, cited span) pair and an LLM judge settles only disputed pairs. Threshold tuned on the golden set.
+   - **`PROJECT_OVERVIEW.md` generated from facts only**, or delivered as a tool result, so no repository text sits in the system prompt.
+   - **Fusion weights tuned** on the golden set from the logged `branch_ranks`.
+   - **PostgreSQL integration test** on a throwaway database for `read_source`, `query_facts` and the snapshot paths.
+
+### Phase 1.5 Acceptance Criteria
+- Re-ingesting a 1-file commit rebuilds only the impacted module(s) and skips >90% of unchanged embeddings via `embedding_cache`.
+- Every compiled `architecture/*.md` and `workflows/*.md` passes ETF verification with zero ungrounded identifiers.
+- `qa_kb.py eval` on the golden file shows retrieval hit rate and abstention recall no worse than the Phase 1 baseline after each change, and `degraded` is empty on every search.
+- A query issued while an ingest is running returns the same results as before the ingest started.
+
+---
+
+## Phase 1.6 — Framework Detection, Framework Packs & Framework Wiring
+
+**Goal:** Make the graph and the knowledge base understand the framework a repository is built on. Design: [04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md) and, for Magento 2, [05_MAGENTO2_WIRING_EXTRACTOR.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/05_MAGENTO2_WIRING_EXTRACTOR.md).
+
+### Engineering Tasks
+1. **Code graph base layer (do first):** load Graphify's `graph.json` for real or drop the `graphify:` label; replace the regex parser for PHP with a tree-sitter pass that yields namespaces, fully qualified class names, methods, `extends` / `implements` and constructor types.
+2. **Framework Detector:** extend `extract_repo_manifests` to read `composer.json`, lock files, `pom.xml`, `Gemfile`, `go.mod` and marker files; write `framework` facts with version and evidence span, one set per sub-root.
+3. **Framework pack registry:** shared `_frameworks/<framework>/<version>/` raw store, wiki and pseudo-project partition; `search(..., scope="framework")`.
+4. **Research fan-out with the `deep-research` skill** ([src/skill/deep-research](file:///e:/Django_project/internal/QAAgenticAI/src/skill/deep-research/SKILL.md)): coordinator, one researcher per fixed topic in a single parallel batch on the cheaper model tier, report writer; then page snapshots for every cited URL, the Pack Synthesizer, the Pack Verifier and human review of `rules.yaml`.
+5. **Magento 2 pack and extractor:** the spike on existing tools, schema changes to `kg_edges`, the fixture module, then extractors in the order given in document 05.
+6. **Conformance Runner:** official linters plus graph-query rules, findings compiled into `customizations/` with a span in project code and a source in the pack.
+
+### Phase 1.6 Acceptance Criteria
+- The detector names framework and version, with an evidence span, for every repository in a test set.
+- Every rule and syntax example in a published pack matches a stored official page verbatim; no rule is active without human approval.
+- A second project on the same framework version triggers no research.
+- On the Magento fixture module the extractor's edge list equals the expected list; on a real install, declared preferences, plugins and observers agree with the oracles to the agreed level.
+- Wiring questions in the golden file are answered with citations into the XML files.
+
+---
+
+## Phase 2 — Google ADK Multi-Agent Team & Living SDLC Memory
+
+**Goal:** Upgrade from single-agent Q&A to the 10-Agent architecture with parallel specialist fan-out, BRD-vs-Code gap auditing, living QA lessons, and 1000-page reference book teaching.
+
+### Engineering Tasks
+1. **Google ADK Multi-Agent Orchestration (`qa_agent/team/`):**
+   - **Agent 7 (`coordinator_agent`):** Intent classifier & router reading `PROJECT_OVERVIEW.md` + `INDEX.md`.
+   - **Fast Path:** Simple factual queries route directly to the single Q&A agent (Phase 1 behavior).
+   - **Complex Fan-Out Path (`SequentialAgent` + `ParallelAgent`):**
+     - **Agent 8 (`ba_agent`):** BRD rules, `REQ-*` acceptance criteria, BRD-vs-Code drift audit.
+     - **Agent 9 (`architect_agent`):** Blast-radius graph analysis, API/DB impact, step-by-step design plan.
+     - **Agent 10 (`qa_troubleshooter_agent`):** Past `lessons/<module>.md` lookup, edge-case matrix, failure root-cause analysis.
+   - **Synthesis + Deterministic Citation Gate:** Merges specialist findings and verifies all citations before output.
+2. **Workflow 3 — Real-Time Upgrade Loop:**
+   - CLI / API commands to record tasks (`tasks/TASK-*.md` linked to `REQ-*`), mark `REQ-*` verified on test pass, and append structured root-cause fixes to `lessons/<module>.md` with `confirmation_count`.
+   - Git webhook listener (FastAPI microservice) triggering Agent 6 incremental sync automatically on PR merge.
+3. **1000-Page Reference Book Mode (`qa_kb.py ingest-book`):**
+   - Ingest large PDFs into `raw_store/<project>/books/`, build hierarchical `outline/` PageIndex trees, extract `concepts/` worked examples, and enable sequential Teacher mode in Agent 10.
+
+### Phase 2 Acceptance Criteria
+- Complex prompt (*"Design refund flow + check existing code blast radius + check BRD rules"*) runs BA, Tech Lead, and Troubleshooter concurrently and returns a single citation-verified plan.
+- **The fan-out is kept only if it measures better.** On the golden file's multi-domain questions, `qa_kb.py eval --with-agent` must show the team beating the single agent on evidence hit, with abstention recall no worse, by more than the confidence interval. If it does not, the single agent with role prompts stays.
+- Recording a bug fix in `lessons/<module>.md` causes future queries on that module to surface the lesson without increasing `PROJECT_OVERVIEW.md` beyond 200 lines.
+
+---
+
+## Phase 3 — Autonomous QA Execution & CI/CD Integration
+
+**Goal:** Close the loop from Knowledge Base → Automated Test Generation & Live Execution → Self-Improving Lessons.
+
+### Engineering Tasks
+- Generate traceable test plans & Playwright/Pytest test suites directly from `requirements/REQ-*.md` + `workflows/*.md`.
+- Integrate browser/API test execution results back into `tasks/` and `lessons/` automatically.
+- Expose GitHub PR review bot & Jira/Linear sync hooks powered by the verified Tri-Store.

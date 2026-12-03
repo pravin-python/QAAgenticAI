@@ -1,0 +1,316 @@
+# QAAgenticAI — PostgreSQL 17 Schema, Ingestion Gates & Hybrid Retrieval
+
+> **Code References:** [src/db/schema.py](file:///e:/Django_project/internal/QAAgenticAI/src/db/schema.py) · [src/db/repository.py](file:///e:/Django_project/internal/QAAgenticAI/src/db/repository.py) · [src/retrieval/hybrid_search.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/hybrid_search.py) · [src/retrieval/evidence.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/evidence.py) · [src/retrieval/citation_verifier.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/citation_verifier.py) · [src/retrieval/grounding.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/grounding.py) · [src/eval/harness.py](file:///e:/Django_project/internal/QAAgenticAI/src/eval/harness.py)
+>
+> This document describes what the code does today. Where the code is weaker than the target design, the gap is stated in section 5 instead of being described as done.
+
+---
+
+## 1. Plane 2 — PostgreSQL 17 Canonical Schema
+
+All relational state, embeddings, the code graph, document outlines and time-stamped facts live in one PostgreSQL 17 database (`qa_agentic_ai`).
+
+### Extensions (detected on `init-db`)
+
+| Extension | Role | When absent |
+|---|---|---|
+| `pgvector` | `halfvec` column and cosine distance (`<=>`). **No ANN index is created yet**, so vector search is an exact scan of the project partition. | `DOUBLE PRECISION[]` + NumPy cosine similarity (development only) |
+| `pg_trgm` | Trigram GIN index on `symbol_or_path` for identifier and path lookup | Case-insensitive `ILIKE` |
+| `pg_textsearch` | BM25 ranking (`<@>`) | Built-in full-text search with **OR semantics** and `ts_rank_cd` |
+| `pgcrypto` | Hash and ID helpers | Python `hashlib.sha256` |
+
+> **The full-text fallback is a real quality loss, not an equivalent.** OR semantics protects recall, but `ts_rank_cd` has no BM25 term weighting; in an independent test built-in ranking scored 0.33 nDCG@10 against 0.69 for BM25. Every `search` result now reports which engine ran (`engines.lexical` = `bm25` or `fts_or`) and lists `lexical_fallback:builtin_fts_ranking` under `degraded`. Install `pg_textsearch` before trusting retrieval numbers.
+
+### Core tables
+
+```mermaid
+erDiagram
+    projects ||--o{ snapshots : "owns"
+    projects ||--o{ sources : "registers"
+    snapshots ||--o{ knowledge_units : "contains"
+    snapshots ||--o{ outline_nodes : "contains"
+    snapshots ||--o{ kg_nodes : "contains"
+    snapshots ||--o{ kg_edges : "contains"
+    snapshots ||--o{ requirements : "contains"
+    snapshots ||--o{ facts : "contains"
+    knowledge_units ||--o{ unit_embeddings : "embedded_as"
+    embedding_models ||--o{ unit_embeddings : "produced_by"
+
+    projects {
+        text project_id PK
+        text name
+        bigint active_snapshot_id
+        text active_embed_model
+        text wiki_path
+    }
+    snapshots {
+        bigint snapshot_id PK
+        text project_id FK
+        text status "building | validating | published | rolled_back | failed"
+        text wiki_git_commit
+        text trigger_type
+        jsonb stats_json
+    }
+    sources {
+        text source_id PK
+        text project_id FK
+        text source_type "github_repo | brd | book | tech_doc | api_spec | db_schema"
+        text version_label "commit SHA or document version"
+        text content_sha256
+        text parser_name
+        text parser_version
+        int page_count
+        int pages_passed_gates
+        int_array quarantined_pages
+        text trust_tier
+        jsonb metadata
+    }
+    knowledge_units {
+        text unit_id PK
+        text project_id PK "LIST partition key"
+        bigint snapshot_id
+        text source_id
+        text unit_type "code_symbol | code_file | brd_section | brd_table | figure | wiki_chunk | outline_node"
+        text symbol_or_path "path::symbol for code"
+        text heading_path
+        text content
+        text context_prefix
+        text indexed_text
+        text content_sha256
+        text commit_sha
+        int line_start
+        int line_end
+        int pdf_page_start
+        int pdf_page_end
+        text printed_page_label
+        text parser_version
+        boolean is_generated
+        text trust_tier
+        timestamptz valid_from
+        timestamptz valid_until
+    }
+    unit_embeddings {
+        text project_id PK "LIST partition key"
+        text unit_id PK
+        text model_id PK
+        text content_sha256
+        float_array embedding_arr
+        halfvec embedding_halfvec "added when pgvector exists"
+        text embed_status "pending | ready | failed"
+    }
+    kg_nodes {
+        text node_id PK
+        bigint snapshot_id PK
+        text node_kind
+        text name
+        text community_id
+        text source_path
+        int line_start
+        int line_end
+        text commit_sha
+        text body_sha256
+        text callers_sha256
+    }
+    kg_edges {
+        text src_node_id PK
+        text dst_node_id PK
+        text edge_kind PK
+        bigint snapshot_id PK
+        text provenance_tag "EXTRACTED | LSP_CONFIRMED | INFERRED | AMBIGUOUS | HUMAN_VERIFIED"
+        real confidence
+        text evidence_span
+    }
+    requirements {
+        text req_uid PK
+        text source_id
+        bigint snapshot_id
+        text title
+        text statement
+        text normative_sha256
+        text status "default not_verified"
+        int pdf_page_start
+        int pdf_page_end
+        timestamptz valid_from PK
+        timestamptz valid_until
+    }
+    facts {
+        text fact_id PK
+        bigint snapshot_id
+        text fact_type
+        text subject_key
+        text predicate
+        jsonb object_value
+        text evidence_span "path:line@commit"
+        text confidence_tag
+        text scope
+        timestamptz valid_until
+    }
+```
+
+### Integrity properties
+
+1. **Per-project `LIST` partitions.** `knowledge_units` and `unit_embeddings` are partitioned by `project_id`, and each partition has its own lexical and trigram indexes, so one project's corpus statistics cannot shift another's ranking.
+2. **Embeddings are a reversible side table.** Keyed by `(project_id, unit_id, model_id)` with the content hash, so unchanged chunks are not re-embedded and a second model can be loaded beside the first. A query is always embedded with the model the active snapshot was built with (`projects.active_embed_model`).
+3. **Snapshot publishing.** Each ingest creates a `building` snapshot and flips `projects.active_snapshot_id` only at the end. Rows of the sources that were not re-ingested are carried into the new snapshot. If the build fails, `restore_carried_rows` moves them back so the active snapshot is whole again. See section 5 for what this does not yet guarantee.
+
+---
+
+## 2. Deterministic Ingestion & Quality Gates
+
+### A. Secrets gate ([secrets_gate.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/secrets_gate.py))
+- Blocks credential paths (`.env`, `*.pem`, `*.key`, `id_rsa`, `secrets.*`, `service-account*.json`).
+- Scans content with secret patterns (AWS keys, NVIDIA `nvapi-*`, OpenAI `sk-*`, GitHub `ghp_*`, bearer tokens, private key headers) and quarantines matching files before indexing or embedding.
+
+### B. Code and graph analysis ([code_analyzer.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/code_analyzer.py))
+- **Built-in analyzer (this is what fills the graph today):** Python `ast` for Python files; for every other language a line-start regex that finds class and function declarations; NetworkX Louvain clustering. No LLM tokens.
+- **Graphify CLI:** when `graphify` is on `PATH` it is run (`graphify extract . --code-only --no-viz`), but its `graph.json` is **not loaded**. It only sets the `parser_version` label. See section 5.
+- **Change hashes:** `body_sha256` (the symbol's source) and `callers_sha256` (its callers), so a later sync can rebuild only what a commit affects.
+
+### C. BRD ingestion and five per-page gates ([brd_parser.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/brd_parser.py))
+
+Each parsed page is compared with the PDF's own text layer before it is stored:
+
+| Gate | Check | Fails when | Action |
+|---|---|---|---|
+| 1 | Silent drop | Raw page has ≥120 characters, parsed output has <25% of them | Quarantine page |
+| 2 | Non-empty | Raw page has text, parsed output is empty | Fall back to raw text or quarantine |
+| 3 | Repetition loop | Parser emits repeated 4-gram loops | Quarantine page |
+| 4 | Garbage ratio | Non-printable or replacement characters above 15% | Quarantine page |
+| 5 | Number preservation | Numeric tokens from the raw page are missing | Flag page in `sources.quarantined_pages` |
+
+---
+
+## 3. Retrieval: how an agent gets knowledge
+
+### 3.1 The search pipeline
+
+```mermaid
+flowchart LR
+    Q["Query<br/>(English / Hinglish)"] --> RW["Hinglish detected?<br/>LLM rewrite to English<br/>(original query kept)"]
+    RW --> B1["BM25, or FTS with OR<br/>(per query)"]
+    RW --> B2["pg_trgm / ILIKE<br/>on symbols and paths"]
+    RW --> B3["Vector cosine<br/>(snapshot's embedding model)"]
+    B1 --> RRF["Reciprocal rank fusion<br/>k=60, symbol branch x1.2"]
+    B2 --> RRF
+    B3 --> RRF
+    RRF --> RR["Cross-encoder rerank<br/>of the fused top 50"]
+    RR --> CAP["Wiki cap<br/>(scope=all)"]
+    CAP --> MG["Optional sibling merge<br/>(merge_siblings=true)"]
+    MG --> RES["top_k results, each with<br/>citation + citable flag"]
+```
+
+What each stage guarantees:
+
+- **Snapshot isolation.** Every branch filters on `project_id`, `snapshot_id = active_snapshot_id` and `valid_until IS NULL`.
+- **Hinglish rewrite.** A query is treated as Hinglish when it contains one clearly Hindi word (`kya`, `kaise`, `hai`, `batao`, ...) or two ambiguous ones (`kare`, `hua`, ...). Plain English such as "show me the login code" no longer triggers a rewrite call. Both the original and the rewritten query run through every branch; the reranker scores against the rewritten one. The rewrite is returned as `rewritten_query` so it can be audited.
+- **Wiki cap.** With `scope="all"`, generated wiki chunks may take at most `top_k // 4` slots (minimum 1). They are navigation aids and must not crowd out raw spans. If raw results run out, wiki chunks fill the gap.
+- **Sibling merge** is off by default. Turn it on for dense BRD questions whose answer spans one section; it replaces two or more hits under the same outline node with the whole section.
+- **No silent degradation.** Every response carries:
+  - `engines`: which implementation ran for `lexical` (`bm25` / `fts_or`), `vector` (`pgvector` / `numpy_scan` / `failed` / `off`) and `reranker`.
+  - `degraded`: a list such as `vector_branch_failed:RuntimeError`, `rerank_failed:TimeoutError`, `lexical_fallback:builtin_fts_ranking`, `vector_branch_off:no_embedding_model`. Empty means full strength.
+  - `branch_ranks` per result, for later weight tuning.
+  The same events are logged as warnings. An agent that sees a non-empty `degraded` list is told to say so instead of concluding that nothing exists.
+
+### 3.2 One citation format per kind
+
+Tools emit the citation string; the agent copies it. The model never composes one.
+
+| Kind | Format | Example |
+|---|---|---|
+| Code | `path:start-end@commit10` | `[src/services/payment.py:20-95@abc1234567]` |
+| Document | `doc:<source_id> p.start-end` | `[doc:src_brd_ab12cd34ef56 p.12-13]` |
+
+- The document form names the source, so two BRD versions or a BRD and a book in one project cannot be confused.
+- Older forms without a source (`[BRD p.12]`, `[BRD:p12-13]`) still parse, and are accepted only when exactly one document was retrieved in the session; otherwise they fail as `ambiguous_source`.
+- A result has `citable: true` only when it is a raw, non-generated span. Wiki chunks carry `wiki:<path> (navigation aid ...)` and `citable: false`.
+
+### 3.3 Read-only tools ([tools.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/tools.py))
+
+| Tool | Returns | Notes |
+|---|---|---|
+| `list_projects()` | Projects, active snapshot, source counts | |
+| `search(project_id, query, scope="all", top_k=8, merge_siblings=False)` | Ranked results with `citation`, `citable`, `engines`, `degraded` | `scope` ∈ `all \| code \| brd \| wiki` |
+| `read_source(project_id, ref, start_line=1, end_line=120)` | Verbatim lines or pages with a `citation` | `ref` = a `unit_id`, `brd_page:<n>`, a wiki path, or a repo file path |
+| `graph(project_id, operation, target="", depth=2)` | Callers, callees, affected nodes, communities | `operation` ∈ `callers \| callees \| affected \| community_members \| communities` |
+| `query_facts(project_id, query_type, filter_value="")` | Exact rows for counting and listing | `count` is the true total from `COUNT(*)`; `returned` and `truncated` say whether the listed rows are only the first part |
+
+`read_source` on a repo path is pinned to the commit the **active snapshot** was built from, read with `git show <commit>:<path>`. It never falls back to the working tree, and it never uses a newer ingest that is still building, so `search` and `read_source` always describe the same version.
+
+### 3.4 Evidence ledger and citation verification
+
+```mermaid
+flowchart TD
+    T["Tool call returns raw spans"] --> L["Evidence ledger (per question)<br/>code: path, lines, commit<br/>doc: source_id, pages"]
+    A["Agent answer with [citations]"] --> V{"Every citation covered<br/>by the ledger?"}
+    L --> V
+    V -->|"yes, and rules met"| OK["grounded"]
+    V -->|"no"| R["One retry with the exact<br/>list of rejected citations"]
+    R --> V2{"Covered now?"}
+    V2 -->|"yes"| OK
+    V2 -->|"no"| AB["rejected: answer replaced by<br/>No evidence found ... + what was searched"]
+```
+
+- **Ledger** ([evidence.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/evidence.py)). `search`, `read_source` and `query_facts` record every citable span they return. Generated and wiki content is not recorded.
+- **Verifier** ([citation_verifier.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/citation_verifier.py)). A citation is valid only if the ledger covers it: same file and commit with every cited line inside the retrieved lines (adjacent spans are merged), or same document with every cited page retrieved. A real file with a plausible line range that no tool returned fails as `not_retrieved`. Wiki citations fail as `wiki_not_evidence`. Only bracketed citations count; `[1]`, markdown links and similar brackets are ignored.
+- **Decision** ([grounding.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/grounding.py)):
+
+| Situation | Verdict |
+|---|---|
+| Answer is an explicit abstention | `abstained` |
+| Any citation is invalid | retry, then `rejected` |
+| No tool was called (answer came from model memory) | retry, then `rejected` |
+| `search` / `read_source` used but nothing cited | retry, then `rejected` |
+| Only `list_projects` / `query_facts` / `graph` used, no invalid citation | `grounded` (structured rows need no span) |
+| At least one valid citation and none invalid | `grounded` |
+
+- **Programmatic abstention.** After one retry a `rejected` answer is replaced by `No evidence found in the knowledge base.` plus the queries that were searched and the citations that failed. The withheld text is kept in `rejected_draft` for debugging. `STRICT_GROUNDING=false` returns the draft with `grounded: false` instead.
+- **Fallback mode.** If evidence tools ran but the ledger stayed empty (the ledger did not reach the tool calls), verification falls back to file and line bounds checks and reports `verification_mode: "bounds_only"` instead of rejecting every answer.
+
+Every `ask` result carries `verdict`, `verdict_reason`, `verification_mode`, `attempts`, `searched`, `evidence` counts, and the valid and invalid citations.
+
+---
+
+## 4. Measuring retrieval ([src/eval/harness.py](file:///e:/Django_project/internal/QAAgenticAI/src/eval/harness.py))
+
+```text
+python qa_kb.py eval --project <slug> --file docs/eval/golden_questions.example.jsonl
+python qa_kb.py eval --project <slug> --file <golden.jsonl> --with-agent
+```
+
+Golden file: one JSON object per line (`#` lines are skipped).
+
+```json
+{"id": "q1", "question": "Where is a charge created?", "category": "code", "gold": [{"path": "src/services/payment.py", "line_start": 20, "line_end": 95}]}
+{"id": "q2", "question": "Refund window kitna hai?", "category": "brd", "gold": [{"source_id": "src_brd_ab12cd34ef56", "page_start": 12, "page_end": 13}]}
+{"id": "q3", "question": "Which GraphQL resolvers exist?", "answerable": false, "category": "near_miss"}
+```
+
+| Metric | Arm | Meaning |
+|---|---|---|
+| `retrieval.hit_rate` | search only | Share of answerable questions whose top-k results touch a gold span |
+| `retrieval.degraded_runs` | search only | Searches that ran in a weaker mode |
+| `agent.evidence_hit` | `--with-agent` | Answered questions whose verified citations touch a gold span |
+| `agent.abstention_recall` | `--with-agent` | Unanswerable questions the agent refused |
+| `agent.false_abstention` | `--with-agent` | Answerable questions the agent refused |
+
+Every rate is reported with its 95% Wilson interval. With 100 questions at 90% the interval is about 83–94%, and 18 of 20 correct refusals is about 70–97%, so small sets show only large changes. The harness does not judge whether the wording of an answer is correct; that needs a calibrated judge and is not built.
+
+Use it to decide, not to decorate: run the same golden file before and after any retrieval change (BM25 extension, reranker model, fusion weights, wiki cap), and before splitting the single agent into several.
+
+---
+
+## 5. Known gaps (not yet built)
+
+| Gap | Effect today | Planned fix |
+|---|---|---|
+| Carry-forward moves rows into the building snapshot and commits before publish | While an ingest runs, the active snapshot does not see the other sources' rows. A failed build now gives them back; the window during a successful build remains. Older snapshots keep no rows, so there is no rollback or "as of" query. | Move rows inside the publish transaction, or reference rows by validity range instead of `snapshot_id` |
+| No ANN index on `embedding_halfvec` | Exact scan per query; fine for tens of thousands of units, slow beyond | Per-model HNSW index on `halfvec(n)` once volume needs it |
+| `pg_textsearch` optional | Without it, lexical ranking is the weak built-in one | Treat it as required outside development |
+| Citation check stops at "was retrieved" | A real, retrieved span can still fail to support the sentence that cites it | Per-claim support check on (claim, cited span) pairs: small checker first, LLM judge for disputes |
+| `PROJECT_OVERVIEW.md` is loaded into the system prompt | If it ever contains text copied from a README, that text is untrusted input in a trusted position | Generate it from facts only, or deliver it as a tool result |
+| Fusion weights are fixed | The symbol branch weight (1.2) and RRF k (60) are untuned | Tune on the golden set using the logged `branch_ranks` |
+| Graphify output is run but never loaded | The graph always comes from the built-in analyzer while `parser_version` says `graphify:<version>` | Load `graph.json` for real, or remove the label |
+| Non-Python languages are parsed by regex | For PHP only `class` / `interface` lines are found: no methods (`public function` does not match), no namespaces, no inheritance, no calls. `.phtml`, `.xml`, `.html`, `.less` are not read at all | A tree-sitter base layer with fully qualified names; see [05_MAGENTO2_WIRING_EXTRACTOR.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/05_MAGENTO2_WIRING_EXTRACTOR.md) |
+| Framework wiring is invisible | Dependency injection config, events, routes, layouts and templates produce no edges, so call chains through a framework are missing | Framework packs and extractors; see [04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md) |
+| `kg_edges` has no area or property column | Wiring that differs per area (frontend, adminhtml, ...) cannot be stored without collisions | Add `scope` to the key and a `properties` JSONB column |
+| Database paths have no automated test | The SQL in `read_source`, `query_facts` and `restore_carried_rows` is covered only by fakes | An integration test against a throwaway PostgreSQL |

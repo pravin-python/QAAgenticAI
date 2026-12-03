@@ -1,0 +1,268 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any, Dict, Optional, Union
+
+import yaml
+
+from src.config import AppSettings, get_settings
+from src.providers.embeddings import (
+    BaseEmbedder,
+    DeterministicHashEmbedder,
+    GeminiEmbedder,
+    OpenAICompatibleEmbedder,
+)
+from src.providers.llm import BaseLLMClient, GeminiLLMClient, OpenAICompatibleLLMClient
+from src.providers.models import ProviderSpec, ProvidersFileConfig
+from src.providers.reranker import BaseReranker, NoOpReranker, NvidiaNimReranker
+
+
+class ProviderRegistry:
+    """
+    Dynamic Multi-Provider Registry & Factory.
+
+    Supports switching LLM (Google ADK + direct), Embeddings, and Reranker
+    independently via providers.yaml + .env, defaulting to NVIDIA NIM while
+    supporting Google Gemini, OpenAI GPT, Ollama, or any newly added OpenAI-compatible provider.
+    """
+
+    def __init__(self, settings: Optional[AppSettings] = None) -> None:
+        self.settings = settings or get_settings()
+        self.config = self._load_config(self.settings.providers_config_path)
+
+    @staticmethod
+    def _load_config(path: Path) -> ProvidersFileConfig:
+        if not path.exists():
+            raise FileNotFoundError(f"Provider configuration file not found: {path}")
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        return ProvidersFileConfig.model_validate(raw)
+
+    def register_provider(self, name: str, spec: ProviderSpec) -> None:
+        """Dynamically register or override a provider at runtime."""
+        self.config.providers[name] = spec
+
+    def list_providers(self) -> Dict[str, ProviderSpec]:
+        return dict(self.config.providers)
+
+    def _get_spec(self, provider_name: str) -> ProviderSpec:
+        if provider_name not in self.config.providers:
+            available = ", ".join(sorted(self.config.providers.keys()))
+            raise ValueError(
+                f"Unknown provider '{provider_name}'. Available providers: {available}"
+            )
+        return self.config.providers[provider_name]
+
+    def _resolve_api_key(self, spec: ProviderSpec, required: bool = True) -> str:
+        key = os.getenv(spec.api_key_env, "").strip()
+        if not key and required and not spec.api_key_optional:
+            raise RuntimeError(
+                f"Missing API key environment variable '{spec.api_key_env}'. "
+                f"Set it in your .env file."
+            )
+        return key
+
+    # ------------------------------------------------------------------
+    # Active provider resolution
+    # ------------------------------------------------------------------
+    @property
+    def active_llm_provider(self) -> str:
+        return (
+            self.settings.active_llm_provider or self.config.defaults.llm_provider
+        ).strip()
+
+    @property
+    def active_embed_provider(self) -> str:
+        return (
+            self.settings.active_embed_provider or self.config.defaults.embed_provider
+        ).strip()
+
+    @property
+    def active_rerank_provider(self) -> str:
+        return (
+            self.settings.active_rerank_provider or self.config.defaults.rerank_provider
+        ).strip()
+
+    # ------------------------------------------------------------------
+    # 1. Google ADK Model Factory (Native Gemini OR LiteLlm for NVIDIA/GPT/Ollama)
+    # ------------------------------------------------------------------
+    def get_adk_model(
+        self,
+        provider_name: Optional[str] = None,
+        model_name: Optional[str] = None,
+    ) -> Union[str, Any]:
+        """Return a model object directly accepted by google.adk.agents.LlmAgent."""
+        pname = provider_name or self.active_llm_provider
+        spec = self._get_spec(pname)
+        env_override = self.settings.active_llm_model if pname == self.active_llm_provider else ""
+        mname = model_name or env_override or spec.llm.default_model
+        if not mname:
+            raise ValueError(f"No default LLM model configured for provider '{pname}'.")
+
+        if spec.kind == "google_gemini":
+            api_key = self._resolve_api_key(spec, required=True)
+            os.environ.setdefault("GOOGLE_API_KEY", api_key)
+            return mname
+
+        # OpenAI-compatible (NVIDIA NIM, OpenAI GPT, Ollama, OpenRouter, vLLM)
+        from google.adk.models.lite_llm import LiteLlm
+
+        api_key = self._resolve_api_key(spec, required=not spec.api_key_optional)
+        litellm_model = mname if mname.startswith("openai/") else f"openai/{mname}"
+        kwargs: Dict[str, Any] = {
+            "model": litellm_model,
+            "api_key": api_key or "ollama",
+        }
+        if spec.api_base:
+            kwargs["api_base"] = spec.api_base
+        return LiteLlm(**kwargs)
+
+    # ------------------------------------------------------------------
+    # 2. Direct LLM Client Factory (for query rewriting & wiki compilation)
+    # ------------------------------------------------------------------
+    def get_llm_client(
+        self,
+        provider_name: Optional[str] = None,
+        model_name: Optional[str] = None,
+    ) -> BaseLLMClient:
+        pname = provider_name or self.active_llm_provider
+        spec = self._get_spec(pname)
+        env_override = self.settings.active_llm_model if pname == self.active_llm_provider else ""
+        mname = model_name or env_override or spec.llm.default_model
+        if not mname:
+            raise ValueError(f"No LLM model configured for provider '{pname}'.")
+
+        api_key = self._resolve_api_key(spec, required=not spec.api_key_optional)
+        if spec.kind == "google_gemini":
+            return GeminiLLMClient(
+                provider_name=pname,
+                model_name=mname,
+                api_key=api_key,
+                default_temperature=spec.llm.temperature,
+                default_max_tokens=spec.llm.max_tokens,
+            )
+
+        if not spec.api_base:
+            raise ValueError(f"Provider '{pname}' requires 'api_base' in providers.yaml.")
+        return OpenAICompatibleLLMClient(
+            provider_name=pname,
+            model_name=mname,
+            api_base=spec.api_base,
+            api_key=api_key,
+            default_temperature=spec.llm.temperature,
+            default_max_tokens=spec.llm.max_tokens,
+        )
+
+    # ------------------------------------------------------------------
+    # 3. Embedder Factory
+    # ------------------------------------------------------------------
+    def get_embedder(
+        self,
+        provider_name: Optional[str] = None,
+        model_name: Optional[str] = None,
+        allow_offline_fallback: bool = False,
+    ) -> BaseEmbedder:
+        pname = provider_name or self.active_embed_provider
+        if pname == "offline_hash":
+            return DeterministicHashEmbedder()
+
+        spec = self._get_spec(pname)
+        env_override = self.settings.active_embed_model if pname == self.active_embed_provider else ""
+        mname = model_name or env_override or spec.embeddings.default_model
+        if not mname:
+            raise ValueError(f"No embedding model configured for provider '{pname}'.")
+
+        api_key = self._resolve_api_key(spec, required=not (allow_offline_fallback or spec.api_key_optional))
+        if not api_key and allow_offline_fallback and not spec.api_key_optional:
+            return DeterministicHashEmbedder(dimensions=256)
+
+        if spec.kind == "google_gemini":
+            return GeminiEmbedder(
+                provider_name=pname,
+                model_name=mname,
+                dimensions=spec.embeddings.dimensions,
+                api_key=api_key,
+            )
+
+        if not spec.api_base:
+            raise ValueError(f"Provider '{pname}' requires 'api_base' for embeddings.")
+        return OpenAICompatibleEmbedder(
+            provider_name=pname,
+            model_name=mname,
+            dimensions=spec.embeddings.dimensions,
+            api_base=spec.api_base,
+            api_key=api_key,
+            input_type_supported=spec.embeddings.input_type_supported,
+            truncate=spec.embeddings.truncate,
+        )
+
+    # ------------------------------------------------------------------
+    # 4. Reranker Factory
+    # ------------------------------------------------------------------
+    def get_reranker(
+        self,
+        provider_name: Optional[str] = None,
+        model_name: Optional[str] = None,
+    ) -> BaseReranker:
+        pname = provider_name or self.active_rerank_provider
+        if not pname or pname in ("none", "noop"):
+            return NoOpReranker("disabled")
+
+        spec = self._get_spec(pname)
+        env_override = self.settings.active_rerank_model if pname == self.active_rerank_provider else ""
+        mname = model_name or env_override or spec.reranker.default_model
+        if not mname or not spec.reranker.endpoint:
+            return NoOpReranker(f"no-reranker-for-{pname}")
+
+        api_key = self._resolve_api_key(spec, required=False)
+        if not api_key:
+            return NoOpReranker(f"missing-key-{spec.api_key_env}")
+
+        return NvidiaNimReranker(
+            provider_name=pname,
+            model_name=mname,
+            endpoint=spec.reranker.endpoint,
+            api_key=api_key,
+        )
+
+    def summary(self) -> Dict[str, Any]:
+        """Return active provider configuration for CLI/status display."""
+        llm_spec = self._get_spec(self.active_llm_provider)
+        emb_spec = self._get_spec(self.active_embed_provider)
+        rr_spec = (
+            self.config.providers.get(self.active_rerank_provider)
+            if self.active_rerank_provider not in ("none", "noop")
+            else None
+        )
+        return {
+            "llm": {
+                "provider": self.active_llm_provider,
+                "model": self.settings.active_llm_model or llm_spec.llm.default_model,
+                "key_set": bool(os.getenv(llm_spec.api_key_env)) or llm_spec.api_key_optional,
+            },
+            "embeddings": {
+                "provider": self.active_embed_provider,
+                "model": self.settings.active_embed_model or emb_spec.embeddings.default_model,
+                "dimensions": emb_spec.embeddings.dimensions,
+                "key_set": bool(os.getenv(emb_spec.api_key_env)) or emb_spec.api_key_optional,
+            },
+            "reranker": {
+                "provider": self.active_rerank_provider,
+                "model": (
+                    self.settings.active_rerank_model
+                    or (rr_spec.reranker.default_model if rr_spec else None)
+                ),
+                "key_set": bool(rr_spec and os.getenv(rr_spec.api_key_env)),
+            },
+            "registered_providers": sorted(self.config.providers.keys()),
+        }
+
+
+_registry_singleton: Optional[ProviderRegistry] = None
+
+
+def get_provider_registry(refresh: bool = False) -> ProviderRegistry:
+    global _registry_singleton
+    if _registry_singleton is None or refresh:
+        _registry_singleton = ProviderRegistry()
+    return _registry_singleton
