@@ -199,8 +199,62 @@ A design review pointed out that the Magento edge table described *extraction* w
    - Add optional `tree-sitter-typescript` / `tree-sitter-javascript` pass inside `js_ts_framework_extractor.py` for multi-line decorators, barrel re-exports, and wrapper API clients.
    - Run live PostgreSQL 17 (`pg_textsearch` BM25 + `pgvector >= 0.8.4` HNSW via `create-ann-index`) with real API keys, approve pending Magento 2.4 rules (`framework-approve`), and validate Magento wiring against live `bin/magento` oracles.
 
+### Phase 5C — Deep QA Repo Knowledge Extraction & Wiki QA Test Matrix (NEXT)
+
+To raise automated QA test quality (zero-flaky selectors, boundary/negative payloads, DB state validation, role-matrix security tests, and bug-hotspot prioritization), extend repo ingestion and wiki compilation with **6 extraction signals** and **3 KB compilation upgrades**:
+
+#### 6 High-Impact Repo Knowledge Signals
+| # | Extracted Repo Knowledge Signal | QA Testing Impact | Target Modules & Artifacts |
+|---|---|---|---|
+| **1** | **UI Selector & Test-ID Map** (`data-testid`, `id`, `name`, `aria-label`, `role`, form `action` URLs across `.phtml`, `.liquid`, `.jsx`/`.tsx`, `.vue`, `.blade.php`) | Eliminates brittle XPaths in `playwright_runner.py` and `test_generator.py` | `src/ingestion/magento_frontend.py`, `wordpress_extractor.py`, `shopify_extractor.py`, `js_ts_framework_extractor.py` → `ui_selectors` / `kg_nodes` metadata |
+| **2** | **Validation Rules, Regex & Boundary Constraints** (Magento `validation.js`/`DataObject`, Laravel `FormRequest`, Django `Serializer`/`Validators`, Zod/Yup, SQL `NOT NULL`/`UNIQUE`/`CHECK`) | Auto-generates exact negative & boundary test cases (max length, invalid regex, negative qty, duplicate keys) | `src/ingestion/code_analyzer.py`, `php_analyzer.py` → `requirements/` & `modules/` |
+| **3** | **DB Schema, Migrations & State Machine Transitions** (Alembic/Django/Laravel/Prisma migrations + `db_schema.xml`, Order/Payment state transitions) | Identifies illegal state transitions (e.g., `cancelled` → `refund`) and post-test DB assertions | `src/ingestion/schema_extractor.py` → `architecture/db_state_machines.md` |
+| **4** | **Auth Roles, Permissions (ACL) & Middleware Guards** (extending beyond Magento `acl.xml` to Laravel Gates/Policies, Django `@permission_required`, Express/NestJS RBAC) | Auto-generates `403 Forbidden` role-matrix & authorization tests | `src/ingestion/framework_wiring.py` → `required_roles` metadata on route/API nodes |
+| **5** | **Existing Test Suites & Git Bug-Fix History Mining** (existing `tests/`, MFTF, Cypress/Playwright specs + `fix:`/`bug:` commit churn hotspots) | Marks high-churn hotspot files as **High-Priority Regression** and seeds `lessons/` candidates | `src/ingestion/git_ingestor.py` → hotspot risk scores & candidate `lessons/` |
+| **6** | **API Request/Response Payload Contracts & Error Codes** (OpenAPI/Swagger, `.graphqls`, Postman, controller JSON schemas & HTTP `200`/`400`/`401`/`422` codes) | Supplies exact request bodies, headers, and expected HTTP status codes without guessing | `src/ingestion/api_contract_extractor.py` → `architecture/API_CATALOG.md` & `knowledge_units` |
+
+#### 3 Wiki Compilation & Retrieval Upgrades (`wiki_compiler.py` + `hybrid_search.py` + `test_generator.py`)
+1. **Testability & Risk Scoring Frontmatter (`modules/*.md`):** Populate `risk_score` (Git bug-fix churn + payment/checkout exposure), `has_ui_selectors`, and `required_roles` in every module's YAML frontmatter so `test_generator.py` prioritizes high-risk modules first.
+2. **Pre-Built `## QA Test Scenarios & Edge Cases [EXTRACTED]` Matrix (`modules/*.md`):** Compile a deterministic QA Test Matrix per module (Preconditions, Valid Inputs, Invalid Boundary Inputs, Expected DB State, UI Selectors) consumed directly by `test_generator.py`.
+3. **Environment & Seed Data Profile (`architecture/test_environment.md`):** Extract safe non-secret test profiles, sample product SKUs, coupon codes, and payment sandbox flags from `.env.example`, `docker-compose.yml`, fixtures, and seeders (while `secrets_gate.py` continues blocking real credentials).
+
+#### Prioritized Execution Steps (Phase 5C)
+1. **Priority 1 — UI Selector & Form Constraint Extractor (`src/ingestion/`):** Extend `magento_frontend.py`, `wordpress_extractor.py`, `shopify_extractor.py`, and `js_ts_framework_extractor.py` to store DOM selectors, form `action` URLs, and input validation constraints in `kg_nodes` metadata. *Verify:* `graph()` on a form component returns its input fields, validation rules, and submit endpoint together.
+2. **Priority 2 — Git Bug-Hotspot & DB Schema/ACL Extractor (`git_ingestor.py`, `schema_extractor.py`, `framework_wiring.py`):** Mine `fix:` commit churn, parse migrations/`db_schema.xml` state transitions, and attach `required_roles` ACL guards. *Verify:* `modules/*.md` YAML frontmatter auto-populates `risk_score` and `required_roles`.
+3. **Priority 3 — Module Wiki QA Test Matrix (`wiki_compiler.py`, `test_generator.py`):** Compile `## QA Test Scenarios & Edge Cases [EXTRACTED]` from extracted selectors, boundary rules, and API contracts, and wire `test_generator.py` to consume it. *Verify:* Generated Playwright specs use exact repo-extracted selectors instead of guessed locators.
+
+### Phase 5D — Impact-Based Smart Checkout Testing & Stateful E-Commerce QA (NEXT)
+
+Checkout across Magento 2, Shopify, WooCommerce, Shopware 6, and MERN/MEAN is the highest-revenue and most fragile flow (affected by DI plugins, JS mixins, shipping rules, coupons, and tax calculations). Rather than running a slow 30+ min full checkout suite on every commit, Phase 5D adds **Impact-Based Smart Checkout Testing** and **Stateful E-Commerce QA** to verify checkout regressions in **3–5 minutes**:
+
+#### 6 Critical E-Commerce Checkout QA Capabilities
+| # | Capability | Why It Matters for Checkout | Target Codebase Module |
+|---|---|---|---|
+| **1** | **Graph-Driven Impact Checkout Selection (Blast-Radius Testing)** | Traces changed files (`di.xml`, shipping plugin, payment controller, cart JS) via built-in AST + `magento_wiring.py` / `framework_wiring.py` (`graph(affected)`) to run **only affected checkout scenarios** in 3–5 min | `src/qa_gen/test_generator.py` (`select_impacted_checkout_tests(changed_files)`) |
+| **2** | **Checkout State-Matrix & Permutation Engine** | Pairwise combination generator (`Guest vs Logged-in` × `Simple vs Configurable` × `Coupon / 100% Discount` × `Free/Flat Shipping` × `COD/Stripe/UPI` × `Out-of-stock saved cart`) catching zero-gateway & edge-case bugs | `src/frameworks/playbooks.py` (E-Commerce Checkout Decision Matrix) |
+| **3** | **Payment Gateway Sandbox & Webhook Interceptor** | Intercepts XHR/Fetch/GraphQL responses (`page.on("response")`), auto-fills sandbox card/UPI forms, and verifies async payment webhooks (`payment_intent.succeeded`, `order.paid`) so orders never stick in `Pending Payment` | `src/execution/playwright_runner.py` |
+| **4** | **Deterministic Math & Price Integrity Oracle** | Zero-LLM Python calculator asserting `Subtotal - Discount + Tax + Shipping == Grand Total` across cart, shipping/pincode switch, tier pricing, and multi-currency rounding | `src/execution/playwright_runner.py` (Cart & Order Math Assertion Engine) |
+| **5** | **Isolated Test Data & Cart Reset Fixture** | Pre-test API/cookie session reset (`fresh guest/customer session + known in-stock SKU + reset coupon`) and post-test cleanup so leftover carts/sessions never cause false failures | `src/execution/playwright_runner.py` |
+| **6** | **Multi-Layer Failure Triage (UI vs API vs DB vs Plugin)** | Links `network_errors`, console/server logs, and `graph()` blame-tracing to distinguish broken UI selectors from HTTP 500s, DB errors, or framework plugins down to `file:line@commit` | `src/execution/triage_loop.py` + `src/ingestion/lesson_gate.py` (2-confirmation gate) |
+
+#### Standard 7-Step Checkout E2E Deployment Gate (`test_runner.py` & `playwright_runner.py`)
+1. **Product Discovery & Variant Selection:** Category/Search → PDP → Size/Color swatch selection → Stock availability check.
+2. **Cart Mutations & Math Check:** Add to cart → Quantity increment/decrement → Mini-cart & Cart page total sync.
+3. **Promo Code & Tax Calculation:** Valid coupon apply → Invalid/expired coupon rejection → Shipping address/pincode change → Tax/GST & Shipping recalculation.
+4. **Customer Auth State:** Guest checkout email entry vs Existing customer login (saved addresses load check).
+5. **Shipping & Payment Method Switching:** Shipping toggle (Standard vs Express) → Grand Total update → Payment method selection (Sandbox Card / COD / Wallet).
+6. **Order Placement & Network Verification:** "Place Order" click → Double-click prevention → Payment API `200 OK` → Redirect to Order Success page with valid Order ID.
+7. **Post-Order State & Inventory Check:** "My Orders" status (`Processing` / `Pending`) + product stock decrement verification.
+
+#### 3-Stage Implementation Sequence (Days 1–5)
+1. **Days 1–2 (`src/frameworks/playbooks.py`, `src/qa_gen/test_generator.py`):** Define Checkout Permutation Matrix and wire `select_impacted_checkout_tests(changed_files)` via `graph(affected)`. *Verify:* Dummy change in shipping/discount file selects only affected checkout cases.
+2. **Days 3–4 (`src/execution/playwright_runner.py`):** Add Cart & Order Math validator, sandbox payment form filler, XHR/GraphQL capture, and pre/post session reset fixture. *Verify:* Wrong tax/total calculation fails automatically and saves screenshot + API response.
+3. **Day 5 (`src/execution/triage_loop.py`, `src/ingestion/lesson_gate.py`):** Wire failed checkout API endpoints via `graph()` blame-tracing to exact plugin/controller `file:line@commit` and candidate/2-confirmation lesson admission. *Verify:* Planted coupon validation bug pinpoints culprit file + line and records lesson via `lesson_gate.py`.
+
 ### Phase 5 Acceptance Criteria
 - `qa_kb.py eval --with-agent` achieves **`>= 95%`** citation accuracy, **`0%`** fabricated citation pass rate, and **`10/10`** abstention on unanswerable golden traps.
 - Multi-step ingestion and QA triage runs survive mid-run interrupts and resume from the last PostgreSQL checkpoint without state corruption.
 - Multi-area Magento/framework queries never silently return `global` when `frontend`/`adminhtml` overrides diverge.
 - UI-only Playwright failures capture `failure.png` + Vision triage report without polluting `lessons/` until 2-confirmation admission passes.
+- Generated Playwright/Pytest tests consume extracted `ui_selectors`, validation boundary rules, `required_roles`, and `risk_score` priorities from `modules/*.md` and `architecture/test_environment.md`.
+- Impact-selected checkout E2E runs complete the 7-step deployment gate (with math assertions, sandbox webhooks, and isolated session fixtures) in **3–5 minutes** and trace failures to `file:line@commit`.

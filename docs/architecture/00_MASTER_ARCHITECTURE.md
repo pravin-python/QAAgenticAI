@@ -111,8 +111,8 @@ A standalone local Git repository per project (never polluting the application's
 ├── log.md                # Append-only audit log of every ingest, snapshot publish, sync, and QA run
 ├── sources/              # Source metadata cards (Git URL, Commit SHA, BRD SHA-256, page gate report)
 ├── outline/              # PageIndex hierarchical ToC trees with exact page ranges (BRDs & books)
-├── architecture/         # System topology, API endpoint catalog, DB schema/models, deployment map
-├── modules/              # One article per NetworkX Louvain code community (or framework module)
+├── architecture/         # System topology, API_CATALOG.md (contracts & error codes), DATA_MODELS.md, TECH_STACK.md; Phase 5C adds db_state_machines.md & test_environment.md
+├── modules/              # One article per NetworkX Louvain community / framework module (Phase 5C adds risk_score, has_ui_selectors, required_roles frontmatter + ## QA Test Scenarios & Edge Cases [EXTRACTED])
 ├── workflows/            # End-to-end execution & business flows (Domain -> Route -> Service -> DB)
 ├── requirements/         # Atomic REQ-* specifications with BRD page pointers & code trace status
 ├── concepts/             # Cross-module patterns, domain definitions, textbook worked examples (concepts/<book>/<chapter>.md from `ingest-book`)
@@ -153,12 +153,12 @@ derived_from:
 | `INDEX.md`, `schema.md`, `log.md` | Knowledge Compiler / Sync | Phase 1 (Built) | Every published snapshot / SDLC event |
 | `sources/` | Ingestion & Security | Phase 1 (Built) | Every repo or document ingest |
 | `outline/` | Document Analyst | Phase 1 (Built) | Every BRD or book ingest |
-| `modules/` | Code Analyst + Compiler | Phase 1 (Built) | Repo ingest / incremental commit diff |
-| `requirements/` | Document Analyst + Compiler | Phase 1 (Built) | BRD ingest / QA verification status update |
-| `architecture/` | Code Analyst + Compiler | Phase 1.5 | Repo ingest (APIs, manifests, DB models) |
+| `modules/` | Code Analyst + Compiler | Phase 1 (Built) · Phase 5C Enhanced | Repo ingest / incremental commit diff; **Phase 5C** populates `risk_score`, `has_ui_selectors`, `required_roles` frontmatter + `## QA Test Scenarios & Edge Cases [EXTRACTED]` matrix |
+| `requirements/` | Document Analyst + Compiler | Phase 1 (Built) · Phase 5C Enhanced | BRD ingest / QA verification status update + extracted code validation/boundary constraints |
+| `architecture/` | Code Analyst + Compiler | Phase 1.5 (Built) · Phase 5C Enhanced | Repo ingest (APIs, manifests, DB models); **Phase 5C** adds `db_state_machines.md`, API payload/error contracts, and `test_environment.md` seed profile |
 | `workflows/` | Code Analyst + Compiler | Phase 1.5 | Repo + BRD cross-link compilation |
 | `customizations/` | Framework wiring extractors + `customizations.py` | Phase 1.6 & 4A (Built: Magento 2 + Shopify, Shopware 6, Laravel/WP, Django/FastAPI, JS/TS) | Repo ingest / incremental sync; generated from graph edges only, never hand-edited |
-| `_frameworks/<fw>/<ver>/` | Framework research fan-out (`deep-research` + `framework-pack-synthesizer` skills) + human review of `rules.yaml` + QA playbooks (`playbooks.py`) | Phase 1.6 & 4C (Built) | Framework version change or pack refresh |
+| `_frameworks/<fw>/<ver>/` | Framework research fan-out (`deep-research` + `framework-pack-synthesizer` skills) + human review of `rules.yaml` + QA playbooks (`playbooks.py`) | Phase 1.6 & 4C (Built) · Phase 5D Enhanced | Framework version change or pack refresh; **Phase 5D** adds pairwise Checkout Decision Matrix, graph-impact checkout selection, math oracle, sandbox webhook checks, and isolated cart/session reset fixtures |
 | `concepts/` | Document Analyst + Compiler | Phase 2 | Reference book / glossary ingest |
 | `tasks/` | PM / Coordinator Agent | Phase 2 | Task creation, PR merge, QA run |
 | `decisions/` | Solutions Architect / Humans | Phase 2 | Architecture Decision Record creation |
