@@ -133,10 +133,11 @@ knowledge/_frameworks/<framework>/<version>/  # Framework pack, us version ke sa
 | Evidence ledger, grounding gate, snapshot-pinned `read_source`, eval harness | Built |
 | Framework detector, PHP tree-sitter, Magento 2 wiring (db_schema, mview, indexer, widget included), `customizations/` pages | Built, end-to-end test PostgreSQL par pass |
 | `kg_edges` scope/properties, `facts` per-project key, `events/tasks/trace_links/lessons` tables | Built (lifecycle tables khali) |
-| Pack registry, snapshot store, brief generator, verifier, ADK agent, CLI, `scope="framework"` search, MCP server | Built (99 tests pass) |
+| Pack registry, snapshot store, brief generator, verifier, ADK agent, CLI, `scope="framework"` search, MCP server | Built (114 tests pass) |
 | Lesson admission gate (test-confirmed fix hi `lessons/` me jata hai) | Built |
-| Suspect links, "tested" sirf requirement-marked test se, lifecycle tables fill karna | Planned |
-| Conformance Runner (linters + graph rules) | Planned |
+| Suspect links (dono ends ka hash), "tested" sirf requirement-marked test se, `events/tasks/trace_links/lessons` tables fill | Built |
+| Conformance Runner (regex + graph + allowlisted linters, sirf approved rules) | Built |
+| Magento 2.4 ka pehla live run (109 official pages, 15/20 rules verified) | Done; rules ka human approval baaki |
 
 Har markdown file ke upar metadata: `id`, `type`, `status` (`draft | verified | stale`), `derived_from` (source path/page + **content hash** + commit), `valid_from`, `superseded_by`. Source ka koi hash badle to file apne aap `stale` ho jati hai.
 

@@ -18,6 +18,24 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _db_sync(settings: Any, project_id: str, fn: Any) -> Dict[str, Any]:
+    """Mirror a wiki write into PostgreSQL. The wiki file is already written; a database problem is reported, never raised."""
+    url = getattr(settings, "database_url", None)
+    if not url:
+        return {"skipped": "no database configured"}
+    try:
+        from src.db.repository import KnowledgeRepository
+
+        with KnowledgeRepository(url).connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1 AS ok FROM projects WHERE project_id = %s", (project_id,))
+                if not cur.fetchone():
+                    return {"skipped": "project is not ingested yet"}
+            return fn(conn)
+    except Exception as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
 def record_task(
     project_id: str,
     task_id: str,
@@ -67,12 +85,22 @@ updated_at: {_utc_now()}
     compiler._write_file(rel_path, content)
     compiler.append_log(f"Recorded task `{safe_id}` (`{status}`) -> `{rel_path}`")
     wiki_commit = _git_commit_wiki(wiki_dir, f"Record task {safe_id} ({status})")
+
+    def _mirror(conn: Any) -> Dict[str, Any]:
+        from src.ingestion import lifecycle as lc
+
+        lc.upsert_task(conn, project_id, safe_id, title, status, reqs)
+        links = lc.sync_task_links(conn, project_id, safe_id, reqs, commit_sha, None)
+        eid = lc.append_event(conn, project_id, "task_recorded", safe_id, {"status": status, "requirements": reqs, "commit": commit_sha, "test_result": test_result})
+        return {"event_id": eid, "links": links}
+
     return {
         "project_id": project_id,
         "task_id": safe_id,
         "status": status,
         "wiki_file": rel_path,
         "wiki_commit": wiki_commit,
+        "database": _db_sync(settings, project_id, _mirror),
     }
 
 
@@ -105,8 +133,23 @@ def record_lesson(
 
     safe_mod = _slug(module_slug)
     decision = evaluate_lesson(symptom, root_cause, fix, evidence_span, test_ref, verified_by_test)
+    def _mirror_lesson(status: str, origin: str):
+        def run(conn: Any) -> Dict[str, Any]:
+            from src.ingestion import lifecycle as lc
+
+            lid, confirmations = lc.upsert_lesson(
+                conn, project_id, safe_mod, symptom.strip(), root_cause.strip(), (fix or "").strip(), origin, status,
+                [e for e in (evidence_span, test_ref) if e],
+            )
+            eid = lc.append_event(conn, project_id, f"lesson_{status}", lid, {"module": safe_mod, "reasons": decision.reasons})
+            return {"lesson_id": lid, "confirmations": confirmations, "event_id": eid}
+
+        return run
+
     if decision.status == REJECTED:
-        return {"project_id": project_id, "module": safe_mod, "status": REJECTED, "reasons": decision.reasons, "wiki_file": None}
+        eid_info = _db_sync(settings, project_id, lambda conn: {"event_id": __import__("src.ingestion.lifecycle", fromlist=["x"]).append_event(
+            conn, project_id, "lesson_rejected", safe_mod, {"reasons": decision.reasons})})
+        return {"project_id": project_id, "module": safe_mod, "status": REJECTED, "reasons": decision.reasons, "wiki_file": None, "database": eid_info}
     if decision.status == CANDIDATE:
         stored = store_candidate(
             wiki_dir, safe_mod,
@@ -114,7 +157,8 @@ def record_lesson(
              "evidence": evidence_span, "test_ref": test_ref, "verified_by_test": verified_by_test, "reasons": decision.reasons},
         )
         compiler.append_log(f"Lesson for `{safe_mod}` kept as a candidate: {'; '.join(decision.reasons)}")
-        return {"project_id": project_id, "module": safe_mod, "status": CANDIDATE, "reasons": decision.reasons, "wiki_file": None, "candidate_file": stored}
+        return {"project_id": project_id, "module": safe_mod, "status": CANDIDATE, "reasons": decision.reasons, "wiki_file": None, "candidate_file": stored,
+                "database": _db_sync(settings, project_id, _mirror_lesson("candidate", "failure_only"))}
 
     evidence_span = f"{evidence_span}" + (f" | test: {test_ref}" if test_ref else "")
     rel_path = f"lessons/{safe_mod}.md"
@@ -141,6 +185,7 @@ def record_lesson(
                 "project_id": project_id,
                 "module": safe_mod,
                 "status": ADMITTED,
+                "database": _db_sync(settings, project_id, _mirror_lesson("admitted", "fix_confirmed")),
                 "wiki_file": rel_path,
                 "confirmation_count": new_count,
                 "wiki_commit": wiki_commit,
@@ -161,6 +206,7 @@ def record_lesson(
             "project_id": project_id,
             "module": safe_mod,
             "status": ADMITTED,
+                "database": _db_sync(settings, project_id, _mirror_lesson("admitted", "fix_confirmed")),
             "wiki_file": rel_path,
             "confirmation_count": count,
             "wiki_commit": wiki_commit,
@@ -190,6 +236,7 @@ updated_at: {now}
         "project_id": project_id,
         "module": safe_mod,
         "status": ADMITTED,
+                "database": _db_sync(settings, project_id, _mirror_lesson("admitted", "fix_confirmed")),
         "wiki_file": rel_path,
         "confirmation_count": 1,
         "wiki_commit": wiki_commit,

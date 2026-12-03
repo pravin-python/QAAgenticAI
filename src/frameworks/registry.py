@@ -27,6 +27,9 @@ class FrameworkSeed:
     allow_domains: List[str]
     standards_urls: List[str] = field(default_factory=list)
     notes: str = ""
+    # For shared hosts (github.com, raw.githubusercontent.com) only these path prefixes count as official,
+    # for example {"github.com": ["/magento/"]}. A host listed here is never allowed as a whole.
+    allow_paths: Dict[str, List[str]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -91,16 +94,21 @@ def register_seed(seed: FrameworkSeed) -> None:
     _SEEDS[seed.framework] = seed
 
 
-def _builtin(framework: str, display: str, roots: List[str], domains: List[str], standards: Optional[List[str]] = None, notes: str = "") -> None:
-    register_seed(FrameworkSeed(framework, display, roots, domains, standards or [], notes))
+def _builtin(framework: str, display: str, roots: List[str], domains: List[str], standards: Optional[List[str]] = None, notes: str = "",
+             paths: Optional[Dict[str, List[str]]] = None) -> None:
+    register_seed(FrameworkSeed(framework, display, roots, domains, standards or [], notes, paths or {}))
 
 
 _builtin(
     "magento2", "Magento 2 / Adobe Commerce",
     ["https://developer.adobe.com/commerce/php/development/", "https://developer.adobe.com/commerce/frontend-core/", "https://developer.adobe.com/commerce/php/best-practices/"],
-    ["developer.adobe.com", "experienceleague.adobe.com", "github.com", "raw.githubusercontent.com"],
+    ["developer.adobe.com", "experienceleague.adobe.com"],
     ["https://github.com/magento/magento-coding-standard"],
-    "Only github.com/magento and github.com/AdobeDocs paths are treated as official; review before relying on them.",
+    "GitHub is limited to the magento, AdobeDocs and adobe-commerce organisations (allow_paths). Review before relying on it.",
+    {
+        "github.com": ["/magento/", "/adobedocs/", "/adobe-commerce/"],
+        "raw.githubusercontent.com": ["/magento/", "/adobedocs/", "/adobe-commerce/"],
+    },
 )
 _builtin("laravel", "Laravel", ["https://laravel.com/docs"], ["laravel.com"], [], "")
 _builtin("symfony", "Symfony", ["https://symfony.com/doc/current/index.html"], ["symfony.com"], ["https://symfony.com/doc/current/contributing/code/standards.html"])
@@ -138,6 +146,7 @@ def _merge_yaml_seeds(settings: AppSettings) -> None:
                 allow_domains=list(entry.get("allow_domains") or []),
                 standards_urls=list(entry.get("standards_urls") or []),
                 notes=str(entry.get("notes") or ""),
+                allow_paths={str(h): [str(p).lower() for p in ps] for h, ps in (entry.get("allow_paths") or {}).items()},
             )
         )
 

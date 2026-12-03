@@ -165,6 +165,8 @@ def test_unverified_rule_cannot_be_approved_and_unverified_pack_is_not_reused(st
     store.fetch(PAGE_URL)
     bad = _draft_json()
     bad["rules"][0]["quote"] = "made up sentence"
+    bad["wiring"][0]["quote"] = "also made up"
+    bad["articles"][0]["evidence"] = [{"url": PAGE_URL, "quote": "paraphrased, not verbatim"}]
     draft, _ = pk.parse_draft(json.dumps(bad))
     report = pk.verify_draft(draft, store)
     pdir = tmp_path / "pack"
@@ -172,7 +174,25 @@ def test_unverified_rule_cannot_be_approved_and_unverified_pack_is_not_reused(st
     assert pk.pack_meta(pdir)["status"] == "draft" and not pk.pack_is_usable(pdir)
     with pytest.raises(ValueError):
         pk.approve_rule(pdir, "magento2-cust-001", "Asha")
-    assert "UNVERIFIED" not in (pdir / "customization/plugins.md").read_text(encoding="utf-8")  # article evidence was fine
+    assert "UNVERIFIED" in (pdir / "customization/plugins.md").read_text(encoding="utf-8")
+
+
+def test_article_keeps_only_verbatim_quotes_and_pack_needs_half_of_its_items_verified(store, tmp_path):
+    store.fetch(PAGE_URL)
+    mixed = _draft_json()
+    mixed["articles"][0]["evidence"] = [{"url": PAGE_URL, "quote": RULE_QUOTE}, {"url": PAGE_URL, "quote": "a summary the page never says"}]
+    mixed["rules"][0]["quote"] = "made up sentence"  # 1 of 3 checkable items fails: 2/3 >= 0.5
+    draft, _ = pk.parse_draft(json.dumps(mixed))
+    report = pk.verify_draft(draft, store)
+    assert [q.quote for q in draft.articles[0].evidence] == [RULE_QUOTE] and draft.articles[0].verified
+    assert any("1 evidence quote(s) were not verbatim" in e for e in report.errors)
+    assert report.ok and not draft.rules[0].verified
+    pdir = tmp_path / "pack"
+    pk.write_pack(pdir, "magento2", "2.4", draft, report, store)
+    assert pk.pack_meta(pdir)["status"] == "verified" and pk.active_rules(pdir) == []
+    assert "a summary the page never says" not in (pdir / "customization/plugins.md").read_text(encoding="utf-8")
+    # typography differences do not matter, wording differences do
+    assert store.contains_quote(PAGE_URL, "Plugins cannot be used on final methods, final classes, or static methods.".replace(",", ","))
 
 
 # --- the ADK pipeline with a scripted model ---------------------------------------------
@@ -271,3 +291,16 @@ def test_build_pack_end_to_end_then_search_it(kb_env, tmp_path, monkeypatch):
     (plain / "README.md").write_text("hello", encoding="utf-8")
     ingest_repository(other, str(plain), skip_embeddings=True, compile_wiki_with_llm=False, settings=kb_env)
     assert search(other, "anything", scope="framework")["degraded"] == ["no_framework_pack"]
+
+
+def test_shared_hosts_are_limited_to_listed_path_prefixes(tmp_path):
+    from src.frameworks.registry import get_seed
+
+    seed = get_seed("magento2")
+    s = SnapshotStore(tmp_path / "p", seed)
+    assert s.allowed("https://github.com/magento/magento2/tree/2.4-develop/app")
+    assert s.allowed("https://raw.githubusercontent.com/AdobeDocs/commerce-php/main/x.md")
+    assert not s.allowed("https://github.com/someone-else/fake-magento-docs")
+    assert not s.allowed("https://raw.githubusercontent.com/evil/x/main/README.md")
+    assert not s.allowed("https://github.com/")
+    assert s.allowed("https://developer.adobe.com/commerce/php/development/")

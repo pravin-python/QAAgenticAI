@@ -109,9 +109,15 @@ def html_to_text(html: str) -> Tuple[str, str, List[str]]:
     return text, " ".join(parser.title.split()), parser.links
 
 
+_TYPO = {
+    0x2018: "'", 0x2019: "'", 0x201C: '"', 0x201D: '"', 0x2013: "-", 0x2014: "-", 0x00A0: " ", 0x200B: None, 0x2011: "-",
+}
+
+
 def normalize_for_match(text: str) -> str:
     """Whitespace- and case-insensitive form used when checking that a quote appears in a page."""
-    return re.sub(r"\s+", " ", text or "").strip().lower()
+    text = (text or "").translate(_TYPO)
+    return re.sub(r"\s+", " ", text).strip().lower()
 
 
 def _host_allowed(host: str, domains: List[str]) -> bool:
@@ -163,7 +169,14 @@ class SnapshotStore:
             p = urlparse(url)
         except Exception:
             return False
-        return p.scheme == "https" and _host_allowed(p.hostname or "", self.seed.allow_domains)
+        host = (p.hostname or "").lower()
+        if p.scheme != "https":
+            return False
+        prefixes = {h.lower(): ps for h, ps in self.seed.allow_paths.items()}.get(host)
+        if prefixes is not None:  # a shared host: only listed path prefixes (case-insensitive) count as official
+            path = (p.path or "/").lower()
+            return any(path.startswith(pre.lower()) for pre in prefixes)
+        return _host_allowed(host, self.seed.allow_domains)
 
     # -- index ------------------------------------------------------------------
     def snapshots(self) -> List[PageSnapshot]:

@@ -14,6 +14,7 @@ from src.ingestion.code_analyzer import analyze_repository
 from src.ingestion.customizations import compile_customizations
 from src.ingestion.git_ingestor import extract_repo_manifests, sync_git_repository
 from src.ingestion.sync_engine import compute_sync_impact
+from src.ingestion.lifecycle import record_publish
 from src.ingestion.wiki_compiler import WikiCompiler
 from src.providers.registry import ProviderRegistry, get_provider_registry
 
@@ -49,7 +50,8 @@ def _embed_units_with_cache(
         text_list = [unique_map[h] for h in hash_list]
         vecs = embedder.embed_texts(text_list, input_type="passage")
         for h, v in zip(hash_list, vecs):
-            new_vectors_by_hash[h] = v
+            if v:
+                new_vectors_by_hash[h] = v
 
     repo.register_embedding_model(
         conn,
@@ -96,6 +98,17 @@ def _fetch_project_overview_inputs(conn: Any, project_id: str, snapshot_id: int)
         )
         mod_count = int(cur.fetchone()["cnt"])
     return sources, facts, req_count, mod_count
+
+
+def _auto_conformance(project_id: str, settings: AppSettings) -> Dict[str, Any]:
+    """Re-run the cheap conformance checks (regex and graph rules, no linters) against the new snapshot. Never fails an ingest."""
+    try:
+        from src.frameworks.conformance import run_conformance
+
+        res = run_conformance(project_id, settings, run_linters=False)
+        return {k: res.get(k) for k in ("status", "rules_checked", "findings", "active_rules")}
+    except Exception as exc:
+        return {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
 
 
 def _fail_snapshot(
@@ -284,6 +297,8 @@ def ingest_repository(
                 prev_snapshot_id=prev_snapshot_id,
                 replaced_source_type="github_repo",
             )
+            stats["lifecycle"] = record_publish(conn, project_id, "repo", stats)
+            stats["conformance"] = _auto_conformance(project_id, settings)
 
             sources, facts, req_count, mod_count = _fetch_project_overview_inputs(conn, project_id, snapshot_id)
             mode_label = "Synced (incremental)" if incremental else "Ingested"
@@ -456,6 +471,7 @@ def ingest_brd(
                 prev_snapshot_id=prev_snapshot_id,
                 replaced_source_type="brd",
             )
+            stats["lifecycle"] = record_publish(conn, project_id, "brd", stats)
 
             sources, facts, req_count, mod_count = _fetch_project_overview_inputs(conn, project_id, snapshot_id)
             compiler.append_log(
@@ -678,6 +694,8 @@ def ingest_project(
                 "wiki_commit": wiki_commit,
             }
             repo_db.publish_snapshot(conn, project_id, snapshot_id, model_id, wiki_commit, stats)
+            stats["lifecycle"] = record_publish(conn, project_id, "project", stats)
+            stats["conformance"] = _auto_conformance(project_id, settings)
             return {"project_id": project_id, "snapshot_id": snapshot_id, **stats}
         except Exception as exc:
             repo_db.mark_snapshot_failed(conn, snapshot_id, str(exc))

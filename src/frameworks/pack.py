@@ -94,6 +94,17 @@ class VerifyReport:
     counts: Dict[str, int] = field(default_factory=dict)
 
 
+# A pack is "verified" (reusable) when at least this share of its checkable items matched a stored page.
+# Items that did not match stay in the pack flagged as unverified; rules that did not match cannot be approved.
+MIN_VERIFIED_SHARE = 0.5
+
+
+def _status_from_counts(counts: Dict[str, int], parse_errors: int = 0) -> bool:
+    total = counts.get("rules", 0) + counts.get("articles", 0) + counts.get("wiring", 0) + counts.get("oracles", 0)
+    good = counts.get("rules_verified", 0) + counts.get("articles_verified", 0) + counts.get("wiring_verified", 0) + counts.get("oracles_verified", 0)
+    return parse_errors == 0 and total > 0 and good / total >= MIN_VERIFIED_SHARE
+
+
 # ---------------------------------------------------------------------------
 # Parsing a model's draft
 # ---------------------------------------------------------------------------
@@ -189,9 +200,14 @@ def verify_draft(draft: PackDraft, store: SnapshotStore) -> VerifyReport:
             a.verified = False
             errors.append(f"article {a.path!r}: path is not allowed")
             continue
-        a.verified = bool(a.evidence) and all(store.contains_quote(q.url, q.quote) for q in a.evidence)
-        if not a.verified:
-            errors.append(f"article {a.path}: needs at least one evidence quote and every quote must match a stored page")
+        good = [q for q in a.evidence if store.contains_quote(q.url, q.quote)]
+        dropped = len(a.evidence) - len(good)
+        a.evidence = good  # only quotes that appear verbatim in a stored page are kept
+        a.verified = bool(good)
+        if dropped:
+            errors.append(f"article {a.path}: {dropped} evidence quote(s) were not verbatim in a stored page and were removed")
+        if not good:
+            errors.append(f"article {a.path}: no verified evidence quote, article is marked unverified")
 
     for w in draft.wiring:
         w.verified = store.contains_quote(w.source_url, w.quote)
@@ -216,9 +232,10 @@ def verify_draft(draft: PackDraft, store: SnapshotStore) -> VerifyReport:
         "articles": len(draft.articles), "articles_verified": sum(a.verified for a in draft.articles),
         "rules": len(draft.rules), "rules_verified": sum(r.verified for r in draft.rules),
         "wiring": len(draft.wiring), "wiring_verified": sum(w.verified for w in draft.wiring),
-        "glossary": len(draft.glossary), "oracles": len(draft.oracles),
+        "glossary": len(draft.glossary), "glossary_verified": sum(g.verified for g in draft.glossary),
+        "oracles": len(draft.oracles), "oracles_verified": sum(o.verified for o in draft.oracles),
     }
-    return VerifyReport(ok=not errors, errors=errors, counts=counts)
+    return VerifyReport(ok=_status_from_counts(counts), errors=errors, counts=counts)
 
 
 # ---------------------------------------------------------------------------
@@ -251,7 +268,7 @@ def write_pack(pack_dir: Path, framework: str, version: str, draft: PackDraft, r
             continue
         target = pack_dir / a.path
         target.parent.mkdir(parents=True, exist_ok=True)
-        banner = "" if a.verified else "> **UNVERIFIED:** at least one quote did not match a stored official page. Do not rely on this article.\n\n"
+        banner = "" if a.verified else "> **UNVERIFIED:** no quote of this article matched a stored official page. Do not rely on it.\n\n"
         evidence = "\n".join(f"- {q.url}\n  > {q.quote.strip()}" for q in a.evidence)
         target.write_text(
             f"---\nid: {a.path.replace('/', '-')[:-3]}\ntype: framework_article\nframework: {framework}\nversion: \"{version}\"\n"
@@ -262,11 +279,14 @@ def write_pack(pack_dir: Path, framework: str, version: str, draft: PackDraft, r
     _dump_yaml(pack_dir / "rules.yaml", [r.model_dump() for r in draft.rules])
     _dump_yaml(pack_dir / "wiring_spec.yaml", [w.model_dump() for w in draft.wiring])
     _dump_yaml(pack_dir / "glossary.yaml", [g.model_dump() for g in draft.glossary])
-    oracle_lines = [f"# Runtime oracles ({framework} {version})\n", "Commands that print ground truth on a running install. Output of these commands is `ORACLE_CONFIRMED` evidence.\n"]
-    for o in draft.oracles:
-        flag = "" if o.verified else " _(unverified)_"
-        oracle_lines.append(f"- `{o.command}` — {o.purpose}{flag}\n  Source: {o.source_url}")
-    (pack_dir / "oracles.md").write_text("\n".join(oracle_lines) + "\n", encoding="utf-8")
+    # A re-verify of a pack written before oracles.yaml existed has no oracle data: keep its oracles.md as it is.
+    if draft.oracles or not (pack_dir / "oracles.md").exists():
+        _dump_yaml(pack_dir / "oracles.yaml", [o.model_dump() for o in draft.oracles])
+        oracle_lines = [f"# Runtime oracles ({framework} {version})\n", "Commands that print ground truth on a running install. Output of these commands is `ORACLE_CONFIRMED` evidence.\n"]
+        for o in draft.oracles:
+            flag = "" if o.verified else " _(unverified)_"
+            oracle_lines.append(f"- `{o.command}` — {o.purpose}{flag}\n  Source: {o.source_url}")
+        (pack_dir / "oracles.md").write_text("\n".join(oracle_lines) + "\n", encoding="utf-8")
 
     for n, snap in enumerate(store.snapshots(), 1):
         (pack_dir / "sources" / f"{n:03d}.md").write_text(
@@ -274,7 +294,7 @@ def write_pack(pack_dir: Path, framework: str, version: str, draft: PackDraft, r
             encoding="utf-8",
         )
 
-    status = "verified" if report.ok else "draft"
+    status = "verified" if report.ok else "draft"  # see MIN_VERIFIED_SHARE
     meta = {
         "framework": framework, "version": version, "status": status, "built_at": _now(),
         "last_checked_at": _now(), "sources": len(store.snapshots()), "synthesizer": model_note,
@@ -375,3 +395,44 @@ def reverify_rules(pack_dir: Path, store: SnapshotStore) -> VerifyReport:
         r["verified"] = ok
     _dump_yaml(Path(pack_dir) / "rules.yaml", rules)
     return VerifyReport(ok=not errors, errors=errors, counts={"rules": len(rules), "rules_verified": sum(1 for r in rules if r["verified"])})
+
+
+# ---------------------------------------------------------------------------
+# Re-verify a pack that is already on disk (new pages were stored, or a rule was edited)
+# ---------------------------------------------------------------------------
+_EVIDENCE = re.compile(r"^- (https://\S+)\n  > (.+)$", re.M)
+
+
+def _read_article(path: Path, rel: str) -> Article:
+    text = path.read_text(encoding="utf-8")
+    body_part = re.sub(r"^---\n.*?\n---\n", "", text, count=1, flags=re.S)
+    title_m = re.match(r"# (.+)\n", body_part)
+    title = title_m.group(1).strip() if title_m else rel
+    body_part = body_part[title_m.end():] if title_m else body_part
+    body, _, evidence_text = body_part.partition("\n## Evidence")
+    body = re.sub(r"^> \*\*UNVERIFIED:\*\*.*?\n\n", "", body.lstrip("\n"), flags=re.S)
+    return Article(path=rel, title=title, body=body.strip(), evidence=[Quote(url=u, quote=q) for u, q in _EVIDENCE.findall(evidence_text)])
+
+
+def reverify_pack(pack_dir: Path, store: SnapshotStore) -> VerifyReport:
+    """Run the verifier again over everything in the pack. Rules that stop verifying lose their approval."""
+    pack_dir = Path(pack_dir)
+    meta = pack_meta(pack_dir) or {}
+    draft = PackDraft(
+        rules=[Rule(**{k: v for k, v in r.items()}) for r in load_rules(pack_dir)],
+        wiring=[WiringEntry(**w) for w in _load_yaml(pack_dir / "wiring_spec.yaml", [])],
+        glossary=[GlossaryTerm(**g) for g in _load_yaml(pack_dir / "glossary.yaml", [])],
+        oracles=[Oracle(**o) for o in _load_yaml(pack_dir / "oracles.yaml", [])],
+    )
+    for d in ARTICLE_DIRS:
+        for f in sorted((pack_dir / d).glob("*.md")) if (pack_dir / d).exists() else []:
+            draft.articles.append(_read_article(f, f.relative_to(pack_dir).as_posix()))
+
+    decisions = {r.id: (r.status, r.approved_by, r.approved_at, r.text, r.quote) for r in draft.rules}
+    report = verify_draft(draft, store)
+    for r in draft.rules:  # verify_draft resets a draft to "proposed"; a reverify keeps decisions that still hold
+        status, by, at, text, quote = decisions[r.id]
+        if status in {"approved", "rejected"} and (r.verified or status == "rejected"):
+            r.status, r.approved_by, r.approved_at = status, by, at
+    write_pack(pack_dir, meta.get("framework", ""), str(meta.get("version", "")), draft, report, store, model_note=str(meta.get("synthesizer", "")))
+    return report

@@ -621,7 +621,7 @@ def query_facts(
 
     Args:
         project_id: Project slug.
-        query_type: One of 'summary', 'sources', 'requirements', 'outline', 'endpoints', 'tech_stack', 'files', 'modules'.
+        query_type: One of 'summary', 'sources', 'requirements', 'outline', 'endpoints', 'tech_stack', 'frameworks', 'conformance' (findings against approved framework rules), 'files', 'modules'.
         filter_value: Optional substring filter (e.g., requirement ID 'REQ-001', category, or file path filter).
     """
     settings = get_settings()
@@ -729,8 +729,8 @@ def query_facts(
                 )
                 return {"outline": list(cur.fetchall())}
 
-            if qt in {"endpoints", "tech_stack"}:
-                ft = "endpoint" if qt == "endpoints" else "tech_stack"
+            if qt in {"endpoints", "tech_stack", "frameworks", "conformance"}:
+                ft = {"endpoints": "endpoint", "tech_stack": "tech_stack", "frameworks": "framework", "conformance": "conformance_finding"}[qt]
                 where = """
                     FROM facts
                     WHERE project_id = %s AND snapshot_id = %s AND valid_until IS NULL AND fact_type = %s
@@ -788,6 +788,6 @@ def query_facts(
             return {
                 "error": (
                     f"Unknown query_type '{query_type}'. "
-                    "Use: summary | sources | requirements | outline | endpoints | tech_stack | files | modules."
+                    "Use: summary | sources | requirements | outline | endpoints | tech_stack | frameworks | conformance | files | modules."
                 )
             }

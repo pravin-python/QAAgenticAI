@@ -436,18 +436,90 @@ def cmd_framework_verify(
     framework: str = typer.Option(..., "--framework", "-f"),
     version: Optional[str] = typer.Option(None, "--version", "-v"),
 ) -> None:
-    """Re-check every rule's quote against the stored pages. A rule that fails loses its approval."""
-    from src.frameworks.pack import reverify_rules
+    """Re-check the whole pack (rules, articles, wiring, glossary, oracles) against the stored pages. A rule that fails loses its approval."""
+    from src.frameworks.pack import reverify_pack
     from src.frameworks.registry import get_seed, pack_dir, pages_dir
     from src.frameworks.snapshots import SnapshotStore
 
     seed = get_seed(framework)
     if seed is None:
         raise typer.BadParameter(f"No seed list for '{framework}'.")
-    report = reverify_rules(pack_dir(framework, version), SnapshotStore(pages_dir(framework, version), seed))
-    console.print(Panel(JSON.from_data({"ok": report.ok, "counts": report.counts, "errors": report.errors}), title="Rule verification"))
+    report = reverify_pack(pack_dir(framework, version), SnapshotStore(pages_dir(framework, version), seed))
+    console.print(Panel(JSON.from_data({"ok": report.ok, "counts": report.counts, "errors": report.errors[:30]}), title="Pack verification"))
     if not report.ok:
         raise typer.Exit(1)
+
+
+@app.command("trace-links")
+def cmd_trace_links(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    status: Optional[str] = typer.Option(None, "--status", help="active | suspect | candidate | closed"),
+) -> None:
+    """List requirement/task/commit/test links with their status (suspect = an end changed since it was accepted)."""
+    from src.db.repository import KnowledgeRepository
+
+    sql = ("SELECT link_id, src_kind, src_key, dst_kind, dst_key, link_type, origin, status, evidence_span FROM trace_links "
+           "WHERE project_id = %s AND valid_until IS NULL")
+    params = [project]
+    if status:
+        sql += " AND status = %s"
+        params.append(status)
+    with KnowledgeRepository(get_settings().database_url).connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql + " ORDER BY status, src_key LIMIT 500", params)
+            rows = list(cur.fetchall())
+    console.print(Panel(JSON.from_data({"count": len(rows), "links": rows}), title="Trace links"))
+
+
+@app.command("trace-confirm")
+def cmd_trace_confirm(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    link: str = typer.Option(..., "--link", help="link_id from trace-links"),
+    by: str = typer.Option(..., "--by", help="Name of the person who re-checked the link"),
+) -> None:
+    """A person re-validates a suspect link: its fingerprints are renewed and requirement status is recomputed."""
+    from src.db.repository import KnowledgeRepository
+    from src.ingestion.lifecycle import confirm_link, refresh_suspect_links
+
+    try:
+        with KnowledgeRepository(get_settings().database_url).connect() as conn:
+            out = confirm_link(conn, project, link, by)
+            out["refresh"] = refresh_suspect_links(conn, project)
+    except (KeyError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+    console.print(Panel(JSON.from_data(out), title="Link confirmed"))
+
+
+@app.command("framework-check")
+def cmd_framework_check(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    linters: bool = typer.Option(False, "--linters", help="Also run allowlisted linters (phpcs, eslint, ruff, ...) from rules whose check kind is linter"),
+) -> None:
+    """Conformance Runner: check a project against the APPROVED rules of its framework pack(s)."""
+    from src.frameworks.conformance import run_conformance
+
+    out = run_conformance(project, run_linters=linters)
+    console.print(Panel(JSON.from_data(out), title="Conformance"))
+
+
+@app.command("framework-index")
+def cmd_framework_index(
+    framework: str = typer.Option(..., "--framework", "-f"),
+    version: Optional[str] = typer.Option(None, "--version", "-v"),
+    skip_embeddings: bool = typer.Option(False, "--skip-embeddings"),
+) -> None:
+    """(Re)index an existing pack so `search(scope="framework")` can find it. No research is run."""
+    from src.frameworks.pack_index import index_pack
+    from src.frameworks.registry import get_seed, pages_dir
+    from src.frameworks.snapshots import SnapshotStore
+
+    seed = get_seed(framework)
+    if seed is None:
+        raise typer.BadParameter(f"No seed list for '{framework}'.")
+    init_database(get_settings().database_url)
+    out = index_pack(framework, version, SnapshotStore(pages_dir(framework, version), seed), skip_embeddings=skip_embeddings)
+    console.print(Panel(JSON.from_data(out), title="Pack indexed"))
 
 
 @app.command("framework-approve")

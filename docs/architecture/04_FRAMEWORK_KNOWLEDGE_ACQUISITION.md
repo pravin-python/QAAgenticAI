@@ -327,3 +327,28 @@ Dependency rule: detection blocks everything; researchers depend only on the coo
 - Official documentation is sometimes wrong or behind the code. Where a runtime oracle exists, extractor tests use the oracle, not the documentation.
 - Researchers summarise; summaries lose detail. That is why rules must quote and cite, and why prose articles are navigation aids only.
 - Licences differ per documentation site. Snapshots are stored for internal verification; the pack quotes short passages and links the source.
+
+---
+
+## 12. First live run (Magento 2.4) and what changed because of it
+
+Run with the real model (NVIDIA NIM) and the real official pages, against a throwaway database:
+
+| Measure | Result |
+|---|---|
+| Pages fetched and stored | 109 (developer.adobe.com 64, experienceleague.adobe.com 24, GitHub 21) |
+| Articles | 11, every one with at least one verbatim quote |
+| Rules proposed / verified | 20 / 15 (5 quotes were not on the stored page and cannot be approved) |
+| Wiring entries, glossary terms verified | 4 of 6, 4 of 12 |
+| Evidence quotes | 52 verbatim, 58 paraphrases (dropped) |
+| Search index | 588 units, 575 with vectors; 13 units were rejected by the embedding provider's content filter and stay searchable by text |
+
+What the run showed and what was changed:
+
+1. **The verifier works as designed.** Paraphrased "quotes" are dropped, not trusted. An article now keeps only its verbatim quotes (it was all-or-nothing before, which marked all 11 articles unverified), and a pack is `verified` when at least half of its checkable items match a stored page.
+2. **Prompts were tightened:** one contiguous sentence of at most 200 characters, never shortened, no ellipsis; 2 to 6 quotes per article, one per rule.
+3. **Seed list was too wide.** `github.com` and `raw.githubusercontent.com` were allowed as whole hosts, so any repository counted as official. Seeds now support `allow_paths` (Magento: `/magento/`, `/adobedocs/`, `/adobe-commerce/`). All fetched GitHub pages were inside those prefixes.
+4. **Indexing survives a rejecting embedding provider:** batches of 24, retried one unit at a time, only the rejected units lose their vector. The reranker also returned a 422 on one query and the search fell back to RRF order, as designed (`degraded: rerank_failed`).
+5. New commands: `framework-verify` re-checks the whole pack from disk; `framework-index` (re)indexes without research; `framework-check` runs the Conformance Runner.
+
+Not yet done: a person has to read `rules.yaml` and approve rules, and the other frameworks' seed lists are unreviewed starting points.

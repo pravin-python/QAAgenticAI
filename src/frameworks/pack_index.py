@@ -123,9 +123,30 @@ def index_pack(
 
             repo.insert_units(conn, units)
             model_id = None
+            embedding_error = None
+            skipped = 0
             if not skip_embeddings and units:
-                model_id, _new, _hits = _embed_units_with_cache(repo, conn, pid, units, registry, allow_offline_fallback=True)
-            stats = {"framework": framework, "version": ver, "pages": len(store.snapshots()), "units": len(units), "pack_status": meta.get("status")}
+                # The provider may reject a chunk (for example a content-safety filter). Embed in small batches,
+                # retry a rejected batch one unit at a time, and leave only the rejected units without a vector:
+                # they stay searchable by text.
+                for i in range(0, len(units), 24):
+                    batch = units[i : i + 24]
+                    try:
+                        model_id, _n, _h = _embed_units_with_cache(repo, conn, pid, batch, registry, allow_offline_fallback=True)
+                        continue
+                    except Exception as exc:
+                        conn.rollback()
+                        embedding_error = embedding_error or f"{type(exc).__name__}: {str(exc)[:160]}"
+                    for u in batch:
+                        try:
+                            model_id, _n, _h = _embed_units_with_cache(repo, conn, pid, [u], registry, allow_offline_fallback=True)
+                        except Exception:
+                            conn.rollback()
+                            skipped += 1
+            stats = {"framework": framework, "version": ver, "pages": len(store.snapshots()), "units": len(units), "pack_status": meta.get("status"),
+                     "embeddings": "none" if model_id is None else ("partial" if skipped else "ready"), "units_without_vector": skipped}
+            if embedding_error:
+                stats["embedding_error"] = embedding_error
             repo.publish_snapshot(conn, pid, snapshot_id, model_id, None, stats, prev_snapshot_id=prev, replaced_source_type="tech_doc")
             return {"pack_project_id": pid, **stats}
         except Exception as exc:
