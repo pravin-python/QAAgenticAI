@@ -140,7 +140,7 @@ knowledge/_frameworks/<framework>/<version>/  # Framework pack, us version ke sa
 | Per-claim support check, fusion tuning, `push-wiki`, production `pg_textsearch` gate, overview facts-only | Built |
 | `ingest-book` + Teacher mode (`ask --mode teach`), webhook listener | Built |
 | Phase 3: `generate-tests`, `record-test-run`, `review-pr`, `tracker-sync` (Jira/Linear) | Built (live services par abhi nahi chala) |
-| Magento: `config.php` load order, preference chains, MFTF (`testCaseId` traceability) | Built |
+| Magento: `config.php` load order, preference chains, MFTF (`testCaseId` traceability) | Built. Review ne bataya tha ki plan "extraction" likh raha tha jabki "resolution" chahiye; audit me `config.php`, preference chain aur MFTF missing nikle, ab bane aur test hue (detail: doc 05, "Review finding"). Asli Magento install se milana baaki |
 | Magento 2.4 ka pehla live run (109 official pages, 15/20 rules verified) | Done; rules ka human approval baaki |
 
 Har markdown file ke upar metadata: `id`, `type`, `status` (`draft | verified | stale`), `derived_from` (source path/page + **content hash** + commit), `valid_from`, `superseded_by`. Source ka koi hash badle to file apne aap `stale` ho jati hai.

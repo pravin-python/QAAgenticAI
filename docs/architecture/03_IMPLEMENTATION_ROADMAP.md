@@ -87,6 +87,9 @@ This roadmap sequences the full Tri-Store + 10-Agent architecture into clean, in
 5. **Magento 2 extractor [Built]; pack is built on demand:** `kg_edges` now has `scope` and `properties`; fixture module in `tests/magento_fixture.py`; extractors for DI, events, routes, webapi, cron/ACL/queue, GraphQL, layout, templates, RequireJS, Knockout and LESS; graph operations `plugins_for`, `preference_for`, `observers_for`, `route_trace`, `template_chain`, `mixins_for`, `wiring`. Also built: `db_schema.xml`, `mview.xml`, `indexer.xml`, `widget.xml`. Still open: comparison against real-install oracles (`bin/magento`).
 6. **[Built] Conformance Runner** (`src/frameworks/conformance.py`, `qa_kb.py framework-check`, also run after every repo ingest without linters): official linters plus graph-query rules, findings compiled into `customizations/` with a span in project code and a source in the pack.
 
+### Phase 1.6 review finding (resolved)
+A design review pointed out that the Magento edge table described *extraction* where *resolution* (merge by `config.php` order and area, preference chains, plugin accumulation) and MFTF traceability were needed. Audit result: `<sequence>` order, plugin accumulation and area were already built; `config.php` order, preference chains and MFTF were missing and are now built and tested. Full account, including what is still unverified on a real install: [05, "Review finding"](05_MAGENTO2_WIRING_EXTRACTOR.md).
+
 ### Phase 1.6 Acceptance Criteria
 - The detector names framework and version, with an evidence span, for every repository in a test set.
 - Every rule and syntax example in a published pack matches a stored official page verbatim; no rule is active without human approval.

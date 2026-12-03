@@ -21,6 +21,34 @@ Limits: only `app/code`-style trees are walked (the `vendor`, `lib`, `dev`, `set
 
 **Why not Graphify for this:** Graphify builds a generic code graph. It does not read `di.xml`, merge declarations by module order and area, follow preference chains or know MFTF, and it has no extractor plug-in point (section 2.1). It stays a possible base layer for languages we do not parse ourselves; the Magento resolution is our own extractor.
 
+## Review finding: "extraction" was written where "resolution" was needed (what happened and how it was fixed)
+
+**The finding (design review of section 4.2).** The edge table said "lxml extracts `<preference for= type=>` with line numbers". That describes *extraction*. Magento's answer is never in one file: it is the **merged result** of many files, in a module order, per area. A plan that only extracts gives `graph(symbol)` a wrong answer, for example the class named in one `di.xml` while a later module or another area replaces it. The review named three gaps:
+
+1. **No resolution.** Missing: the enabled-module list (`app/etc/config.php`), the `<sequence>` topological order, the preference "last wins" chain, plugins that *accumulate* instead of overriding, `disabled="true"` and `sortOrder`.
+2. **No `area` dimension.** `global`, `frontend`, `adminhtml`, `webapi_rest`, `crontab`. Without it the same interface has two edges that are both "true" and nobody can say which applies when.
+3. **MFTF missing.** `Test/Mftf/**` was not in the file-type table, although the `<testCaseId>` annotation is the deterministic source of requirement-to-test traceability.
+
+**What we found when we audited our own code against it** (before changing anything):
+
+| Point | State at audit | Action |
+|---|---|---|
+| `<sequence>` order, plugin accumulation, `disabled`, `sortOrder` | Already built | None |
+| Area on every edge | Already built (`kg_edges.scope` in the primary key) | None; `mftf` scope added later |
+| `config.php` enabled list and real load order | **Missing.** Order was approximated from `<sequence>` only; a disabled module still contributed wiring | Built: `parse_config_php`, `_apply_config_php`. Its list is the load order; a module set to 0 is disabled and its files are dropped from every extractor; modules absent from the list get a finding |
+| Preference chain (A -> B, B -> C) | **Half.** Only a per-interface "last wins" guess; the chain was not followed | Built: `_resolve_preference_chains` writes `resolves_to` (`INFERRED`, chain stored), area preference overrides global for that area, cycles are reported |
+| MFTF | **Missing entirely** | Built: `magento_mftf.py` (tests, pages, sections, action groups, data, suites; `test_case` facts) and `lifecycle.sync_marker_links` (a requirement whose text names the `testCaseId` is linked to the test, so it can become `tested`) |
+
+**How it is checked.** `tests/test_magento_resolution_mftf.py` (5 tests) builds a module tree with a `config.php` that disables one module, a two-step preference chain and a full MFTF folder, and asserts: the load order follows `config.php`; the disabled module adds no edge and produces a `module_disabled` finding; `IFACE -> REPO -> FastRepository` yields a `resolves_to` edge carrying the chain; the MFTF test links to its page, section, action group, data and module; and an ingested requirement that names `MC-1234` is linked to that MFTF test and becomes `tested`. The whole suite (142 tests) passes.
+
+**What is still not true.**
+- This was verified on a fixture module, not on a real Magento install; nothing was compared with `bin/magento` output.
+- Without `config.php` in the repository the load order is still an approximation, and "the module loaded last wins" for preferences is an assumption (Adobe does not state it). The edge says so (`effective_guess`).
+- `vendor`, `lib`, `dev`, `setup` and `pub` are not walked, so core MFTF (`dev/tests`, `vendor/magento/*/Test/Mftf`) is not read.
+- Everything is *declared* wiring. Next step: run the oracles on a real install and compare.
+
+**Why not Graphify.** Graphify builds a generic code graph; it does not read `di.xml`, merge declarations by module order and area, follow preference chains or know MFTF, and has no extractor plug-in point (section 2.1). It remains a possible base layer for languages we do not parse ourselves.
+
 ## 1. The problem
 
 In Magento 2 the behaviour of a request is decided mostly outside PHP class bodies. A code graph built from PHP syntax alone shows classes and direct calls, and misses:
