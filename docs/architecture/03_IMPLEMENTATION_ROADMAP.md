@@ -36,7 +36,7 @@ This roadmap sequences the full Tri-Store + 10-Agent architecture into clean, in
 
 ## Phase 1.5 — Full 14-Folder Tri-Store Wiki, Verifier Retry Loop & Incremental Sync (BUILT; acceptance measurements pending)
 
-**Status:** every task below is implemented. What is still open is measurement, not code: the acceptance criteria that need a golden file (`eval` baseline, fusion tuning result, per-claim threshold) have not been run on a real project. Details of the items added in this pass are in [07_PHASE2_PHASE3_INTEGRATIONS.md](07_PHASE2_PHASE3_INTEGRATIONS.md).
+**Status:** every task below is implemented, and the follow-up weaknesses (rule checks, as-of and rollback, HNSW, embedding support signal, comment-insensitive fingerprints, persistent webhook ids, test runner, vendor MFTF, Workflow composition, golden draft and smoke gate, Django / Laravel / Symfony wiring) are built too: see [07, section 6](07_PHASE2_PHASE3_INTEGRATIONS.md). What is still open is measurement, not code: the acceptance criteria that need a golden file (`eval` baseline, fusion tuning result, per-claim threshold) have not been run on a real project. Details of the items added in this pass are in [07_PHASE2_PHASE3_INTEGRATIONS.md](07_PHASE2_PHASE3_INTEGRATIONS.md).
 
 **Goal:** Align Plane 1 & Plane 3 100% with the Master Tri-Store spec and add Agent 6 incremental diff syncing.
 

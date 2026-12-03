@@ -17,7 +17,7 @@
 | **MFTF** | Built. `Test/Mftf/{Test,ActionGroup,Page,Section,Data,Suite}/*.xml` become nodes (`mg_mftf_*`) with `opens_page`, `uses_action_group`, `uses_section`, `uses_data`, `tests_module` edges. Each test with a `<testCaseId>` becomes a `test_case` fact; a requirement whose text names that id is linked to the test as a marker link (`verified_by`), so requirement -> test traceability is deterministic. | `magento_mftf.py`, `lifecycle.py` (`sync_marker_links`) |
 | Data layer files | Built: `db_schema.xml`, `mview.xml`, `indexer.xml`, `widget.xml`. | `magento_wiring.py` (`extract_data_layer`) |
 
-Limits: only `app/code`-style trees are walked (the `vendor`, `lib`, `dev`, `setup`, `pub` folders are skipped, so core MFTF under `dev/tests` and `vendor/magento/*/Test/Mftf` is not read); the real runtime state (`bin/magento`) is not queried, so everything is "declared" wiring.
+Limits: the `vendor`, `lib`, `dev`, `setup` and `pub` folders are skipped, with two selective exceptions: `vendor/<org>/<package>/Test/Mftf/**` (plus that package's `etc/module.xml`) and `dev/tests/acceptance/**/*.xml` are read, so core and third-party MFTF tests appear in the graph while the rest of `vendor` stays unread; the real runtime state (`bin/magento`) is not queried, so everything is "declared" wiring.
 
 **Why not Graphify for this:** Graphify builds a generic code graph. It does not read `di.xml`, merge declarations by module order and area, follow preference chains or know MFTF, and it has no extractor plug-in point (section 2.1). It stays a possible base layer for languages we do not parse ourselves; the Magento resolution is our own extractor.
 
@@ -44,7 +44,7 @@ Limits: only `app/code`-style trees are walked (the `vendor`, `lib`, `dev`, `set
 **What is still not true.**
 - This was verified on a fixture module, not on a real Magento install; nothing was compared with `bin/magento` output.
 - Without `config.php` in the repository the load order is still an approximation, and "the module loaded last wins" for preferences is an assumption (Adobe does not state it). The edge says so (`effective_guess`).
-- `vendor`, `lib`, `dev`, `setup` and `pub` are not walked, so core MFTF (`dev/tests`, `vendor/magento/*/Test/Mftf`) is not read.
+- `vendor`, `lib`, `dev`, `setup` and `pub` are not walked, except vendor MFTF folders and `dev/tests/acceptance` (added later).
 - Everything is *declared* wiring. Next step: run the oracles on a real install and compare.
 
 **Why not Graphify.** Graphify builds a generic code graph; it does not read `di.xml`, merge declarations by module order and area, follow preference chains or know MFTF, and has no extractor plug-in point (section 2.1). It remains a possible base layer for languages we do not parse ourselves.

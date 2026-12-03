@@ -146,6 +146,7 @@ knowledge/_frameworks/<framework>/<version>/  # Framework pack, us version ke sa
 | Per-claim support check, fusion tuning, `push-wiki`, production `pg_textsearch` gate, overview facts-only | Built |
 | `ingest-book` + Teacher mode (`ask --mode teach`), webhook listener | Built |
 | Phase 3: `generate-tests`, `record-test-run`, `review-pr`, `tracker-sync` (Jira/Linear) | Built (live services par abhi nahi chala) |
+| Hardening: rule checks, Django/Laravel/Symfony wiring, snapshot archive (as-of + rollback), opt-in HNSW, embedding support signal, comment-insensitive fingerprints, test runner, vendor MFTF, ADK Workflow option, golden draft + smoke gate | Built (177 tests); pehla offline baseline: 26/30 hit rate, real providers par nahi |
 | Magento: `config.php` load order, preference chains, MFTF (`testCaseId` traceability) | Built. Asli Magento install se milana baaki |
 | Magento 2.4 ka pehla live run (109 official pages, 15/20 rules verified) | Done; rules ka human approval baaki |
 | **Phase 4A:** Shopify & Shopware 6 detector/seeds + 5 wiring extractors (`shopify`, `shopware`, `laravel_wp`, `python_web`, `js_ts`) | **Planned** |
