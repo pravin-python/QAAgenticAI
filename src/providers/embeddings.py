@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import re
 from abc import ABC, abstractmethod
 from typing import List, Literal, Optional
+
+logger = logging.getLogger(__name__)
 
 
 InputType = Literal["passage", "query"]
@@ -52,39 +55,71 @@ class OpenAICompatibleEmbedder(BaseEmbedder):
         self.truncate = truncate
         self.batch_size = batch_size
 
-    def embed_texts(self, texts: List[str], input_type: InputType = "passage") -> List[List[float]]:
+    def _call_batch(
+        self,
+        client,
+        batch: List[str],
+        extra_body: dict,
+    ) -> List[Optional[List[float]]]:
+        """
+        Call OpenAI-compatible embeddings endpoint with automatic binary bisection on
+        HTTP 400/422 content-safety or malformed-input errors so 1 rejected chunk never
+        aborts an entire batch of valid code chunks.
+        """
+        kwargs = {
+            "model": self.model_name,
+            "input": batch,
+            "encoding_format": "float",
+        }
+        if extra_body:
+            kwargs["extra_body"] = extra_body
+        elif self.provider_name == "openai" and self.dimensions:
+            kwargs["dimensions"] = self.dimensions
+
+        try:
+            resp = client.embeddings.create(**kwargs)
+            ordered = sorted(resp.data, key=lambda item: item.index)
+            vecs: List[Optional[List[float]]] = []
+            for item in ordered:
+                vec = list(item.embedding)
+                if len(vec) != self.dimensions:
+                    self.dimensions = len(vec)
+                vecs.append(vec)
+            return vecs
+        except Exception as exc:
+            status = getattr(exc, "status_code", None)
+            if status not in (400, 422):
+                raise
+            if len(batch) == 1:
+                logger.warning(
+                    "Embedding provider %s rejected single chunk (HTTP %s: %s); skipping vector for this chunk.",
+                    self.provider_name,
+                    status,
+                    str(exc)[:160],
+                )
+                return [None]
+            mid = len(batch) // 2
+            return self._call_batch(client, batch[:mid], extra_body) + self._call_batch(
+                client, batch[mid:], extra_body
+            )
+
+    def embed_texts(self, texts: List[str], input_type: InputType = "passage") -> List[Optional[List[float]]]:
         if not texts:
             return []
         from openai import OpenAI
 
         client = OpenAI(base_url=self.api_base, api_key=self.api_key)
-        all_vectors: List[List[float]] = []
+        all_vectors: List[Optional[List[float]]] = []
+
+        extra_body = {}
+        if self.input_type_supported:
+            extra_body["input_type"] = input_type
+        if self.truncate:
+            extra_body["truncate"] = self.truncate
 
         for i in range(0, len(texts), self.batch_size):
             batch = [t[:16000] if t else " " for t in texts[i : i + self.batch_size]]
-            extra_body = {}
-            if self.input_type_supported:
-                extra_body["input_type"] = input_type
-            if self.truncate:
-                extra_body["truncate"] = self.truncate
-
-            kwargs = {
-                "model": self.model_name,
-                "input": batch,
-                "encoding_format": "float",
-            }
-            if extra_body:
-                kwargs["extra_body"] = extra_body
-            elif self.provider_name == "openai" and self.dimensions:
-                kwargs["dimensions"] = self.dimensions
-
-            resp = client.embeddings.create(**kwargs)
-            ordered = sorted(resp.data, key=lambda item: item.index)
-            for item in ordered:
-                vec = list(item.embedding)
-                if len(vec) != self.dimensions:
-                    self.dimensions = len(vec)
-                all_vectors.append(vec)
+            all_vectors.extend(self._call_batch(client, batch, extra_body))
 
         return all_vectors
 
