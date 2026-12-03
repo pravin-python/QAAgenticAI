@@ -119,7 +119,9 @@ def create_app(settings: Optional[AppSettings] = None, hooks: Optional[Dict[str,
             raise HTTPException(503, "WEBHOOK_SECRET is not set; the listener refuses every delivery until it is")
         return settings.webhook_secret
 
-    def _once(delivery: str) -> bool:
+    def _once(delivery: str, event: str = "", repository: str = "") -> bool:
+        """True the first time a delivery id is seen. Stored in PostgreSQL so a restart does not replay it; the in-memory
+        list is the fallback when no database is configured or reachable."""
         if not delivery:
             return True
         if delivery in seen:
@@ -127,6 +129,20 @@ def create_app(settings: Optional[AppSettings] = None, hooks: Optional[Dict[str,
         seen[delivery] = True
         while len(seen) > 2000:
             seen.popitem(last=False)
+        url = getattr(settings, "database_url", None)
+        if url:
+            try:
+                import psycopg
+
+                with psycopg.connect(url, autocommit=True) as conn:
+                    conn.execute("DELETE FROM webhook_deliveries WHERE received_at < now() - interval '30 days'")
+                    row = conn.execute(
+                        "INSERT INTO webhook_deliveries (delivery_id, source, event, repository) VALUES (%s, 'github', %s, %s) ON CONFLICT DO NOTHING RETURNING delivery_id",
+                        (delivery, event, repository),
+                    ).fetchone()
+                    return row is not None
+            except Exception:
+                return True  # the in-memory check above already passed
         return True
 
     @app.get("/health")
@@ -145,9 +161,9 @@ def create_app(settings: Optional[AppSettings] = None, hooks: Optional[Dict[str,
             payload = json.loads(body.decode("utf-8") or "{}")
         except ValueError:
             raise HTTPException(400, "body is not JSON")
-        if not _once(delivery):
-            return {"status": "duplicate", "delivery": delivery}
         full_name = (payload.get("repository") or {}).get("full_name", "")
+        if not _once(delivery, event, full_name):
+            return {"status": "duplicate", "delivery": delivery}
         cfg = hooks.get(full_name)
         if event == "ping":
             return {"status": "pong"}

@@ -40,12 +40,18 @@ class AppSettings(BaseSettings):
     app_env: str = Field(default="development", alias="APP_ENV")
     require_pg_textsearch: Optional[bool] = Field(default=None, alias="REQUIRE_PG_TEXTSEARCH")
 
+    # Compose root agent pipelines as ADK Workflows (sub-agent pipelines stay legacy Sequential/Parallel agents)
+    adk_use_workflow: bool = Field(default=False, alias="ADK_USE_WORKFLOW")
+
     # Per-claim support check (checker first, optional LLM judge for disputed pairs)
     enable_support_check: bool = Field(default=True, alias="ENABLE_SUPPORT_CHECK")
     strict_support: bool = Field(default=False, alias="STRICT_SUPPORT")
     support_min_overlap: float = Field(default=0.5, alias="SUPPORT_MIN_OVERLAP")
     support_dispute_band: float = Field(default=0.2, alias="SUPPORT_DISPUTE_BAND")
     use_llm_support_judge: bool = Field(default=False, alias="USE_LLM_SUPPORT_JUDGE")
+    support_use_embeddings: bool = Field(default=True, alias="SUPPORT_USE_EMBEDDINGS")
+    support_sim_high: float = Field(default=0.75, alias="SUPPORT_SIM_HIGH")
+    support_sim_low: float = Field(default=0.35, alias="SUPPORT_SIM_LOW")
 
     # Fusion weights (tuned by `qa_kb.py tune-fusion`; a fusion_weights.json in DATA_DIR overrides these)
     fusion_symbol_weight: Optional[float] = Field(default=None, alias="FUSION_SYMBOL_WEIGHT")

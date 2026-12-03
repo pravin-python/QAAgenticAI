@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import yaml
 from pydantic import BaseModel, Field, ValidationError
 
+from src.frameworks.checks import suggest_check, validate_check
 from src.frameworks.snapshots import SnapshotStore
 
 ARTICLE_DIRS = ("architecture", "standards", "wiring", "customization", "testing", "security", "upgrade")
@@ -192,6 +193,13 @@ def verify_draft(draft: PackDraft, store: SnapshotStore) -> VerifyReport:
             errors.append(f"rule {r.id}: quote not found in stored page {r.source_url}")
         if r.severity not in SEVERITIES:
             r.severity = "warn"
+        r.check, check_problems = validate_check(r.check)  # model-written checks are untrusted
+        for problem in check_problems:
+            errors.append(f"rule {r.id}: check dropped ({problem})")
+        if r.check.get("kind") in {None, "manual"} and not r.check.get("detail"):
+            suggestion = suggest_check(r.model_dump())
+            if suggestion:
+                r.check = suggestion
         r.status = "proposed"  # a draft can never arrive pre-approved
         r.approved_by = r.approved_at = None
 

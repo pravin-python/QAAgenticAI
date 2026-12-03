@@ -1,6 +1,6 @@
 # QAAgenticAI — Master Tri-Store Knowledge Base Architecture
 
-> **Status:** Authoritative Engineering Specification (Aligned with Phase 1 Implementation & Phase 1.5–3 Roadmap)  
+> **Status:** Authoritative Engineering Specification (Aligned with Phases 1–3 Built + Phase 4 Multi-Framework, Retrieval & Live QA Roadmap)  
 > **Runtime Stack:** Python 3.10+ · Google ADK · PostgreSQL 17 (`pgvector`, `pg_trgm`, `pgcrypto`) · Dynamic Multi-Provider Registry (NVIDIA NIM default, Gemini, OpenAI, Ollama) · Git-Versioned Markdown Wiki
 
 ---
@@ -26,7 +26,7 @@ flowchart LR
     subgraph P2["Plane 2: Canonical State & Search (PostgreSQL 17)"]
         S["sources & snapshots<br/>Atomic Version Isolation"]
         U["knowledge_units + unit_embeddings<br/>LIST-Partitioned, pgvector halfvec"]
-        KG["kg_nodes & kg_edges<br/>Graphify / AST + BRD Links"]
+        KG["kg_nodes & kg_edges<br/>Built-in AST + Tree-sitter + Framework Wiring"]
         F["facts & outline_nodes<br/>Bi-Temporal + PageIndex ToC"]
     end
 
@@ -56,12 +56,13 @@ Never edited by any LLM or agent. Every ingested artifact is stored with its SHA
 
 ```text
 <DATA_DIR>/raw_store/<project_id>/
-├── git_mirror/                  # Full checked-out Git mirror (preserves .git commit history AND allows direct AST/Graphify parsing)
+├── git_mirror/                  # Full checked-out Git mirror (preserves .git commit history AND allows direct AST/Tree-sitter/wiring parsing)
 ├── brd/                         # Original immutable BRD files (e.g., <sha12>_BRD_v1.pdf, converted PDF if DOCX)
-└── books/                       # Large reference books, RFCs, compliance manuals (Phase 2)
+├── books/                       # Large reference books, RFCs, compliance manuals (Built, Phase 2)
+└── test_runs/<run_id>/          # Live Playwright/API execution artifacts: junit.xml, console, 4xx/5xx, DOM, screenshots (Planned, Phase 4)
 ```
 
-> **Engineering Note (Checked-out Mirror vs Bare Repo):** Using a checked-out mirror (`git_mirror/`) instead of a bare repo (`git_mirror.git/`) lets Tree-sitter, Graphify (`--code-only`), and deterministic Python AST parsers read files directly on disk while retaining full `.git` history and exact `commit_sha` provenance.
+> **Engineering Note (Checked-out Mirror vs Bare Repo):** Using a checked-out mirror (`git_mirror/`) instead of a bare repo (`git_mirror.git/`) lets Tree-sitter, deterministic Python AST parsers, and framework wiring extractors read files directly on disk while retaining full `.git` history and exact `commit_sha` provenance. `read_source` still reads pinned commits via `git show <commit>:<path>`, never the working tree.
 
 ### Plane 2 — Canonical State & Hybrid Search Engine (`PostgreSQL 17+`)
 
@@ -84,7 +85,7 @@ A standalone local Git repository per project (never polluting the application's
 ├── sources/              # Source metadata cards (Git URL, Commit SHA, BRD SHA-256, page gate report)
 ├── outline/              # PageIndex hierarchical ToC trees with exact page ranges (BRDs & books)
 ├── architecture/         # System topology, API endpoint catalog, DB schema/models, deployment map
-├── modules/              # One article per Graphify Leiden / Louvain code community
+├── modules/              # One article per NetworkX Louvain code community (or framework module)
 ├── workflows/            # End-to-end execution & business flows (Domain -> Route -> Service -> DB)
 ├── requirements/         # Atomic REQ-* specifications with BRD page pointers & code trace status
 ├── concepts/             # Cross-module patterns, domain definitions, textbook worked examples (concepts/<book>/<chapter>.md from `ingest-book`)
@@ -94,7 +95,7 @@ A standalone local Git repository per project (never polluting the application's
 ├── customizations/       # Framework wiring found in the repo (overrides, plugins, observers, routes, frontend, problems), every row cited file:line@commit
 └── lessons/              # Scoped root-cause & fix learnings from QA failures (with confirmation count)
 
-<DATA_DIR>/knowledge/_frameworks/<framework>/<version>/   # Framework pack shared by all projects on that version (planned, see 04)
+<DATA_DIR>/knowledge/_frameworks/<framework>/<version>/   # Framework pack shared by all projects on that version (Built, on demand; optional playbooks/ planned in Phase 4)
 <DATA_DIR>/raw_store/_frameworks/<framework>/<version>/pages/   # Fetched official-doc snapshots (URL, fetch time, SHA-256)
 ```
 
@@ -183,7 +184,7 @@ QAAgenticAI/
 ├── database/                                 # ═════ PLANE 2: Canonical Machine Store (PostgreSQL 17+) ═════
 │   ├── migrations/                           # PostgreSQL DDLs & schema versioning
 │   │   ├── 001_source_units.sql              # Page-level doc units & AST symbol spans (hashes)
-│   │   ├── 002_kg_graph.sql                  # Graphify / Tree-sitter AST nodes & edges (EXTRACTED/INFERRED/ORACLE_CONFIRMED)
+│   │   ├── 002_kg_graph.sql                  # Built-in AST / Tree-sitter + framework wiring nodes & edges (EXTRACTED/INFERRED/ORACLE_CONFIRMED)
 │   │   ├── 003_traceability.sql              # Doorstop-style links: REQ <-> Task <-> Commit <-> Test
 │   │   ├── 004_bitemporal_facts.sql          # Time-stamped facts (valid_from, valid_until, scope)
 │   │   └── 005_hybrid_index.sql              # pgvector (halfvec) + BM25 (pg_textsearch) + pg_trgm indices
@@ -211,7 +212,7 @@ QAAgenticAI/
 │       ├── sources/                          # One card per source (PDF hash, parser version, coverage)
 │       ├── outline/                          # Hierarchical PageIndex ToC trees for BRDs & 1000p books
 │       ├── architecture/                     # System topology, DB schemas, API & deployment maps
-│       ├── modules/                          # Subsystem articles (Graphify Leiden / Louvain communities)
+│       ├── modules/                          # Subsystem articles (NetworkX Louvain communities / framework modules)
 │       ├── workflows/                        # End-to-end execution flows (Domain -> Flow -> Step)
 │       ├── requirements/                     # Atomic REQ-* specs with BRD page pointers
 │       ├── concepts/                         # Book concepts: theories, definitions, worked solutions
@@ -219,7 +220,7 @@ QAAgenticAI/
 │       ├── decisions/                        # Architecture Decision Records (ADRs)
 │       ├── customizations/                   # Framework wiring: overrides, plugins, observers, routes, frontend, problems (cited file:line@commit)
 │       └── lessons/                          # Post-testing lessons (bugs, root cause, confirmation counters)
-│   └── _frameworks/<framework>/<version>/    # Framework pack shared across projects (PACK.md, standards/, wiring/, rules.yaml, wiring_spec.yaml) - planned
+│   └── _frameworks/<framework>/<version>/    # Framework pack shared across projects (PACK.md, standards/, wiring/, rules.yaml, wiring_spec.yaml, playbooks/ [Phase 4]) - built on demand
 │
 ├── prompts/                                  # ═════ Prompts & Output Schemas (Zero Python Code) ═════
 │   ├── schemas/                              # Strict JSON/Pydantic output validation contracts
@@ -241,8 +242,8 @@ QAAgenticAI/
 │   │   └── extract_brd_specs.py              # BRD EARS / REQ-* extractor
 │   ├── code_intelligence/
 │   │   ├── SKILL.md
-│   │   ├── ast_tree_sitter.py                # Tree-sitter symbol & caller-graph generator
-│   │   └── graphify_sync.py                  # Graphify Leiden community clustering
+│   │   ├── ast_tree_sitter.py                # Python AST + Tree-sitter symbol & caller-graph generator
+│   │   └── wiring_extractors.py              # Multi-framework wiring extractors (Magento 2 built; Shopify/Shopware/Laravel/WP/Django/JS Phase 4)
 │   ├── qa_verification/                      # QA Agent Specific Skills
 │   │   ├── SKILL.md                          # QA verification rules (citation ledger, source check)
 │   │   ├── verify_citation_spans.py          # Page/line & evidence ledger span verifier

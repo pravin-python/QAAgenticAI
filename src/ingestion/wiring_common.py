@@ -70,7 +70,45 @@ class WiringContext:
                 except OSError:
                     continue
                 found.append(full.relative_to(self.repo_dir).as_posix())
+        found += self._scan_vendor_and_acceptance_mftf(set(found))
         self.files = found
+
+    def _scan_vendor_and_acceptance_mftf(self, have: Set[str]) -> List[str]:
+        """The walk above skips `vendor` and `dev`. Core and third-party MFTF tests live there, so those two places are read
+        selectively: `vendor/<org>/<package>/Test/Mftf/**` (plus the package's `etc/module.xml`, so the test knows its module)
+        and `dev/tests/acceptance/**/*.xml`. Nothing else under them is read."""
+        extra: List[str] = []
+
+        def add(full: Path) -> None:
+            rel = full.relative_to(self.repo_dir).as_posix()
+            try:
+                if rel not in have and full.stat().st_size <= MAX_FILE_BYTES:
+                    extra.append(rel)
+                    have.add(rel)
+            except OSError:
+                pass
+
+        vendor = self.repo_dir / "vendor"
+        if vendor.is_dir():
+            packages = 0
+            for org in sorted(p for p in vendor.iterdir() if p.is_dir()):
+                for pkg in sorted(p for p in org.iterdir() if p.is_dir()):
+                    mftf = pkg / "Test" / "Mftf"
+                    if not mftf.is_dir():
+                        continue
+                    packages += 1
+                    if packages > 800:
+                        break
+                    for f in sorted(mftf.rglob("*.xml")):
+                        add(f)
+                    module_xml = pkg / "etc" / "module.xml"
+                    if module_xml.is_file():
+                        add(module_xml)
+        acceptance = self.repo_dir / "dev" / "tests" / "acceptance"
+        if acceptance.is_dir():
+            for f in sorted(acceptance.rglob("*.xml")):
+                add(f)
+        return extra
 
     def _build_hierarchy(self) -> None:
         for fqcn, cls in self.php_model.items():

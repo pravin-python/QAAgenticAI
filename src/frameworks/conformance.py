@@ -32,7 +32,7 @@ from src.frameworks.pack import active_rules
 from src.frameworks.pack_index import packs_for_project
 from src.frameworks.registry import pack_dir
 
-DEFAULT_LINTERS = {"phpcs", "phpstan", "eslint", "ruff", "flake8", "stylelint"}
+from src.frameworks.checks import DEFAULT_LINTERS  # noqa: E402
 LINTER_TIMEOUT = 180
 MAX_FINDINGS_PER_RULE = 200
 

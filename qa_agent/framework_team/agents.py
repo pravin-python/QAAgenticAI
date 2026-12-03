@@ -18,6 +18,7 @@ from google.adk.agents import LlmAgent, ParallelAgent, SequentialAgent
 from google.adk.agents.readonly_context import ReadonlyContext
 
 from qa_agent.framework_team.tools import make_research_tools
+from src.adk_compat import fan_out_then_chain
 from src.config import ROOT_DIR
 from src.frameworks.briefs import build_briefs
 from src.frameworks.detector import FrameworkFact
@@ -159,16 +160,13 @@ def build_framework_research_pipeline(
 
     researchers = [build_topic_researcher(b["topic_id"], b["brief"], tools, researcher_model) for b in briefs]
     topic_ids = [b["topic_id"] for b in briefs]
-    fanout = ParallelAgent(
-        name="framework_research_fanout",
-        description="Runs one researcher per topic concurrently.",
-        sub_agents=researchers,
-    )
-    return SequentialAgent(
+    return fan_out_then_chain(
         name="framework_knowledge_agent",
         description=f"Builds the {seed.display_name} {version} framework pack: parallel research, report, pack proposal.",
-        sub_agents=[
-            fanout,
+        fanout_name="framework_research_fanout",
+        fanout_description="Runs one researcher per topic concurrently.",
+        fanout=researchers,
+        then=[
             build_report_writer(topic_ids, seed, version, writer_model),
             build_pack_synthesizer(topic_ids, seed, version, writer_model),
         ],

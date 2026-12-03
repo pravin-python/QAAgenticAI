@@ -82,6 +82,13 @@ def record_test_run(project_id: str, junit_xml: str, label: str = "", settings: 
 
         for c in cases:
             reqs = {m.group(0) for m in REQ.finditer(c["text"]) if m.group(0) in known}
+            # generated tests carry the id in snake case (test_req_ch_001...); accept it only when it names a known requirement
+            for m in re.finditer(r"(?<![a-z0-9])req_[a-z0-9]+(?:_[a-z0-9]+)*", c["text"].lower()):
+                parts = m.group(0).split("_")
+                for i in range(len(parts), 1, -1):  # the longest prefix that names a known requirement wins
+                    if "-".join(parts[:i]).upper() in known:
+                        reqs.add("-".join(parts[:i]).upper())
+                        break
             if not reqs:
                 for path in _guess_paths(c):
                     linked = by_file.get(path)

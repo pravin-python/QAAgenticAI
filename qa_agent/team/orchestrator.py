@@ -12,6 +12,7 @@ from qa_agent.team.specialists import (
     build_synthesizer_agent,
     build_tech_lead_agent,
 )
+from src.adk_compat import parallel, sequential
 from src.config import get_settings
 from src.providers.registry import get_provider_registry
 from src.retrieval.tools import list_projects, query_facts
@@ -81,7 +82,7 @@ def build_parallel_research_pipeline(
     qa = build_qa_troubleshooter_agent(
         project_id=project_id, provider_name=provider_name, model_name=model_name
     )
-    fanout = ParallelAgent(
+    fanout = parallel(
         name="specialist_parallel_fanout",
         description=(
             "Runs Business Analyst (Agent 8), Tech Lead (Agent 9), and QA Troubleshooter (Agent 10) "
@@ -92,7 +93,8 @@ def build_parallel_research_pipeline(
     synthesizer = build_synthesizer_agent(
         project_id=project_id, provider_name=provider_name, model_name=model_name
     )
-    return SequentialAgent(
+    # a sub-agent of the coordinator: ADK cannot nest a Workflow there yet, so it stays a (quiet) legacy SequentialAgent
+    return sequential(
         name="multi_agent_analysis_team",
         description=(
             "End-to-end multi-agent workflow: fans out to BA, Tech Lead, and QA Troubleshooter in "

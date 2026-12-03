@@ -1,6 +1,6 @@
 # Universal Project & Document Knowledge Engine — Multi-Agent System Architecture & Execution Flow
 
-> **Revision (2026-12-03):** Ye document deep research ke nateejon ke hisab se update hua hai. Har badlav ka evidence `docs/reports/Agent knowledge base improvements.md` mai source links ke saath hai. Jahan kuchh hamara apna anumaan hai, wahan "(anumaan)" likha hai.
+> **Revision (2026-12-03):** Ye document deep research (`docs/reports/Agent knowledge base improvements.md`) aur latest codebase audit ke hisab se update hua hai. Graphify runtime mein use nahi hota (built-in AST + Tree-sitter + Framework Wiring Extractors use hote hain). Har item par **Built / Partial / Planned (Phase 4)** status clear rakha gaya hai; jahan hamara apna anumaan hai wahan "(anumaan)" likha hai.
 
 ---
 
@@ -22,8 +22,9 @@
                         ▼                                                 ▼
 +-----------------------------------------------+ +-------------------------------------------------+
 |             2A. DOCUMENT ANALYZER             | |                2B. CODE ANALYZER                |
-|  BRD, chapters, requirements, tables,         | |  Graphify, AST, dependencies, modules, APIs,    |
-|  diagrams, outline tree, business rules       | |  Leiden communities, code execution flows       |
+|  BRD, chapters, requirements, tables          | |  Python AST, Tree-sitter PHP, Louvain graph,  |
+|  (split-table stitch), diagrams, outline tree | |  Multi-Framework Wiring (Magento 2 built;     |
+|                                               | |  Shopify/Shopware/Laravel/WP/Django/JS Plan)  |
 +-----------------------------------------------+ +-------------------------------------------------+
                         │                                                 │
                         └────────────────────────┬────────────────────────┘
@@ -82,12 +83,14 @@ universal-knowledge-engine/
 ├── storage/                                  # Immutable Raw Store (Plane 1)
 │   └── <project_id>/
 │       ├── raw_docs/                         # Original BRDs (v1, v2), SRS, 1000p Books
-│       └── git_mirror/                       # Git mirror; read_source uses `git show <active commit>:<path>`, never the working tree
-│   └── _frameworks/<framework>/<version>/pages/   # Official-doc snapshots (URL, fetch time, SHA-256) - planned
+│       ├── git_mirror/                       # Git mirror; read_source uses `git show <active commit>:<path>`, never the working tree
+│       └── test_runs/<run_id>/               # Live QA execution artifacts: junit.xml, console, 4xx/5xx, DOM, screenshots (Phase 4 planned)
+│   └── _frameworks/<framework>/<version>/pages/   # Official-doc snapshots (URL, fetch time, SHA-256) - built
 │
 ├── database/                                 # PostgreSQL + Vector Store (Plane 2), one partition per project
 │   ├── sources & units                       # Page-level doc units & AST symbol units (parser name/version, page range); XML/phtml/less files too
 │   ├── kg_nodes & kg_edges                   # AST + framework wiring edges: scope (area), properties, provenance (EXTRACTED/INFERRED/AMBIGUOUS/HUMAN_VERIFIED/LSP_CONFIRMED/ORACLE_CONFIRMED)
+│   ├── cross_repo_edges                      # Frontend fetch('/api/...') <-> Backend controller <-> BRD REQ-* (`api_contract_link`) (Phase 4 planned)
 │   ├── facts                                 # key (project_id, fact_id): endpoints, models, framework (name, version, evidence span)
 │   ├── trace_links                           # REQ <-> task <-> commit <-> test, with source of link + end hashes
 │   ├── bi_temporal_facts                     # Time-stamped facts (valid_from, valid_until, scope)
@@ -103,17 +106,19 @@ universal-knowledge-engine/
     ├── sources/                              # Ek card per source: version, hash, parser, kitna process hua
     ├── outline/                              # ToC trees for 400p BRDs & 1000p books (page ranges)
     ├── architecture/                         # System topology, DB schema, API & deployment maps
-    ├── modules/                              # Subsystem articles mapped to Graphify communities
+    ├── modules/                              # Subsystem articles mapped to NetworkX Louvain communities
     ├── workflows/                            # End-to-end execution & business process flows
     ├── requirements/                         # Atomic REQ-* files with BRD pages, lineage & status
     ├── concepts/                             # Book concepts: definitions, full worked solutions, provenance per field
+    ├── testplans/                            # TP-<REQ>.md generated test plans (`generate-tests`)
     ├── tasks/                                # Active & completed project tasks linked to commits
     ├── decisions/                            # ADRs (status: proposed / accepted / superseded)
     ├── customizations/                       # Is project ki framework wiring: overrides, plugins, observers, routes_and_layout, frontend, problems (har row file:line@commit)
     └── lessons/                              # Admitted lessons only (section 8 ke rules ke baad)
 
-knowledge/_frameworks/<framework>/<version>/  # Framework pack, us version ke sab projects me shared (planned)
+knowledge/_frameworks/<framework>/<version>/  # Framework pack, us version ke sab projects me shared (built on demand)
     ├── PACK.md · sources/ · standards/ · wiring/ · testing/ · security/
+    ├── playbooks/                            # Storefront E2E & Admin/API QA playbooks (Phase 4 planned)
     └── rules.yaml (human-reviewed) · wiring_spec.yaml · glossary.yaml
 ```
 
@@ -121,27 +126,31 @@ knowledge/_frameworks/<framework>/<version>/  # Framework pack, us version ke sa
 
 1. **Detect:** `src/frameworks/detector.py` manifests/lock files padhta hai (koi LLM nahi) aur `framework` facts likhta hai. *(Built)*
 2. **Pack check:** `_frameworks/<framework>/<version>/` hai to dobara research nahi. *(Built)*
-3. **Research fan-out:** Google ADK `ParallelAgent` me 10 topic researchers (deep-research skill ke instructions) official docs aur coding standards laate hain; har URL ka snapshot SHA-256 ke saath; phir report writer aur pack synthesizer. *(Built; scripted model se test hua, real network par abhi nahi chala)*
+3. **Research fan-out:** Google ADK `ParallelAgent` me 10 topic researchers (`deep-research` skill ke instructions) official docs aur coding standards laate hain; har URL ka snapshot SHA-256 ke saath; phir report writer (`deep-research/references/report-writer.md`) aur pack synthesizer (`framework-pack-synthesizer/SKILL.md`). *(Built; Magento 2.4 ka pehla live run done — 109 pages, 15/20 rules verified)*
 4. **Verify:** har rule ka text stored official page me verbatim ho; `rules.yaml` human approval ke bina active nahi (`framework-approve`). *(Built)*
-5. **Wiring extract:** repo ka framework wiring (Magento 2: di.xml, events, routes, layout, RequireJS, Knockout) deterministic extractors se `kg_edges` aur `customizations/` pages me. *(Built for Magento 2)*
+5. **Wiring extract:** repo ka framework wiring deterministic extractors se `kg_edges` aur `customizations/` pages me. *(Built: Magento 2 — di.xml, events, routes, layout, RequireJS, Knockout, MFTF. Planned Phase 4: Shopify, Shopware 6, Laravel/WordPress, Django/FastAPI, React/Next/Node/Angular + cross-repo `api_contract_link`)*
 6. **Query:** `graph(plugins_for | preference_for | observers_for | route_trace | template_chain | mixins_for | wiring)`, phir `read_source` se declaring lines padh kar cite.
 
-### Abhi kya bana hai
+### Abhi kya bana hai vs Phase 4 mein kya add hoga
 
 | Hissa | Status |
 |---|---|
 | Evidence ledger, grounding gate, snapshot-pinned `read_source`, eval harness | Built |
-| Framework detector, PHP tree-sitter, Magento 2 wiring (db_schema, mview, indexer, widget included), `customizations/` pages | Built, end-to-end test PostgreSQL par pass |
-| `kg_edges` scope/properties, `facts` per-project key, `events/tasks/trace_links/lessons` tables | Built (lifecycle tables khali) |
-| Pack registry, snapshot store, brief generator, verifier, ADK agent, CLI, `scope="framework"` search, MCP server | Built (142 tests pass) |
+| Framework detector (16 stacks), PHP tree-sitter, Magento 2 wiring (`db_schema`, `mview`, `indexer`, `widget`, MFTF), `customizations/` pages | Built, end-to-end test PostgreSQL par pass |
+| `kg_edges` scope/properties, `facts` per-project key, `events/tasks/trace_links/lessons` tables | Built |
+| Pack registry, snapshot store, brief generator, verifier, ADK agent, CLI, `scope="framework"` search, MCP server | Built |
+| Dedicated ADK Agent Skills (`src/skill_loader.py` + 10 skills under `src/skill/`) | Built (160 tests pass) |
 | Lesson admission gate (test-confirmed fix hi `lessons/` me jata hai) | Built |
 | Suspect links (dono ends ka hash), "tested" sirf requirement-marked test se, `events/tasks/trace_links/lessons` tables fill | Built |
 | Conformance Runner (regex + graph + allowlisted linters, sirf approved rules) | Built |
 | Per-claim support check, fusion tuning, `push-wiki`, production `pg_textsearch` gate, overview facts-only | Built |
 | `ingest-book` + Teacher mode (`ask --mode teach`), webhook listener | Built |
 | Phase 3: `generate-tests`, `record-test-run`, `review-pr`, `tracker-sync` (Jira/Linear) | Built (live services par abhi nahi chala) |
-| Magento: `config.php` load order, preference chains, MFTF (`testCaseId` traceability) | Built. Review ne bataya tha ki plan "extraction" likh raha tha jabki "resolution" chahiye; audit me `config.php`, preference chain aur MFTF missing nikle, ab bane aur test hue (detail: doc 05, "Review finding"). Asli Magento install se milana baaki |
+| Magento: `config.php` load order, preference chains, MFTF (`testCaseId` traceability) | Built. Asli Magento install se milana baaki |
 | Magento 2.4 ka pehla live run (109 official pages, 15/20 rules verified) | Done; rules ka human approval baaki |
+| **Phase 4A:** Shopify & Shopware 6 detector/seeds + 5 wiring extractors (`shopify`, `shopware`, `laravel_wp`, `python_web`, `js_ts`) | **Planned** |
+| **Phase 4B:** Storage & Retrieval upgrades — split-table stitching, single-hit parent expansion, semantic dedup (`cosine > 0.85`), CAG `<100K` tiered router (as `tool_result` spans), cross-repo `api_contract_link`, `source_ids`/`frameworks` filters, HyDE (eval-gated), auto 1-hop graph bundle inside `search()` | **Planned** |
+| **Phase 4C:** Live QA Execution Bridge — `src/execution/playwright_runner.py` (sandbox staging only), pre-built e-commerce QA `playbooks/`, closed-loop failure artifact capture → `qa_troubleshooter` + `graph()` triage → verified fix → `lesson_gate.py` | **Planned** |
 
 Har markdown file ke upar metadata: `id`, `type`, `status` (`draft | verified | stale`), `derived_from` (source path/page + **content hash** + commit), `valid_from`, `superseded_by`. Source ka koi hash badle to file apne aap `stale` ho jati hai.
 
@@ -156,7 +165,7 @@ Pehle ye farq: jo kaam code kar sakta hai (parse, hash, diff, existence check), 
 
 | # | Name | Type | Core Responsibility | Tools | Write access |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **1** | **Ingestion & Parser Worker** | Code | Docling se parse; page gates (section 10); Graphify `--code-only`; Repomix secret check. | Docling, Graphify, Repomix | Sirf staging units |
+| **1** | **Ingestion & Parser Worker** | Code | Docling/pypdf se parse; page gates (section 10) + split-table stitch; Python AST + Tree-sitter PHP + Multi-Framework Wiring extractors; secrets gate. | Docling, pypdf, AST, Tree-sitter, Wiring Extractors | Sirf staging units |
 | **2** | **Knowledge Compiler** | **LLM (proposer)** | Units + code graph + real code lines se template ke hisab se article draft likhta hai. | Templates, `read_source` | Sirf draft articles (staging) |
 | **3** | **Verifier** | Code first, small model, LLM judge last | Tiered check (section 6): entity existence, span/quote match, claim-vs-span support. | AST symbol tracer, span matcher, HHEM/MiniCheck-type checker | Status flags: `verified / stale / rejected` |
 | **4** | **Sync & Impact Worker** | Code | Git diff, symbol-body hash, caller-set change, suspect links; rebuild queue banata hai. | Git, hash store, Doorstop-style fingerprints | Rebuild queue, `log.md` |
@@ -253,7 +262,7 @@ Pehle ye farq: jo kaam code kar sakta hai (parse, hash, diff, existence check), 
 
 Koi agent direct database ya raw folder dump nahi padhta. Sab ek **Knowledge Retrieval Engine (4 read-only tools)** se data lete hain. Tools ki sankhya 4 hi rahe: routing `search` ke andar hoti hai, kyunki agents alag semantic tool ko bahut kam use karte hain.
 
-1. **`search(query, scope)`:** Vector + BM25 (OR semantics) + symbol trigram parallel, reciprocal rank fusion, fir cross-encoder reranking (top 50-100). Per-project partition ke andar. Results `search_result` blocks.
+1. **`search(query, scope)`:** Vector + BM25 (OR semantics) + symbol trigram parallel, reciprocal rank fusion, fir cross-encoder reranking (top 50). Per-project partition ke andar. Results `search_result` blocks. *(Phase 4 planned extensions **inside `search()`**, tool count 4 hi rakh kar: `source_ids`/`frameworks` filters, single-hit parent expansion, optional eval-gated HyDE query vector, CAG `<100K` token `tool_result` preload, aur optional auto 1-hop graph bundle.)*
 2. **`read_source(source_id, start, end)`:** Raw store se exact lines (`commit:path:line`) ya exact pages (`page_start–page_end`).
 3. **`graph(symbol, relation_type, depth)`:** Callers, callees, impacted files aur `REQ-*` trace links, har edge pe tag (`EXTRACTED / INFERRED / HUMAN_VERIFIED`).
 4. **`query_facts(structured_filter)`:** Counting aur listing wale sawaal ("kitne tasks pending", "kaunsi requirements failed") seedha SQL se.
@@ -385,4 +394,15 @@ Planted jhooth bhi asli span hota hai aur har citation check pass kar leta hai (
 5. **Lesson loop sabse aakhir mai,** admission gate ke peeche; iska coding mai evidence sabse kamzor aur hazard sabse saaf hai.
 6. **Multi-agent split** sirf tab jab step 1 ka harness fayda dikhaye.
 
-Language-server se Graphify ke `INFERRED` edges ki batch confirmation baad ka option hai (har language ke liye alag toolchain chahiye).
+Language-server se AST `INFERRED` edges ki batch confirmation baad ka option hai (har language ke liye alag toolchain chahiye).
+
+---
+
+## 16. Phase 4 Planned Upgrades — Safety & Guardrail Contract
+
+In upgrades ko build karte waqt upar ke sections (6, 7, 8, 11, 12) ke rules strictly preserve rahenge:
+
+1. **4-Tool Interface intact (Sec 7):** HyDE, `source_ids`/`frameworks` toggles, CAG `<100K` routing, aur Auto 1-Hop graph bundling sab `search()` ke andar internal flags/routing honge — naye retrieval tools nahi banenge.
+2. **CAG & HyDE anti-hallucination (Sec 6 & 12):** CAG preload kabhi system prompt mein dump nahi hoga — sirf `tool_result` blocks (`path:line@commit`) ke roop mein jayega. HyDE hypothetical snippet sirf internal vector search query hoga, citable evidence nahi.
+3. **Live Playwright Runner "Rule of Two" (Sec 8 & 12):** `src/execution/playwright_runner.py` sirf allowlisted staging/sandbox `QA_BASE_URL` aur sandbox test credentials chalayega. `qa_troubleshooter` ko wiki/DB write access nahi milega; failure sirf `candidate` event banayega, aur `lesson_gate.py` + deterministic cosine dedup (`> 0.85`) sirf fix ke baad **passing re-run** par hi `lessons/` admit karega (flaky tests alag mark honge).
+4. **Eval Gate (Sec 11):** HyDE, CAG `<100K`, aur Auto 1-Hop default-off rahenge jab tak `qa_kb.py eval` par measurable hit-rate / abstention gain prove na ho.

@@ -98,7 +98,7 @@ def _endpoint_rows(conn: Any, project_id: str, snap: int) -> List[Dict[str, Any]
 # ---------------------------------------------------------------------------
 # rendering
 # ---------------------------------------------------------------------------
-def render_pytest(req: Dict[str, Any], cases: List[Dict[str, Any]], endpoints: List[Dict[str, Any]]) -> str:
+def render_pytest(req: Dict[str, Any], cases: List[Dict[str, Any]], endpoints: List[Dict[str, Any]], allow_writes: bool = False) -> str:
     rid, slug = req["req_uid"], _slug(req["req_uid"])
     cite = f"[doc:{req['source_id']} p.{req['pdf_page_start']}]"
     lines = [
@@ -110,6 +110,15 @@ def render_pytest(req: Dict[str, Any], cases: List[Dict[str, Any]], endpoints: L
     for ep in endpoints:
         n += 1
         method = "get" if ep["method"] in {"GET", "ROUTE", "ANY"} else ep["method"].lower()
+        if method in {"post", "put", "patch"} and allow_writes:
+            lines += [
+                f"def test_tc_{slug}_{n:02d}_{_slug(ep['method'] + '_' + ep['path'])[:40]}():",
+                f"    # {rid} TC-{n:02d}: {ep['method']} {ep['path']} must not fail with a server error on an empty body (declared at {ep['span']})",
+                "    # WARNING: this request may create or change data on BASE_URL. Run it against a test environment only.",
+                f'    r = httpx.{method}(BASE_URL + "{_path_sample(ep["path"])}", json={{}}, timeout=10)',
+                '    assert r.status_code < 500, f"server error {r.status_code}"', "",
+            ]
+            continue
         if method not in {"get", "head", "options"}:
             lines += [f"def test_tc_{slug}_{n:02d}_{_slug(ep['method'] + '_' + ep['path'])[:40]}():", f"    # {rid} TC-{n:02d}: {ep['method']} {ep['path']} (declared at {ep['span']})",
                       f'    pytest.skip("state-changing endpoint {ep["method"]} {ep["path"]}: write the request body and assertions by hand")', ""]
@@ -118,7 +127,8 @@ def render_pytest(req: Dict[str, Any], cases: List[Dict[str, Any]], endpoints: L
             f"def test_tc_{slug}_{n:02d}_{_slug(ep['method'] + '_' + ep['path'])[:40]}():",
             f"    # {rid} TC-{n:02d}: smoke test of the endpoint this requirement maps to (declared at {ep['span']})",
             f'    r = httpx.{method}(BASE_URL + "{_path_sample(ep["path"])}", timeout=10)',
-            '    assert r.status_code < 500, f"server error {r.status_code}"', "",
+            '    assert r.status_code < 500, f"server error {r.status_code}"',
+            '    if "json" in r.headers.get("content-type", ""):', "        r.json()  # a JSON response must parse", "",
         ]
     for c in cases:
         n += 1
@@ -180,7 +190,7 @@ def render_plan(project_id: str, req: Dict[str, Any], cases: List[Dict[str, Any]
 # ---------------------------------------------------------------------------
 # entry point
 # ---------------------------------------------------------------------------
-def generate_tests(project_id: str, req_ids: Optional[List[str]] = None, kind: str = "both", settings: Optional[AppSettings] = None) -> Dict[str, Any]:
+def generate_tests(project_id: str, req_ids: Optional[List[str]] = None, kind: str = "both", settings: Optional[AppSettings] = None, allow_writes: bool = False) -> Dict[str, Any]:
     if kind not in {"pytest", "playwright", "both"}:
         raise ValueError("kind must be pytest, playwright or both")
     settings = settings or get_settings()
@@ -211,7 +221,7 @@ def generate_tests(project_id: str, req_ids: Optional[List[str]] = None, kind: s
         slug = _slug(req["req_uid"])
         if kind in {"pytest", "both"}:
             f = out_dir / f"test_{slug}.py"
-            f.write_text(render_pytest(req, cases, eps), encoding="utf-8")
+            f.write_text(render_pytest(req, cases, eps, allow_writes), encoding="utf-8")
             made.append(f.name)
         if kind in {"playwright", "both"}:
             f = out_dir / f"{slug}.spec.ts"

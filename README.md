@@ -18,7 +18,8 @@
   - **Living memory in PostgreSQL:** `events`, `tasks`, `trace_links` and `lessons` are filled by `record-task` / `record-lesson` and by every ingest. A link stores the fingerprint of both ends and becomes `suspect` when one changes; a requirement is `tested` only through a test file that names its `REQ-` id.
   - **Phase 2 and 3 additions** ([07](docs/architecture/07_PHASE2_PHASE3_INTEGRATIONS.md)): per-claim support check, `ingest-book` and the Teacher (`ask --mode teach`), the webhook listener (`serve-webhook`, config in `webhooks.yaml`), `generate-tests`, `record-test-run`, the PR review bot (`review-pr`), Jira / Linear hooks (`tracker-sync`), `push-wiki` and `tune-fusion`.
   - **Lesson admission gate:** `record-lesson` writes to `lessons/` only when a test that failed before and passed after the fix is named (`--test`, `--verified`) with a code evidence span; weaker lessons stay hidden candidates, and lessons with no real root cause are rejected.
-  - **Skills, MCP and plugin:** `src/skill/` (project skills, including `deep-research` used by the agent), `.claude/skills/qa-kb-framework`, `.mcp.json` + `mcp_servers/knowledge_mcp` (read-only knowledge-base MCP server) and `.claude-plugin/plugin.json` bundling them.
+  - **Skills, MCP and plugin:** `src/skill_loader.py` + `src/skill/` (dedicated `SKILL.md` for every ADK agent: `qa-knowledge`, `qa-coordinator`, `ba-analyst`, `tech-lead-architect`, `qa-troubleshooter`, `solutions-synthesizer`, `book-teacher`, `framework-pack-synthesizer`, and `deep-research`), `.claude/skills/qa-kb-framework`, `.mcp.json` + `mcp_servers/knowledge_mcp` (read-only knowledge-base MCP server) and `.claude-plugin/plugin.json` bundling them.
+  - **Phase 4 roadmap (Planned, see [03](docs/architecture/03_IMPLEMENTATION_ROADMAP.md)):** Shopify & Shopware 6 detection/seeds + multi-framework wiring extractors (`shopify`, `shopware`, `laravel_wp`, `python_web`, `js_ts`), split-table stitching & single-hit parent expansion, semantic lesson deduplication (`cosine > 0.85`), CAG `<100K` tiered routing, cross-repo `api_contract_link`, `search()` extensions (`source_ids`/`frameworks` filters, eval-gated HyDE, auto 1-hop graph bundle), and sandboxed live Playwright execution (`src/execution/playwright_runner.py` + e-commerce QA `playbooks/`).
 - **Google ADK Multi-Agent Team (`qa_agent/`):**
   - **Fast Path (`--mode single`):** Single grounded `qa_knowledge_agent` using 5 read-only tools (`list_projects`, `search`, `read_source`, `graph`, `query_facts`).
   - **Parallel Team (`--mode team`):** `ParallelAgent([ba_specialist_agent, tech_lead_specialist_agent, qa_troubleshooter_agent])` → `solutions_architect_synthesizer`, all sharing one per-question Evidence Ledger.
@@ -30,9 +31,9 @@
 |---|---|
 | [00_MASTER_ARCHITECTURE.md](docs/architecture/00_MASTER_ARCHITECTURE.md) | Tri-Store architecture, 14-folder Git wiki, dynamic providers, anti-hallucination rules, and **Target Project Folder Structure** |
 | [01_MULTI_AGENT_DESIGN.md](docs/architecture/01_MULTI_AGENT_DESIGN.md) | 10-Agent specification (Group A backend pipeline + Group B Google ADK team), 3 end-to-end workflows, dependency matrix, and read-only tool contracts |
-| [02_DATA_SCHEMA_AND_RETRIEVAL.md](docs/architecture/02_DATA_SCHEMA_AND_RETRIEVAL.md) | PostgreSQL 17 ER diagram & partitioning, Graphify/AST analysis, 5 BRD per-page quality gates, hybrid search + reranker + evidence ledger |
-| [03_IMPLEMENTATION_ROADMAP.md](docs/architecture/03_IMPLEMENTATION_ROADMAP.md) | Phased delivery plan (Phase 1 → Phase 1.5 → Phase 1.6 → Phase 2 → Phase 3) with acceptance gates |
-| [04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md](docs/architecture/04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md) | Framework detection from manifests, reusable framework packs, parallel `deep-research` fan-out, pack verification, and project conformance checks (design) |
+| [02_DATA_SCHEMA_AND_RETRIEVAL.md](docs/architecture/02_DATA_SCHEMA_AND_RETRIEVAL.md) | PostgreSQL 17 ER diagram & partitioning, Built-in AST / Tree-sitter / wiring analysis, 5 BRD per-page quality gates, hybrid search + reranker + evidence ledger |
+| [03_IMPLEMENTATION_ROADMAP.md](docs/architecture/03_IMPLEMENTATION_ROADMAP.md) | Phased delivery plan (Phase 1 → Phase 1.5 → Phase 1.6 → Phase 2 → Phase 3 → Phase 4 Planned) with acceptance gates |
+| [04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md](docs/architecture/04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md) | Framework detection from manifests, reusable framework packs, parallel `deep-research` + `framework-pack-synthesizer` fan-out, pack verification, and project conformance checks |
 | [07_PHASE2_PHASE3_INTEGRATIONS.md](docs/architecture/07_PHASE2_PHASE3_INTEGRATIONS.md) | Per-claim support check, reference-book mode and Teacher, webhook listener, generated tests, test-run feedback, PR review bot, Jira/Linear hooks, production gates |
 | [06_AGENT_MCP_INTEGRATION.md](docs/architecture/06_AGENT_MCP_INTEGRATION.md) | Connecting external MCP servers to the ADK agents through `agent_mcp.yaml` (allowlisted tools, secrets from `.env`, per-agent scope), and exposing the knowledge base as an MCP server |
 | [05_MAGENTO2_WIRING_EXTRACTOR.md](docs/architecture/05_MAGENTO2_WIRING_EXTRACTOR.md) | Magento 2 wiring problem, research on Graphify and existing tools, graph model, extractors for `di.xml` / events / routes / layout / `.phtml` / RequireJS, validation oracles (design) |
@@ -80,7 +81,7 @@ QAAgenticAI/
 │       ├── sources/                          # One card per source (PDF hash, parser version, coverage)
 │       ├── outline/                          # 1000p Books & 400p BRD hierarchical ToC trees
 │       ├── architecture/                     # System topology, DB schemas, API & deployment maps
-│       ├── modules/                          # Subsystem articles (Graphify Leiden / Louvain communities)
+│       ├── modules/                          # Subsystem articles (NetworkX Louvain communities / framework modules)
 │       ├── workflows/                        # End-to-end execution flows (Domain -> Flow -> Step)
 │       ├── requirements/                     # Atomic REQ-* specs with BRD page pointers
 │       ├── concepts/                         # Book concepts: theories, definitions, worked solutions

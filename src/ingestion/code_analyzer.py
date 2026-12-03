@@ -569,6 +569,28 @@ def analyze_repository(
         result.facts.extend({**f, "project_id": project_id, "snapshot_id": snapshot_id} for f in wiring.facts)
         result.wiring_notes = list(wiring.notes)
 
+    # Django, Laravel and Symfony wiring (routes, models and relations, listeners, bindings, services)
+    other_frameworks = [f for f in result.frameworks if f.framework in {"django", "laravel", "symfony"}]
+    if other_frameworks and not magento:
+        from src.ingestion.framework_wiring import extract_framework_wiring
+
+        fw = extract_framework_wiring(repo_dir, commit_sha, other_frameworks, php_classes, php_files, set(node_map))
+        names = ",".join(sorted({f.framework for f in other_frameworks}))
+        for nid, wn in fw.nodes.items():
+            if nid in node_map:
+                continue
+            node_map[nid] = {
+                "project_id": project_id, "snapshot_id": snapshot_id, "node_id": nid, "node_kind": wn["node_kind"],
+                "name": wn["name"], "community_id": None, "source_path": wn.get("source_path"),
+                "line_start": wn.get("line_start"), "line_end": wn.get("line_end"), "commit_sha": commit_sha,
+                "body_sha256": _sha256(nid + json.dumps(wn["properties"], sort_keys=True, default=str)),
+                "callers_sha256": "", "properties": {"framework": names, **wn["properties"]},
+            }
+        for e in fw.edges.values():
+            _add_edge(e["src"], e["dst"], e["kind"], e["provenance"], e.get("path"), e.get("line"), scope=e["scope"], props=e["props"])
+        result.facts.extend({**f, "project_id": project_id, "snapshot_id": snapshot_id} for f in fw.facts)
+        result.wiring_notes = list(result.wiring_notes) + list(fw.notes)
+
     for nid in node_map:
         if not _is_external(nid):
             nx_graph.add_node(nid)

@@ -65,8 +65,14 @@ def test_marker_makes_a_requirement_tested_and_a_change_makes_the_link_suspect(k
     assert rows(url, "SELECT status FROM requirements WHERE project_id = %s AND req_uid = 'REQ-PAY-001'", project)[0]["status"] == "tested"
     assert rows(url, "SELECT count(*) AS n FROM events WHERE project_id = %s AND event_type IN ('repo_ingested', 'brd_ingested')", project)[0]["n"] == 2
 
-    # the test file changes: the link is suspect and the requirement is no longer 'tested'
-    (repo / "tests/test_pay.py").write_text(CODE["tests/test_pay.py"] + "\n# REQ-PAY-001 still named here\n", encoding="utf-8")
+    # a comment-only edit does NOT make the link suspect ...
+    (repo / "tests/test_pay.py").write_text(CODE["tests/test_pay.py"] + "\n# a note added later\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-am", "comment"], cwd=repo, capture_output=True, check=True)
+    ingest_repository(project, str(repo), skip_embeddings=True, compile_wiki_with_llm=False, settings=kb_env)
+    assert rows(url, "SELECT status FROM trace_links WHERE project_id = %s AND origin = 'marker'", project)[0]["status"] == "active"
+
+    # ... but a change to the code does: the link is suspect and the requirement is no longer 'tested'
+    (repo / "tests/test_pay.py").write_text(CODE["tests/test_pay.py"].replace("== 'k'", "== 'z'"), encoding="utf-8")
     subprocess.run(["git", "commit", "-am", "edit"], cwd=repo, capture_output=True, check=True)
     ingest_repository(project, str(repo), skip_embeddings=True, compile_wiki_with_llm=False, settings=kb_env)
     after = rows(url, "SELECT status FROM trace_links WHERE project_id = %s AND link_type = 'verified_by' AND origin = 'marker'", project)
@@ -158,8 +164,11 @@ def _rules():
 
 
 @pytestmark_php
-def test_conformance_runner_checks_only_approved_verified_rules_and_cites_project_spans(kb_env, tmp_path):
+def test_conformance_runner_checks_only_approved_verified_rules_and_cites_project_spans(kb_env, tmp_path, monkeypatch):
+    from src.frameworks import checks
     from src.frameworks.conformance import run_conformance
+
+    monkeypatch.setattr(checks, "DEFAULT_LINTERS", set(checks.DEFAULT_LINTERS) | {PY})  # this test's "linter" is the Python interpreter
     from src.ingestion.pipeline import ingest_repository
     from src.retrieval.tools import query_facts
 
@@ -182,7 +191,7 @@ def test_conformance_runner_checks_only_approved_verified_rules_and_cites_projec
     assert res["status"] == "ok" and res["active_rules"] == 6  # the unapproved and the unverified rule never run
     status = {r["rule_id"]: r for r in res["rules"]} if "rules" in res else None
     assert not [r for r in res["rules"] if r["status"] == "error"], [(r["rule_id"], r.get("note")) for r in res["rules"] if r["status"] == "error"]
-    assert res["rules_checked"] == 6 and res["rules_by_status"] == {"failed": 3, "passed": 1, "skipped": 1, "manual": 1}
+    assert res["rules_checked"] == 6 and res["rules_by_status"] == {"failed": 3, "passed": 1, "manual": 2}  # the `rm` linter is dropped when the pack is verified
 
     found = query_facts(project, "conformance")
     by_rule = {}
@@ -197,7 +206,7 @@ def test_conformance_runner_checks_only_approved_verified_rules_and_cites_projec
     assert by_rule["magento2-lint-001"][0]["evidence_span"].startswith("app/code/Acme/Catalog/Model/ProductRepository.php:3")
 
     page = (kb_env.wiki_dir / project / "customizations/conformance.md").read_text(encoding="utf-8")
-    assert "magento2-regex-001" in page and "not in the allowed linter list" in page and "manual" in page and PAGE_URL in page
+    assert "magento2-regex-001" in page and "manual" in page and "manual" in page and PAGE_URL in page
 
     # running again replaces the findings instead of piling them up
     again = run_conformance(project, kb_env, run_linters=True, allowed_linters={PY})

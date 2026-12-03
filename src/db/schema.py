@@ -263,6 +263,16 @@ CREATE TABLE IF NOT EXISTS lessons (
     PRIMARY KEY (project_id, lesson_id)
 );
 CREATE INDEX IF NOT EXISTS idx_lessons_module ON lessons (project_id, module) WHERE status = 'admitted';
+
+-- 13. Webhook deliveries already processed (idempotency that survives a restart)
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    delivery_id         TEXT PRIMARY KEY,
+    source              TEXT NOT NULL,
+    event               TEXT,
+    repository          TEXT,
+    received_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_time ON webhook_deliveries (received_at);
 """
 
 # Brings a database created by an earlier version up to date. Safe to run on every init.

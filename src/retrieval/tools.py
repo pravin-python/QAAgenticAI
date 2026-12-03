@@ -614,6 +614,7 @@ def query_facts(
     project_id: str,
     query_type: str,
     filter_value: str = "",
+    as_of_snapshot: int = 0,
 ) -> Dict[str, Any]:
     """
     Execute exact deterministic SQL queries for counting, listing, and structured lookups
@@ -623,7 +624,18 @@ def query_facts(
         project_id: Project slug.
         query_type: One of 'summary', 'sources', 'requirements', 'outline', 'endpoints', 'tech_stack', 'frameworks', 'conformance' (findings against approved framework rules), 'files', 'modules'.
         filter_value: Optional substring filter (e.g., requirement ID 'REQ-001', category, or file path filter).
+        as_of_snapshot: 0 (default) answers from the active snapshot. A snapshot id answers from that archived snapshot
+            ("what did the endpoints look like then?"); supported for summary, endpoints, tech_stack, frameworks, conformance,
+            requirements, files and modules.
     """
+    if as_of_snapshot:
+        from src.db.snapshot_archive import query_as_of
+
+        try:
+            return query_as_of(project_id, int(as_of_snapshot), query_type, filter_value)
+        except FileNotFoundError as exc:
+            return {"error": str(exc)}
+
     settings = get_settings()
     with get_connection(settings.database_url) as conn:
         with conn.cursor() as cur:

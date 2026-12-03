@@ -72,6 +72,15 @@ class KnowledgeRepository:
         project_id: str,
         trigger_type: str,
     ) -> int:
+        # Re-ingesting rewrites rows in place (same unit ids move to the new snapshot), so the state being replaced has to be
+        # archived now, before the build inserts anything. Never blocks the build.
+        from src.db.snapshot_archive import archive_snapshot
+
+        with conn.cursor() as cur:
+            cur.execute("SELECT active_snapshot_id FROM projects WHERE project_id = %s", (project_id,))
+            current = cur.fetchone()
+        if current and current["active_snapshot_id"]:
+            archive_snapshot(conn, project_id, int(current["active_snapshot_id"]))
         with conn.cursor() as cur:
             cur.execute(
                 """

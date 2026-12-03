@@ -77,7 +77,7 @@ This roadmap sequences the full Tri-Store + 10-Agent architecture into clean, in
 
 **Goal:** Make the graph and the knowledge base understand the framework a repository is built on. Design: [04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md) and, for Magento 2, [05_MAGENTO2_WIRING_EXTRACTOR.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/05_MAGENTO2_WIRING_EXTRACTOR.md).
 
-**Status:** built and covered by the automated suite (142 tests on a throwaway PostgreSQL 17, offline providers): tasks 1 to 6 and the `customizations/` wiki pages. No framework pack ships in the repository; packs are built on demand with `qa_kb.py framework-research`. The live path was run once for Magento 2.4 (real model, real official pages): 109 pages stored, 15 of 20 proposed rules and all 11 articles verified, the rest quarantined by the verifier; see the run notes in doc 04, section 12.
+**Status:** built and covered by the automated suite (160 tests on a throwaway PostgreSQL 17, offline providers): tasks 1 to 6, dedicated skills for all 10 ADK agents (`src/skill_loader.py` + `src/skill/`), and the `customizations/` wiki pages. No framework pack ships in the repository; packs are built on demand with `qa_kb.py framework-research`. The live path was run once for Magento 2.4 (real model, real official pages): 109 pages stored, 15 of 20 proposed rules and all 11 articles verified, the rest quarantined by the verifier; see the run notes in doc 04, section 12.
 
 ### Engineering Tasks
 1. **[Built] Code graph base layer:** the `graphify:` label was dropped (`builtin-ast:1.1`); PHP uses a tree-sitter pass ([php_analyzer.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/php_analyzer.py)) with namespaces, fully qualified class names, methods, `extends` / `implements` and constructor types. Requires `tree-sitter` and `tree-sitter-php`.
@@ -135,3 +135,47 @@ A design review pointed out that the Magento edge table described *extraction* w
 - **[Built]** Generate traceable test plans & Playwright/Pytest test suites from requirements, endpoint facts and workflows (`generate-tests`). Unverifiable clauses become skipped / `fixme` tests; they never count as verification.
 - **[Built]** Integrate test execution results back into requirements, `tasks/` and candidate lessons (`record-test-run`, JUnit XML). Browser/API execution itself is run by your CI; the KB consumes its report.
 - **[Built]** GitHub PR review bot (`review-pr`, also from the webhook) and Jira/Linear hooks (`tracker-sync`, inbound status webhooks). HTTP calls are tested with fakes; no live GitHub, Jira or Linear server has been contacted.
+
+---
+
+## Phase 4 — Multi-Framework Wiring, Storage/Retrieval Scale-Up & Live QA Execution Bridge (PLANNED)
+
+**Goal:** Extend deep framework intelligence beyond Magento 2 to all major e-commerce and web stacks, harden storage/retrieval for large BRDs and multi-repo architectures, and close the live QA execution loop under the existing safety gates (no breaking DB schema changes; 4-tool interface and Rule of Two preserved).
+
+### Phase 4A — Multi-Framework Detection & Wiring Extractors
+1. **Detector & Seed Expansion ([detector.py](file:///e:/Django_project/internal/QAAgenticAI/src/frameworks/detector.py), [registry.py](file:///e:/Django_project/internal/QAAgenticAI/src/frameworks/registry.py)):**
+   - Add **Shopify** (Liquid themes, `config/settings_schema.json`, `shopify.app.toml`, Hydrogen/Remix) and **Shopware 6** (`shopware/core`, `shopware/platform`, `Resources/config/services.xml`) detection and official doc seeds.
+2. **Pluggable Wiring Registry (`src/ingestion/wiring_registry.py`):**
+   - Replace the hardcoded `if magento:` branch in [code_analyzer.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/code_analyzer.py) with a registry dispatching deterministic extractors into the existing `kg_nodes` / `kg_edges` / `facts` tables (zero schema change):
+     - `shopify_extractor.py`: Liquid `{% render %}` / `{% section %}` trees, `shopify.app.toml` webhooks → handlers, GraphQL schema queries.
+     - `shopware_extractor.py`: Symfony `services.xml` DI/subscribers, `.html.twig` `sw_extends` chains, DAL `EntityDefinition` & Storefront/Admin API routes.
+     - `laravel_wp_extractor.py`: Laravel `routes/web.php` & `api.php` → Controllers, Service Providers, Blade `@include`/`@component`; WordPress/WooCommerce `add_action()` / `add_filter()` hook edges & shortcodes.
+     - `python_web_extractor.py`: Django `urls.py` → Views → Serializers/Templates, `settings.py` middleware, `post_save` signals; FastAPI routers.
+     - `js_ts_framework_extractor.py`: Next.js App/Pages routes, React/Redux/Zustand hooks, Express/NestJS `@Controller`/`@Injectable`/middleware chains, Angular `@NgModule`/routing, and frontend `fetch('/api/...')` → backend endpoint edges.
+
+### Phase 4B — Storage & Retrieval Upgrades (Zero Breaking Changes; Eval-Gated)
+1. **Split-Table Stitching & Single-Hit Parent Expansion:**
+   - Stitch `possible_split_table` continuations in [brd_parser.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/brd_parser.py) into single atomic `brd_table` units preserving full `pdf_page_start`–`pdf_page_end`.
+   - Extend [hybrid_search.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/hybrid_search.py) with `expand_parent=True` so even a single child hit can return its parent `outline_node_id` context (~1500 tokens).
+2. **Semantic Deduplication Gate (`cosine > 0.85`):**
+   - Enhance [living_memory.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/living_memory.py) & [lesson_gate.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/lesson_gate.py) with deterministic embedding similarity checks so paraphrased duplicate lessons increment `confirmation_count` instead of creating duplicates.
+3. **CAG + RAG Tiered Routing (`<100K` tokens):**
+   - Record estimated snapshot token counts in `snapshots.stats_json`. For small repos/modules (`<100K` tokens), support preloaded `tool_result` context spans (never dumped into the system prompt; still citation-verified); route large monoliths (`>100K`) through Hybrid BM25 + Vector + Reranker.
+4. **Cross-Repo Linking (`cross_repo_edges` additive table):**
+   - Link Frontend repo `fetch('/api/cart')` → Backend repo `POST /api/cart` → BRD `REQ-*` via `api_contract_link` edges across `project_id`s.
+5. **Retrieval Extensions Inside `search()` (4-Tool Contract Preserved):**
+   - `source_ids` & `frameworks` scope filters, optional **HyDE** hypothetical snippet query vector (never citable), and optional **auto 1-hop `graph()` context bundle** (entry point + plugins/hooks/routes/middlewares + `lessons/`).
+
+### Phase 4C — Live QA Execution Bridge & Closed-Loop Auto-Healing
+1. **Sandboxed Live Runner (`src/execution/playwright_runner.py`):**
+   - Execute generated Playwright/pytest suites against allowlisted staging `QA_BASE_URL` (sandbox credentials only — strict Rule of Two).
+   - Capture failure bundles under `data/raw/<project>/test_runs/<run_id>/`: `junit.xml`, `console_logs.json`, `network_errors.json` (4xx/5xx), `dom_snapshot.html`, `failure.png`.
+2. **E-Commerce QA Playbooks (`data/wiki/_frameworks/<fw>/<ver>/playbooks/`):**
+   - Pre-built Storefront E2E (Search → PDP → Cart → Coupon/Tax → Checkout → Payment Webhook → Order) and Admin/API playbooks consumed by [test_generator.py](file:///e:/Django_project/internal/QAAgenticAI/src/qa_gen/test_generator.py).
+3. **Closed-Loop Failure Triage (`src/execution/triage_loop.py`):**
+   - Failure → `test_feedback.record_test_run()` (`REQ-*` failed, task blocked, candidate lesson) → `qa_troubleshooter` + `graph()` traces route/plugin/hook → verified fix re-run PASS → `lesson_gate.py` admits to `lessons/<module>.md` (flaky tests isolated).
+
+### Phase 4 Acceptance Criteria
+- Each new framework extractor matches a deterministic fixture test (identical edge set & cited spans) with zero DB schema breaks.
+- HyDE, CAG `<100K`, and auto 1-hop bundling are enabled by default **only** if `qa_kb.py eval` beats the baseline on the golden set without degrading abstention recall.
+- Live Playwright failures never write directly to `lessons/` or `PROJECT_OVERVIEW.md`; only a fix-confirmed passing re-run passes `lesson_gate.py`.

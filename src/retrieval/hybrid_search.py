@@ -245,6 +245,41 @@ def _vector_search(
     with conn.cursor() as cur:
         if caps.has_pgvector:
             vec_literal = "[" + ",".join(f"{x:.6f}" for x in query_vec) + "]"
+            # HNSW first, when `create-ann-index` built one for this model: take the nearest candidates from the index, then
+            # keep those that belong to this snapshot and scope. Too few survivors, or any error: use the exact scan below.
+            try:
+                from src.db.ann import ann_dims
+
+                dims = ann_dims(conn, model_id)
+                if dims and dims == len(query_vec):
+                    over = max(limit * 8, 200)
+                    params = [vec_literal, project_id, model_id, vec_literal, over, snapshot_id]
+                    if unit_types:
+                        params.append(unit_types)
+                    cur.execute(
+                        f"""
+                        WITH cand AS (
+                            SELECT ue.unit_id, ue.project_id, 1.0 - (ue.embedding_halfvec::halfvec({int(dims)}) <=> %s::halfvec({int(dims)})) AS score
+                            FROM unit_embeddings ue
+                            WHERE ue.project_id = %s AND ue.model_id = %s AND ue.embedding_halfvec IS NOT NULL
+                            ORDER BY ue.embedding_halfvec::halfvec({int(dims)}) <=> %s::halfvec({int(dims)})
+                            LIMIT %s
+                        )
+                        SELECT cand.unit_id, cand.score FROM cand
+                        JOIN knowledge_units ku ON ku.project_id = cand.project_id AND ku.unit_id = cand.unit_id
+                        WHERE ku.snapshot_id = %s AND ku.valid_until IS NULL {type_clause}
+                        ORDER BY cand.score DESC
+                        LIMIT {int(limit)}
+                        """,
+                        params,
+                    )
+                    hits = [(r["unit_id"], float(r["score"])) for r in cur.fetchall()]
+                    if len(hits) >= min(limit, 5) or not hits:
+                        if hits:
+                            return hits, "pgvector_hnsw"
+            except Exception as exc:
+                conn.rollback()
+                logger.warning("HNSW query failed, using the exact scan: %s", exc)
             try:
                 params: List[Any] = [vec_literal, project_id, snapshot_id, model_id]
                 if unit_types:

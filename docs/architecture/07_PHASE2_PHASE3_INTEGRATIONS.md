@@ -67,7 +67,7 @@ Outbound: `qa_kb.py tracker-sync -p <slug> --task TASK-101 --tracker jira|linear
 
 - The support checker is lexical; a paraphrase with different vocabulary can be flagged (turn on the judge for the borderline band).
 - Concept extraction is pattern-based (Definition / Theorem / Example …); books with other conventions need extra markers.
-- Generated tests are scaffolds: smoke tests plus honest skips, not full behavioural suites.
+- Generated tests are scaffolds: smoke tests plus honest skips, not full behavioural suites. *(Phase 4C plans a sandboxed `src/execution/playwright_runner.py`, pre-built e-commerce QA `playbooks/`, and closed-loop failure artifact triage → `qa_troubleshooter` → `lesson_gate.py`; see [03_IMPLEMENTATION_ROADMAP.md](03_IMPLEMENTATION_ROADMAP.md).)*
 - The review bot sees the snapshot as of the last ingest; files added after it are listed as unknown.
 - The webhook listener keeps its idempotency list in memory; a restart forgets old delivery ids.
 - Nothing here has been run against live GitHub, Jira or Linear servers: HTTP calls are tested with fakes.

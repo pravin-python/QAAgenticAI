@@ -565,12 +565,39 @@ def cmd_generate_tests(
     project: str = typer.Option(..., "--project", "-p", help="Project slug"),
     reqs: str = typer.Option("", "--reqs", help="Comma-separated REQ ids (default: all)"),
     kind: str = typer.Option("both", "--kind", help="pytest | playwright | both"),
+    allow_writes: bool = typer.Option(False, "--allow-writes", help="Also generate POST/PUT/PATCH smoke tests (they send requests that may change data; test environments only)"),
 ) -> None:
     """Traceable test plans (wiki testplans/) and pytest / Playwright files (DATA_DIR/generated_tests/) from requirements, endpoints and workflows."""
     from src.qa_gen.test_generator import generate_tests
 
-    out = generate_tests(project, [r.strip() for r in reqs.split(",") if r.strip()] or None, kind=kind)
+    out = generate_tests(project, [r.strip() for r in reqs.split(",") if r.strip()] or None, kind=kind, allow_writes=allow_writes)
     console.print(Panel(JSON.from_data(out), title="Generated tests"))
+
+
+@app.command("run-generated-tests")
+def cmd_run_generated_tests(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    base_url: str = typer.Option(..., "--base-url", help="Application under test, for example http://localhost:8000"),
+    kind: str = typer.Option("pytest", "--kind", help="pytest | playwright"),
+    timeout: int = typer.Option(600, "--timeout", help="Seconds before the run is stopped"),
+    no_record: bool = typer.Option(False, "--no-record", help="Do not feed the result back into the knowledge base"),
+) -> None:
+    """Run the generated tests against --base-url and record the JUnit result (failures mark requirements failed; verified needs promoted tests)."""
+    from src.qa_gen.test_runner import run_generated_tests
+
+    console.print(Panel(JSON.from_data(run_generated_tests(project, base_url, kind, timeout, record=not no_record)), title="Generated test run"))
+
+
+@app.command("promote-tests")
+def cmd_promote_tests(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    to: Path = typer.Option(..., "--to", help="Repository folder for the tests"),
+    overwrite: bool = typer.Option(False, "--overwrite"),
+) -> None:
+    """Copy the generated tests into the repository's tests folder (never overwrites unless --overwrite). Commit and re-ingest afterwards."""
+    from src.qa_gen.test_runner import promote_tests
+
+    console.print(Panel(JSON.from_data(promote_tests(project, to, overwrite)), title="Promote tests"))
 
 
 @app.command("record-test-run")
@@ -584,6 +611,118 @@ def cmd_record_test_run(
 
     out = record_test_run(project, junit.read_text(encoding="utf-8"), label)
     console.print(Panel(JSON.from_data(out), title="Test run recorded"))
+
+
+@app.command("ann-status")
+def cmd_ann_status() -> None:
+    """pgvector version, embedding models and whether each has an HNSW index."""
+    from src.db.ann import ann_status
+
+    console.print(Panel(JSON.from_data(ann_status(get_settings().database_url)), title="ANN index status"))
+
+
+@app.command("create-ann-index")
+def cmd_create_ann_index(
+    model: str = typer.Option(..., "--model", help="embedding model id (see ann-status)"),
+    force: bool = typer.Option(False, "--force", help="Build even on pgvector older than 0.8.4 (throwaway databases only)"),
+    drop: bool = typer.Option(False, "--drop", help="Drop the model's HNSW index instead"),
+) -> None:
+    """Build (or drop) the HNSW index for one embedding model. Search uses it automatically and falls back to the exact scan."""
+    from src.db.ann import create_ann_index, drop_ann_index
+
+    url = get_settings().database_url
+    try:
+        out = drop_ann_index(model, url) if drop else create_ann_index(model, url, force=force)
+    except (RuntimeError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+    console.print(Panel(JSON.from_data(out), title="ANN index"))
+
+
+@app.command("snapshots")
+def cmd_snapshots(project: str = typer.Option(..., "--project", "-p", help="Project slug")) -> None:
+    """Snapshots of a project and which of them have an archive (for --as-of queries and rollback)."""
+    from src.db.repository import KnowledgeRepository
+    from src.db.snapshot_archive import list_archives
+
+    with KnowledgeRepository(get_settings().database_url).connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT snapshot_id, status, trigger_type, created_at, published_at FROM snapshots WHERE project_id = %s ORDER BY snapshot_id DESC LIMIT 50", (project,))
+            rows = list(cur.fetchall())
+            cur.execute("SELECT active_snapshot_id FROM projects WHERE project_id = %s", (project,))
+            active = (cur.fetchone() or {}).get("active_snapshot_id")
+    archived = {a["snapshot_id"]: a for a in list_archives(project)}
+    for r in rows:
+        r["active"] = r["snapshot_id"] == active
+        r["archive"] = archived.get(r["snapshot_id"])
+    console.print(Panel(JSON.from_data({"active_snapshot": active, "snapshots": rows}), title="Snapshots"))
+
+
+@app.command("snapshot-show")
+def cmd_snapshot_show(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    snapshot: int = typer.Option(..., "--snapshot", "-s", help="Archived snapshot id"),
+    query: str = typer.Option("summary", "--query", "-q", help="summary | endpoints | tech_stack | frameworks | conformance | requirements | files | modules"),
+    filter_value: str = typer.Option("", "--filter"),
+) -> None:
+    """Ask a structured question about an older, archived snapshot ("as of")."""
+    from src.db.snapshot_archive import query_as_of
+
+    try:
+        out = query_as_of(project, snapshot, query, filter_value)
+    except FileNotFoundError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+    console.print(Panel(JSON.from_data(out), title=f"As of snapshot {snapshot}"))
+
+
+@app.command("snapshot-rollback")
+def cmd_snapshot_rollback(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    snapshot: int = typer.Option(..., "--snapshot", "-s", help="Archived snapshot id to make active again"),
+    wiki: bool = typer.Option(False, "--wiki", help="Also reset the wiki files to the commit that snapshot recorded"),
+) -> None:
+    """Roll the project back to an archived snapshot (a new snapshot is published; the replaced state is archived first)."""
+    from src.db.repository import KnowledgeRepository
+    from src.db.snapshot_archive import rollback
+
+    settings = get_settings()
+    try:
+        with KnowledgeRepository(settings.database_url).connect() as conn:
+            out = rollback(conn, project, snapshot, reset_wiki=wiki, wiki_dir=settings.wiki_dir / project)
+    except (FileNotFoundError, KeyError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+    console.print(Panel(JSON.from_data(out), title="Rolled back"))
+
+
+@app.command("golden-draft")
+def cmd_golden_draft(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    out: Path = typer.Option(Path("golden_draft.jsonl"), "--out", "-o", help="Where to write the draft golden file"),
+    count: int = typer.Option(40, "--count", "-n", help="Number of questions (a quarter are unanswerable)"),
+    seed: int = typer.Option(7, "--seed"),
+) -> None:
+    """Draft a golden file from the knowledge base's own facts (endpoints, symbols, requirements, near-misses). A baseline to review, not real user questions."""
+    from src.eval.golden_draft import write_golden
+
+    console.print(Panel(JSON.from_data(write_golden(project, out, count, seed)), title="Golden draft"))
+
+
+@app.command("smoke-test")
+def cmd_smoke_test(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    golden: Optional[Path] = typer.Option(None, "--golden", "-g", help="Golden file (see golden-draft)"),
+    no_llm: bool = typer.Option(False, "--no-llm", help="Skip the steps that call the language model"),
+    mode: str = typer.Option("single", "--mode"),
+) -> None:
+    """Phase 1 gate on a real project: providers, search quality and degradation, a grounded answer, and an abstention."""
+    from src.eval.smoke import run_smoke
+
+    out = run_smoke(project, golden, with_llm=not no_llm, mode=mode)
+    console.print(Panel(JSON.from_data(out), title="Smoke test"))
+    if not out["passed"]:
+        raise typer.Exit(1)
 
 
 @app.command("trace-links")
@@ -637,6 +776,18 @@ def cmd_framework_check(
 
     out = run_conformance(project, run_linters=linters)
     console.print(Panel(JSON.from_data(out), title="Conformance"))
+
+
+@app.command("framework-suggest-checks")
+def cmd_framework_suggest_checks(
+    framework: str = typer.Option(..., "--framework", "-f"),
+    version: Optional[str] = typer.Option(None, "--version", "-v"),
+) -> None:
+    """Fill rules that have no check with deterministic suggestions (marked origin: suggested). A changed rule must be approved again."""
+    from src.frameworks.checks import apply_suggestions
+    from src.frameworks.registry import pack_dir
+
+    console.print(Panel(JSON.from_data(apply_suggestions(pack_dir(framework, version))), title="Suggested checks"))
 
 
 @app.command("framework-index")

@@ -27,7 +27,7 @@ from src.retrieval.grounding import (
     decide_grounding,
 )
 from src.retrieval.tools import graph, list_projects, query_facts, read_source, search
-from src.retrieval.support_check import check_support, default_span_reader, llm_judge, support_retry_prompt
+from src.retrieval.support_check import check_support, default_span_reader, embedding_similarity, llm_judge, support_retry_prompt
 from src.skill_loader import load_skill
 
 MAX_GROUNDING_RETRIES = 1
@@ -258,9 +258,11 @@ def _run_support_check(answer: str, project_id: str, settings: Any) -> Optional[
     """Never lets a failure of the checker break an answer: it reports instead."""
     try:
         judge = llm_judge(settings) if settings.use_llm_support_judge else None
+        similarity = embedding_similarity() if settings.support_use_embeddings else None
         return check_support(
             answer, default_span_reader(project_id),
             min_overlap=settings.support_min_overlap, band=settings.support_dispute_band, judge=judge,
+            similarity=similarity, sim_high=settings.support_sim_high, sim_low=settings.support_sim_low,
         )
     except Exception as exc:
         return {"passed": True, "error": f"{type(exc).__name__}: {exc}", "claims_checked": 0, "supported": 0, "unsupported": [], "judged_pairs": 0}

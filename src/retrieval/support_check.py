@@ -9,7 +9,8 @@ it. This module tests every (claim, cited span) pair:
   1. a deterministic checker scores how much of the claim's specific content (identifiers, numbers, rare words)
      appears in the cited span;
   2. pairs clearly above or below the threshold are settled by the checker;
-  3. only pairs inside the dispute band go to an LLM judge (when USE_LLM_SUPPORT_JUDGE is on); without a judge they
+  3. pairs inside the dispute band are first compared by embedding similarity (a paraphrase that shares few words still
+     scores high), and only what is still unclear goes to an LLM judge (when USE_LLM_SUPPORT_JUDGE is on); without a judge they
      are decided by the threshold.
 
 By default the result is reported (`support` in the answer). With STRICT_SUPPORT an answer with unsupported claims is
@@ -89,6 +90,49 @@ class PairResult:
 
 SpanReader = Callable[[ParsedCitation], Optional[str]]
 Judge = Callable[[str, str], Optional[bool]]
+Similarity = Callable[[str, str], Optional[float]]
+
+
+def _windows(span: str, size: int = 60, step: int = 30) -> List[str]:
+    words = (span or "").split()
+    if len(words) <= size:
+        return [span or ""]
+    return [" ".join(words[i : i + size]) for i in range(0, len(words) - size + step, step)]
+
+
+def embedding_similarity(registry: Any = None) -> Optional[Similarity]:
+    """Cosine similarity between the claim and the best window of the span, from the active embedding provider.
+    It sees paraphrases that share few words, which the lexical score cannot. None when no embedder is available."""
+    try:
+        from src.providers.registry import get_provider_registry
+
+        embedder = (registry or get_provider_registry()).get_embedder(allow_offline_fallback=True)
+    except Exception:
+        return None
+    cache: Dict[str, List[float]] = {}
+
+    def vec(text: str, kind: str) -> List[float]:
+        key = f"{kind}:{text}"
+        if key not in cache:
+            cache[key] = embedder.embed_texts([text], input_type="query" if kind == "q" else "passage")[0]
+        return cache[key]
+
+    def sim(claim: str, span: str) -> Optional[float]:
+        try:
+            import math
+
+            q = vec(claim[:800], "q")
+            best = -1.0
+            for w in _windows(span[:6000]):
+                v = vec(w[:1500], "p")
+                dot = sum(a * b for a, b in zip(q, v))
+                norm = math.sqrt(sum(a * a for a in q)) * math.sqrt(sum(b * b for b in v))
+                best = max(best, dot / norm if norm else 0.0)
+            return best
+        except Exception:
+            return None
+
+    return sim
 
 
 def default_span_reader(project_id: str) -> SpanReader:
@@ -145,6 +189,9 @@ def check_support(
     min_overlap: float = 0.5,
     band: float = 0.2,
     judge: Optional[Judge] = None,
+    similarity: Optional[Similarity] = None,
+    sim_high: float = 0.75,
+    sim_low: float = 0.35,
 ) -> Dict[str, Any]:
     pairs: List[PairResult] = []
     cache: Dict[str, Optional[str]] = {}
@@ -164,7 +211,14 @@ def check_support(
                 scored.append(PairResult(claim, c.raw, score, "supported", "checker"))
             elif score <= min_overlap - band:
                 scored.append(PairResult(claim, c.raw, score, "unsupported", "checker", missing[:8]))
-            else:  # inside the dispute band
+            else:  # inside the dispute band: embedding similarity first, then the judge, then the threshold
+                sim = similarity(claim, span) if similarity else None
+                if sim is not None and sim >= sim_high:
+                    scored.append(PairResult(claim, c.raw, score, "supported", "embedding", missing[:8]))
+                    continue
+                if sim is not None and sim <= sim_low:
+                    scored.append(PairResult(claim, c.raw, score, "unsupported", "embedding", missing[:8]))
+                    continue
                 verdict = judge(claim, span) if judge else None
                 if verdict is None:
                     scored.append(PairResult(claim, c.raw, score, "supported" if score >= min_overlap else "unsupported", "threshold", missing[:8]))
@@ -184,6 +238,7 @@ def check_support(
             for p in unsupported
         ],
         "judged_pairs": len([p for p in pairs if p.decided_by == "judge"]),
+        "embedding_pairs": len([p for p in pairs if p.decided_by == "embedding"]),
         "min_overlap": min_overlap,
         "band": band,
         "passed": not unsupported,

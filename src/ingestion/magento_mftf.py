@@ -23,7 +23,10 @@ from typing import Any, Dict, List, Optional
 
 from src.ingestion.wiring_common import WiringContext, elements, local, parse_xml
 
-MFTF_DIR = re.compile(r"(^|/)Test/Mftf/(?P<kind>Test|ActionGroup|Page|Section|Data|Suite|Metadata)/(?P<file>[^/]+\.xml)$")
+MFTF_DIR = re.compile(
+    r"(^|/)Test/Mftf/(?P<kind>Test|ActionGroup|Page|Section|Data|Suite|Metadata)/(?P<file>[^/]+\.xml)$"
+    r"|^dev/tests/acceptance/.*?/(?P<akind>Test|ActionGroup|Page|Section|Data|Suite|Metadata)/(?P<afile>[^/]+\.xml)$"
+)
 REF = re.compile(r"\{\{\s*([A-Za-z0-9_]+)(?:\.([A-Za-z0-9_]+))?")
 ACTION_ATTRS = ("url", "selector", "userInput", "parameterArray", "value", "entity", "ref", "stepKey", "dataType")
 
@@ -89,7 +92,7 @@ def extract_mftf(ctx: WiringContext) -> None:
             ctx.note("xml_parse_error", rel, 1, "MFTF file could not be parsed")
             continue
         module = _module_of(ctx, rel)
-        kind = m.group("kind")
+        kind = m.group("kind") or m.group("akind")
         for el in elements(root):
             name, line = el.get("name"), getattr(el, "sourceline", 1)
             if not name:

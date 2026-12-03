@@ -92,8 +92,40 @@ def active_snapshot(conn: Any, project_id: str) -> Optional[int]:
     return int(row["active_snapshot_id"]) if row and row["active_snapshot_id"] else None
 
 
-def current_hash(conn: Any, project_id: str, snapshot_id: Optional[int], kind: str, key: str) -> Optional[str]:
-    """Fingerprint of one end as it is in the active snapshot; None when the end no longer exists."""
+_LINE_COMMENT = {
+    ".py": r"#", ".rb": r"#", ".sh": r"#", ".yml": r"#", ".yaml": r"#", ".toml": r"#", ".ini": r"#", ".php": r"//|#", ".js": r"//", ".ts": r"//", ".tsx": r"//",
+    ".jsx": r"//", ".java": r"//", ".kt": r"//", ".go": r"//", ".cs": r"//", ".c": r"//", ".cpp": r"//", ".h": r"//", ".rs": r"//", ".sql": r"--", ".less": r"//", ".scss": r"//",
+}
+_BLOCK_COMMENT = {".php": ("/*", "*/"), ".js": ("/*", "*/"), ".ts": ("/*", "*/"), ".tsx": ("/*", "*/"), ".jsx": ("/*", "*/"), ".java": ("/*", "*/"), ".kt": ("/*", "*/"),
+                  ".go": ("/*", "*/"), ".cs": ("/*", "*/"), ".c": ("/*", "*/"), ".cpp": ("/*", "*/"), ".h": ("/*", "*/"), ".rs": ("/*", "*/"), ".css": ("/*", "*/"),
+                  ".less": ("/*", "*/"), ".scss": ("/*", "*/"), ".xml": ("<!--", "-->"), ".html": ("<!--", "-->"), ".phtml": ("<!--", "-->"), ".sql": ("/*", "*/")}
+FINGERPRINT_PREFIX = "n1:"
+_KEEP_TOKENS = re.compile(r"REQ-[A-Za-z0-9][A-Za-z0-9_-]*|testCaseId")
+
+
+def normalized_code(text: str, path: str) -> str:
+    """The code of a file without comments and layout. A comment-only or whitespace-only edit does not change it, but the
+    requirement markers (`REQ-...`) found in comments are kept, so adding, removing or renaming one still does."""
+    ext = Path(path).suffix.lower()
+    markers = sorted(set(_KEEP_TOKENS.findall(text)))
+    body = text
+    block = _BLOCK_COMMENT.get(ext)
+    if block:
+        body = re.sub(re.escape(block[0]) + r".*?" + re.escape(block[1]), " ", body, flags=re.S)
+    line = _LINE_COMMENT.get(ext)
+    if line:
+        body = re.sub(r"(?m)(^|[ \t;{}])(?:" + line + r").*$", r"\1", body)
+    body = re.sub(r"\s+", " ", body).strip()
+    return body + "\n" + " ".join(markers)
+
+
+def _file_fingerprint(text: str, path: str, legacy: bool = False) -> str:
+    return _sha(text) if legacy else FINGERPRINT_PREFIX + _sha(normalized_code(text, path))
+
+
+def current_hash(conn: Any, project_id: str, snapshot_id: Optional[int], kind: str, key: str, legacy: bool = False) -> Optional[str]:
+    """Fingerprint of one end as it is in the active snapshot; None when the end no longer exists.
+    A whole file is fingerprinted by its code without comments (`n1:` prefix); `legacy=True` gives the older whole-text hash."""
     if kind == "commit":
         return _sha(key)
     if kind == "task":
@@ -124,7 +156,7 @@ def current_hash(conn: Any, project_id: str, snapshot_id: Optional[int], kind: s
     if not node:
         return None
     text = _git_text(project_id, node["commit_sha"], key)
-    return _sha(text) if text is not None else None
+    return _file_fingerprint(text, key, legacy) if text is not None else None
 
 
 def upsert_link(
@@ -258,6 +290,13 @@ def refresh_suspect_links(conn: Any, project_id: str) -> Dict[str, int]:
             if stored is None:
                 continue
             now = current_hash(conn, project_id, snap, kind, key)
+            if now != stored and kind in {"code", "test"} and not stored.startswith(FINGERPRINT_PREFIX) and now is not None and now.startswith(FINGERPRINT_PREFIX):
+                # a link written before comment-insensitive fingerprints: if the file is unchanged, upgrade it silently
+                if current_hash(conn, project_id, snap, kind, key, legacy=True) == stored:
+                    with conn.cursor() as cur:
+                        cur.execute(f"UPDATE trace_links SET {end}_hash = %s WHERE project_id = %s AND link_id = %s", (now, project_id, lk["link_id"]))
+                    conn.commit()
+                    continue
             if now != stored:
                 problems.append(f"{end} {'missing' if now is None else 'changed'}")
         new_status = "suspect" if problems else "active"
