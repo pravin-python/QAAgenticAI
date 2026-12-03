@@ -5,6 +5,7 @@ from typing import Optional
 
 from google.adk.agents import LlmAgent, ParallelAgent, SequentialAgent
 
+from qa_agent.team.teacher import build_teacher_agent
 from qa_agent.team.specialists import (
     build_ba_agent,
     build_qa_troubleshooter_agent,
@@ -26,13 +27,23 @@ _MULTI_DOMAIN_PATTERNS = [
 ]
 
 
+# Questions about a reference book are taught by the Teacher agent (Agent 10, teaching mode)
+_TEACH_PATTERNS = [
+    r"\b(textbook|reference book|from the book|in the book|book mein|kitab)\b",
+    r"\b(worked example|worked solution|solve (this|the) exercise|exercise \d|chapter \d+)\b",
+    r"\b(teach me|explain step by step|samjhao.*(chapter|theorem|example))\b",
+]
+
+
 def classify_query_complexity(question: str) -> str:
     """
     Deterministic intent router for Workflow 2:
-    Returns 'team' for multi-domain design / audit / blast-radius / QA planning queries,
+    Returns 'teach' for questions about an ingested reference book, 'team' for multi-domain design / audit / blast-radius / QA planning queries,
     or 'single' for fast direct lookups (saving ~3x tokens on simple queries).
     """
     text = (question or "").lower()
+    if any(re.search(pat, text) for pat in _TEACH_PATTERNS):
+        return "teach"
     hits = sum(1 for pat in _MULTI_DOMAIN_PATTERNS if re.search(pat, text))
     if hits >= 1:
         return "team"
@@ -117,8 +128,10 @@ def build_coordinator_agent(
         "2. For **complex multi-domain requests** (new feature design, BRD-vs-Code audit, blast-radius / "
         "impact analysis, regression/test planning, multi-module debugging), transfer to "
         "`multi_agent_analysis_team` (parallel BA + Tech Lead + QA Troubleshooter fan-out + Synthesizer).\n"
-        "3. If the user asks which projects exist in the KB, call `list_projects()` directly.\n"
-        "4. Never answer code or BRD questions from memory — always delegate to a grounded sub-agent.\n"
+        "3. For questions about an ingested **reference book** (explain a chapter, worked example, solve an exercise, "
+        "teach step by step), transfer to `teacher_agent`.\n"
+        "4. If the user asks which projects exist in the KB, call `list_projects()` directly.\n"
+        "5. Never answer code, BRD or book questions from memory — always delegate to a grounded sub-agent.\n"
         + _load_project_overview(project_id)
     )
     if project_id:
@@ -133,5 +146,9 @@ def build_coordinator_agent(
         ),
         instruction=instruction,
         tools=[list_projects, query_facts],
-        sub_agents=[single_agent, team_pipeline],
+        sub_agents=[
+            single_agent,
+            team_pipeline,
+            build_teacher_agent(project_id=project_id, provider_name=provider_name, model_name=model_name),
+        ],
     )

@@ -133,10 +133,14 @@ knowledge/_frameworks/<framework>/<version>/  # Framework pack, us version ke sa
 | Evidence ledger, grounding gate, snapshot-pinned `read_source`, eval harness | Built |
 | Framework detector, PHP tree-sitter, Magento 2 wiring (db_schema, mview, indexer, widget included), `customizations/` pages | Built, end-to-end test PostgreSQL par pass |
 | `kg_edges` scope/properties, `facts` per-project key, `events/tasks/trace_links/lessons` tables | Built (lifecycle tables khali) |
-| Pack registry, snapshot store, brief generator, verifier, ADK agent, CLI, `scope="framework"` search, MCP server | Built (114 tests pass) |
+| Pack registry, snapshot store, brief generator, verifier, ADK agent, CLI, `scope="framework"` search, MCP server | Built (142 tests pass) |
 | Lesson admission gate (test-confirmed fix hi `lessons/` me jata hai) | Built |
 | Suspect links (dono ends ka hash), "tested" sirf requirement-marked test se, `events/tasks/trace_links/lessons` tables fill | Built |
 | Conformance Runner (regex + graph + allowlisted linters, sirf approved rules) | Built |
+| Per-claim support check, fusion tuning, `push-wiki`, production `pg_textsearch` gate, overview facts-only | Built |
+| `ingest-book` + Teacher mode (`ask --mode teach`), webhook listener | Built |
+| Phase 3: `generate-tests`, `record-test-run`, `review-pr`, `tracker-sync` (Jira/Linear) | Built (live services par abhi nahi chala) |
+| Magento: `config.php` load order, preference chains, MFTF (`testCaseId` traceability) | Built |
 | Magento 2.4 ka pehla live run (109 official pages, 15/20 rules verified) | Done; rules ka human approval baaki |
 
 Har markdown file ke upar metadata: `id`, `type`, `status` (`draft | verified | stale`), `derived_from` (source path/page + **content hash** + commit), `valid_from`, `superseded_by`. Source ka koi hash badle to file apne aap `stale` ho jati hai.

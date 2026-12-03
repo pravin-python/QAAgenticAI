@@ -187,12 +187,39 @@ def find_requirement_markers(conn: Any, project_id: str, snapshot_id: int) -> Di
     return found
 
 
+MFTF_TEST_FILE = re.compile(r"(^|/)Test/Mftf/Test/[^/]+\.xml$")
+TEST_CASE_ID = re.compile(r'<testCaseId\s+value="([^"]+)"')
+
+
+def find_mftf_test_cases(conn: Any, project_id: str, snapshot_id: int) -> Dict[str, Tuple[str, int]]:
+    """MFTF `<testCaseId value="..."/>` annotations of the snapshot: {testCaseId: (file, line)}."""
+    found: Dict[str, Tuple[str, int]] = {}
+    for node in _file_nodes(conn, project_id, snapshot_id):
+        path = node["source_path"] or ""
+        if not MFTF_TEST_FILE.search(path):
+            continue
+        text = _git_text(project_id, node["commit_sha"], path)
+        for number, line in enumerate((text or "").splitlines(), start=1):
+            for m in TEST_CASE_ID.finditer(line):
+                found.setdefault(m.group(1), (path, number))
+    return found
+
+
 def sync_marker_links(conn: Any, project_id: str, snapshot_id: int) -> int:
-    """Create `verified_by` links from every requirement that a test file names. Returns links written."""
+    """Create `verified_by` links from every requirement that a test file names, and from every requirement whose text
+    names the `testCaseId` of an MFTF test. Returns links written."""
     with conn.cursor() as cur:
-        cur.execute("SELECT req_uid FROM requirements WHERE project_id = %s AND valid_until IS NULL", (project_id,))
-        known = {r["req_uid"] for r in cur.fetchall()}
+        cur.execute("SELECT req_uid, title, statement FROM requirements WHERE project_id = %s AND valid_until IS NULL", (project_id,))
+        req_rows = cur.fetchall()
+    known = {r["req_uid"] for r in req_rows}
     count = 0
+    for case_id, (path, line) in find_mftf_test_cases(conn, project_id, snapshot_id).items():
+        pattern = re.compile(r"(?<![A-Za-z0-9-])" + re.escape(case_id) + r"(?![A-Za-z0-9-])")
+        for r in req_rows:
+            if pattern.search(f"{r['title']} {r['statement']}"):
+                upsert_link(conn, project_id, ("requirement", r["req_uid"]), ("test", path), "verified_by", "marker",
+                            evidence_span=f"{path}:{line} testCaseId={case_id}", refresh_existing=False)
+                count += 1
     for req, spots in find_requirement_markers(conn, project_id, snapshot_id).items():
         if req not in known:
             continue
@@ -254,7 +281,8 @@ def refresh_suspect_links(conn: Any, project_id: str) -> Dict[str, int]:
         if r["req_uid"] in good and r["status"] in {"not_verified", "suspect"}:
             _set_requirement_status(conn, project_id, r["req_uid"], "tested")
             tested += 1
-        elif r["req_uid"] not in good and r["status"] == "tested":
+        elif r["req_uid"] not in good and r["status"] in {"tested", "verified", "failed"}:
+            # the test that proved (or failed) this requirement changed or vanished: nothing vouches for the status any more
             _set_requirement_status(conn, project_id, r["req_uid"], "suspect")
     conn.commit()
     return {"checked": checked, "suspect": suspect, "marker_links": marker_links, "tested": tested}

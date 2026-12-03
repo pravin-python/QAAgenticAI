@@ -27,6 +27,7 @@ from src.retrieval.grounding import (
     decide_grounding,
 )
 from src.retrieval.tools import graph, list_projects, query_facts, read_source, search
+from src.retrieval.support_check import check_support, default_span_reader, llm_judge, support_retry_prompt
 
 MAX_GROUNDING_RETRIES = 1
 
@@ -120,10 +121,15 @@ async def ask_agent_async(
     resolved_mode = mode.strip().lower()
     if resolved_mode == "auto":
         resolved_mode = classify_query_complexity(question)
-    if resolved_mode not in {"single", "team"}:
-        raise ValueError(f"Unsupported agent mode '{mode}'. Choose single, team, or auto.")
+    if resolved_mode not in {"single", "team", "teach"}:
+        raise ValueError(f"Unsupported agent mode '{mode}'. Choose single, team, teach, or auto.")
 
-    if resolved_mode == "team":
+    if resolved_mode == "teach":
+        from qa_agent.team.teacher import build_teacher_agent
+
+        agent = build_teacher_agent(project_id=project_id, provider_name=provider_name, model_name=model_name)
+        retry_agent = agent
+    elif resolved_mode == "team":
         agent = build_parallel_research_pipeline(
             project_id=project_id,
             provider_name=provider_name,
@@ -223,6 +229,19 @@ async def ask_agent_async(
             citation_check, verification_mode = _verify(final_answer)
             verdict, reason = decide_grounding(final_answer, citation_check, tool_calls_used)
 
+        # Per-claim support check: does each cited span actually support the sentence that cites it?
+        support_report: Optional[Dict[str, Any]] = None
+        if verdict == GROUNDED and settings.enable_support_check and project_id and EVIDENCE_TOOLS & set(tool_calls_used):
+            support_report = _run_support_check(final_answer, project_id, settings)
+            if support_report and not support_report["passed"] and settings.strict_support:
+                attempts += 1
+                final_answer = await _run_turn(support_retry_prompt(support_report), retry_runner)
+                citation_check, verification_mode = _verify(final_answer)
+                verdict, reason = decide_grounding(final_answer, citation_check, tool_calls_used)
+                support_report = _run_support_check(final_answer, project_id, settings) if verdict == GROUNDED else support_report
+                if verdict != GROUNDED or not support_report["passed"]:
+                    verdict, reason = NEEDS_RETRY, "unsupported_claims"
+
         rejected_draft: Optional[str] = None
         if verdict == NEEDS_RETRY:
             verdict = REJECTED
@@ -245,12 +264,25 @@ async def ask_agent_async(
             "invalid_citations": citation_check.invalid_citations,
             "evidence": summarize_ledger(ledger),
             "searched": list(ledger.searches),
+            "support": support_report,
             "rejected_draft": rejected_draft,
         }
     finally:
         clear_ledger()
         # Allow async HTTP/SSL transports (litellm/httpx) to drain cleanly on Windows ProactorEventLoop
         await asyncio.sleep(0.15)
+
+
+def _run_support_check(answer: str, project_id: str, settings: Any) -> Optional[Dict[str, Any]]:
+    """Never lets a failure of the checker break an answer: it reports instead."""
+    try:
+        judge = llm_judge(settings) if settings.use_llm_support_judge else None
+        return check_support(
+            answer, default_span_reader(project_id),
+            min_overlap=settings.support_min_overlap, band=settings.support_dispute_band, judge=judge,
+        )
+    except Exception as exc:
+        return {"passed": True, "error": f"{type(exc).__name__}: {exc}", "claims_checked": 0, "supported": 0, "unsupported": [], "judged_pairs": 0}
 
 
 def ask_agent(

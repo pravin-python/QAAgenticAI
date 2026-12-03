@@ -13,6 +13,7 @@ from src.ingestion.brd_parser import parse_brd_document
 from src.ingestion.code_analyzer import analyze_repository
 from src.ingestion.customizations import compile_customizations
 from src.ingestion.git_ingestor import extract_repo_manifests, sync_git_repository
+from src.ingestion.graph_visualizer import render_graph_html
 from src.ingestion.sync_engine import compute_sync_impact
 from src.ingestion.lifecycle import record_publish
 from src.ingestion.wiki_compiler import WikiCompiler
@@ -119,6 +120,7 @@ def _fail_snapshot(
     snapshot_id: int,
     replaced_source_type: str,
     exc: Exception,
+    replaced_source_id: Optional[str] = None,
 ) -> None:
     """Give carried-forward rows back to the active snapshot, then record the failure."""
     try:
@@ -128,6 +130,7 @@ def _fail_snapshot(
             prev_snapshot_id=prev_snapshot_id,
             failed_snapshot_id=snapshot_id,
             replaced_source_type=replaced_source_type,
+            replaced_source_id=replaced_source_id,
         )
     finally:
         repo_db.mark_snapshot_failed(conn, snapshot_id, str(exc))
@@ -301,6 +304,15 @@ def ingest_repository(
             stats["conformance"] = _auto_conformance(project_id, settings)
 
             sources, facts, req_count, mod_count = _fetch_project_overview_inputs(conn, project_id, snapshot_id)
+            graph_html_path = render_graph_html(
+                project_id=project_id,
+                snapshot_id=snapshot_id,
+                commit_sha=mirror.commit_sha,
+                nodes=analysis.nodes,
+                edges=analysis.edges,
+                output_path=wiki_dir / "graph.html",
+            )
+            stats["graph_html"] = str(graph_html_path)
             mode_label = "Synced (incremental)" if incremental else "Ingested"
             compiler.append_log(
                 f"{mode_label} repo `{repo_source}` @ `{mirror.commit_sha[:10]}` "
@@ -663,6 +675,14 @@ def ingest_project(
                 )
 
             sources, facts, req_count, mod_count = _fetch_project_overview_inputs(conn, project_id, snapshot_id)
+            graph_html_path = render_graph_html(
+                project_id=project_id,
+                snapshot_id=snapshot_id,
+                commit_sha=mirror.commit_sha,
+                nodes=analysis.nodes,
+                edges=analysis.edges,
+                output_path=wiki_dir / "graph.html",
+            )
             compiler.append_log(
                 f"Parallel ingest `{repo_source}` @ `{mirror.commit_sha[:10]}` + BRD `{brd_file.name}` ({version_label})"
             )
@@ -687,6 +707,7 @@ def ingest_project(
                 "requirements_extracted": len(parsed.requirements),
                 "outline_wiki": outline_rel,
                 "requirements_wiki": req_rel,
+                "graph_html": str(graph_html_path),
                 "units_stored": len(all_units),
                 "embed_model": model_id,
                 "new_embeddings": new_embs,

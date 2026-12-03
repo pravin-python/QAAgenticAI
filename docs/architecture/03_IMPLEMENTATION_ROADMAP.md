@@ -34,7 +34,9 @@ This roadmap sequences the full Tri-Store + 10-Agent architecture into clean, in
 
 ---
 
-## Phase 1.5 — Full 14-Folder Tri-Store Wiki, Verifier Retry Loop & Incremental Sync (NEXT)
+## Phase 1.5 — Full 14-Folder Tri-Store Wiki, Verifier Retry Loop & Incremental Sync (BUILT; acceptance measurements pending)
+
+**Status:** every task below is implemented. What is still open is measurement, not code: the acceptance criteria that need a golden file (`eval` baseline, fusion tuning result, per-claim threshold) have not been run on a real project. Details of the items added in this pass are in [07_PHASE2_PHASE3_INTEGRATIONS.md](07_PHASE2_PHASE3_INTEGRATIONS.md).
 
 **Goal:** Align Plane 1 & Plane 3 100% with the Master Tri-Store spec and add Agent 6 incremental diff syncing.
 
@@ -51,17 +53,17 @@ This roadmap sequences the full Tri-Store + 10-Agent architecture into clean, in
    - Compare incoming `body_sha256` & `callers_sha256` against the previous ready snapshot.
    - Traverse reverse `graph_edges` to identify impacted modules & linked `REQ-*` items.
    - Recompile and re-embed **only** affected units/modules; publish a new atomic snapshot and append diff summary to `log.md`.
-4. **Optional Dedicated KB GitHub Sync (`qa_kb.py push-wiki`):**
+4. **[Built] Optional Dedicated KB GitHub Sync (`qa_kb.py push-wiki`):**
    - Push `<DATA_DIR>/knowledge/<project_id>/` to a separate team KB GitHub repository without touching the application's source repo.
 5. **Parallel Ingestion Runner (`qa_kb.py ingest-project`):**
    - Run Agent 2 (BRD) and Agent 3 (Code) in parallel via `concurrent.futures` when both repo & BRD are supplied together.
 6. **Retrieval Hardening, part 2:**
-   - **Snapshot carry-forward inside the publish transaction** (or row validity ranges instead of moving `snapshot_id`), so the active snapshot is complete during a build and earlier snapshots stay queryable.
-   - **`pg_textsearch` required outside development**; `init-db` fails loudly when it is missing in a production profile.
-   - **Per-claim support check:** after the ledger check, a small checker model screens each (claim, cited span) pair and an LLM judge settles only disputed pairs. Threshold tuned on the golden set.
-   - **`PROJECT_OVERVIEW.md` generated from facts only**, or delivered as a tool result, so no repository text sits in the system prompt.
-   - **Fusion weights tuned** on the golden set from the logged `branch_ranks`.
-   - **PostgreSQL integration test** on a throwaway database for `read_source`, `query_facts` and the snapshot paths.
+   - **[Built] Snapshot carry-forward inside the publish transaction**, so the active snapshot is complete during a build. Earlier snapshots still keep no rows (no "as of" query; row validity ranges would be needed).
+   - **[Built] `pg_textsearch` required outside development**: `APP_ENV=production` or `REQUIRE_PG_TEXTSEARCH=true` makes `init-db` fail loudly.
+   - **[Built] Per-claim support check:** a deterministic checker screens each (claim, cited span) pair and an optional LLM judge settles only pairs inside the dispute band (`support_check.py`). Report-only by default, `STRICT_SUPPORT` retries then abstains. Threshold still to be tuned on the golden set.
+   - **[Built] `PROJECT_OVERVIEW.md` generated from facts only** (`safe_inline`; script names, never commands).
+   - **[Built] Fusion weights tuned** on the golden set from the logged `branch_ranks` (`tune-fusion`); the run on a real golden file is pending.
+   - **[Built] PostgreSQL integration tests** on a throwaway database.
 
 ### Phase 1.5 Acceptance Criteria
 - Re-ingesting a 1-file commit rebuilds only the impacted module(s) and skips >90% of unchanged embeddings via `embedding_cache`.
@@ -75,7 +77,7 @@ This roadmap sequences the full Tri-Store + 10-Agent architecture into clean, in
 
 **Goal:** Make the graph and the knowledge base understand the framework a repository is built on. Design: [04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md) and, for Magento 2, [05_MAGENTO2_WIRING_EXTRACTOR.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/05_MAGENTO2_WIRING_EXTRACTOR.md).
 
-**Status:** built and covered by the automated suite (114 tests on a throwaway PostgreSQL 17, offline providers): tasks 1 to 6 and the `customizations/` wiki pages. No framework pack ships in the repository; packs are built on demand with `qa_kb.py framework-research`. The live path was run once for Magento 2.4 (real model, real official pages): 109 pages stored, 15 of 20 proposed rules and all 11 articles verified, the rest quarantined by the verifier; see the run notes in doc 04, section 12.
+**Status:** built and covered by the automated suite (142 tests on a throwaway PostgreSQL 17, offline providers): tasks 1 to 6 and the `customizations/` wiki pages. No framework pack ships in the repository; packs are built on demand with `qa_kb.py framework-research`. The live path was run once for Magento 2.4 (real model, real official pages): 109 pages stored, 15 of 20 proposed rules and all 11 articles verified, the rest quarantined by the verifier; see the run notes in doc 04, section 12.
 
 ### Engineering Tasks
 1. **[Built] Code graph base layer:** the `graphify:` label was dropped (`builtin-ast:1.1`); PHP uses a tree-sitter pass ([php_analyzer.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/php_analyzer.py)) with namespaces, fully qualified class names, methods, `extends` / `implements` and constructor types. Requires `tree-sitter` and `tree-sitter-php`.
@@ -94,7 +96,9 @@ This roadmap sequences the full Tri-Store + 10-Agent architecture into clean, in
 
 ---
 
-## Phase 2 — Google ADK Multi-Agent Team & Living SDLC Memory
+## Phase 2 — Google ADK Multi-Agent Team & Living SDLC Memory (BUILT; the "measure better" criterion is pending)
+
+**Status:** all three engineering tasks are implemented. Whether the parallel team beats the single agent is not measured yet (it needs `eval --with-agent` on a golden file with multi-domain questions).
 
 **Goal:** Upgrade from single-agent Q&A to the 10-Agent architecture with parallel specialist fan-out, BRD-vs-Code gap auditing, living QA lessons, and 1000-page reference book teaching.
 
@@ -109,8 +113,8 @@ This roadmap sequences the full Tri-Store + 10-Agent architecture into clean, in
    - **Synthesis + Deterministic Citation Gate:** Merges specialist findings and verifies all citations before output.
 2. **Workflow 3 — Real-Time Upgrade Loop:**
    - CLI / API commands to record tasks (`tasks/TASK-*.md` linked to `REQ-*`), mark `REQ-*` verified on test pass, and append structured root-cause fixes to `lessons/<module>.md` with `confirmation_count`.
-   - Git webhook listener (FastAPI microservice) triggering Agent 6 incremental sync automatically on PR merge.
-3. **1000-Page Reference Book Mode (`qa_kb.py ingest-book`):**
+   - **[Built]** Git webhook listener (FastAPI, `serve-webhook`) triggering Agent 6 incremental sync on push or PR merge; HMAC-checked, per-project lock, idempotent per delivery.
+3. **[Built] 1000-Page Reference Book Mode (`qa_kb.py ingest-book`, `ask --mode teach`):**
    - Ingest large PDFs into `raw_store/<project>/books/`, build hierarchical `outline/` PageIndex trees, extract `concepts/` worked examples, and enable sequential Teacher mode in Agent 10.
 
 ### Phase 2 Acceptance Criteria
@@ -120,11 +124,11 @@ This roadmap sequences the full Tri-Store + 10-Agent architecture into clean, in
 
 ---
 
-## Phase 3 — Autonomous QA Execution & CI/CD Integration
+## Phase 3 — Autonomous QA Execution & CI/CD Integration (BUILT as scaffolds and hooks; not run against live services)
 
 **Goal:** Close the loop from Knowledge Base → Automated Test Generation & Live Execution → Self-Improving Lessons.
 
 ### Engineering Tasks
-- Generate traceable test plans & Playwright/Pytest test suites directly from `requirements/REQ-*.md` + `workflows/*.md`.
-- Integrate browser/API test execution results back into `tasks/` and `lessons/` automatically.
-- Expose GitHub PR review bot & Jira/Linear sync hooks powered by the verified Tri-Store.
+- **[Built]** Generate traceable test plans & Playwright/Pytest test suites from requirements, endpoint facts and workflows (`generate-tests`). Unverifiable clauses become skipped / `fixme` tests; they never count as verification.
+- **[Built]** Integrate test execution results back into requirements, `tasks/` and candidate lessons (`record-test-run`, JUnit XML). Browser/API execution itself is run by your CI; the KB consumes its report.
+- **[Built]** GitHub PR review bot (`review-pr`, also from the webhook) and Jira/Linear hooks (`tracker-sync`, inbound status webhooks). HTTP calls are tested with fakes; no live GitHub, Jira or Linear server has been contacted.

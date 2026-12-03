@@ -1,9 +1,25 @@
 # QAAgenticAI — Magento 2 Framework Wiring: Problem, Research & Extractor Design
 
-> **Status:** Design, backed by research on 2026-12-03. Nothing here is built. Facts come from reading Adobe's developer documentation, the `magento/magento2` source (`2.4-develop`), the Graphify `v8` source and the listed tools' own pages; nothing was executed. Items marked **unverified** were not confirmed from a primary source.
+> **Status:** Built and tested (see the implementation status below). The design was backed by research on 2026-12-03. Facts come from reading Adobe's developer documentation, the `magento/magento2` source (`2.4-develop`), the Graphify `v8` source and the listed tools' own pages; nothing was executed. Items marked **unverified** were not confirmed from a primary source.
 > **Parent flow:** [04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md). This document is the Magento 2 instance of that flow's `wiring_spec` and framework extractor.
 
 ---
+
+
+## Implementation status
+
+| Requirement | State | Where |
+|---|---|---|
+| **Resolution, not only extraction** | Built. Module load order comes from `app/etc/config.php` when the repository holds it (a module set to 0 is disabled and none of its files take part); otherwise it is approximated from `<sequence>` with a topological order (`Magento_*` first). Files are read in that order so later declarations win. | `magento_wiring.py` (`parse_config_php`, `_apply_config_php`, `module_load_order`) |
+| Preference "last wins" and chains | Built. Every declared preference is an edge; the winner is flagged `effective_guess`, conflicts are reported, and a chain (A -> B, B -> C) gets a `resolves_to` edge to the end of the chain with the whole chain as a property. Cycles are reported. An area preference overrides the global one for that area. | `_emit_preferences`, `_resolve_preference_chains` |
+| Plugins accumulate, `disabled`, `sortOrder` | Built. Plugins add up per target and area; `disabled="true"` and `sortOrder` are properties; an area file that disables a global plugin borrows its class. | `_emit_plugins` |
+| **Area on every edge** | Built. `kg_edges.scope` (`global`, `frontend`, `adminhtml`, `webapi_rest`, `crontab`, `graphql`, `mftf`) is part of the primary key, so the same interface can have different wiring per area without contradiction. | `schema.py`, `wiring_common.py` |
+| **MFTF** | Built. `Test/Mftf/{Test,ActionGroup,Page,Section,Data,Suite}/*.xml` become nodes (`mg_mftf_*`) with `opens_page`, `uses_action_group`, `uses_section`, `uses_data`, `tests_module` edges. Each test with a `<testCaseId>` becomes a `test_case` fact; a requirement whose text names that id is linked to the test as a marker link (`verified_by`), so requirement -> test traceability is deterministic. | `magento_mftf.py`, `lifecycle.py` (`sync_marker_links`) |
+| Data layer files | Built: `db_schema.xml`, `mview.xml`, `indexer.xml`, `widget.xml`. | `magento_wiring.py` (`extract_data_layer`) |
+
+Limits: only `app/code`-style trees are walked (the `vendor`, `lib`, `dev`, `setup`, `pub` folders are skipped, so core MFTF under `dev/tests` and `vendor/magento/*/Test/Mftf` is not read); the real runtime state (`bin/magento`) is not queried, so everything is "declared" wiring.
+
+**Why not Graphify for this:** Graphify builds a generic code graph. It does not read `di.xml`, merge declarations by module order and area, follow preference chains or know MFTF, and it has no extractor plug-in point (section 2.1). It stays a possible base layer for languages we do not parse ourselves; the Magento resolution is our own extractor.
 
 ## 1. The problem
 

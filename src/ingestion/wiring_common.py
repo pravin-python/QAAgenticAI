@@ -46,6 +46,8 @@ class WiringContext:
         self.files: List[str] = []
         self.modules: Dict[str, ModuleInfo] = {}
         self.module_order: List[str] = []
+        self.config_modules: Dict[str, bool] = {}  # app/etc/config.php: module -> enabled (insertion order = load order)
+        self.disabled_modules: Set[str] = set()
         self.themes: List[Tuple[str, str]] = []  # (repo-relative dir, area)
         self.vtypes: Dict[str, str] = {}  # virtual type name -> base class
         self.nodes: Dict[str, Dict[str, Any]] = {}

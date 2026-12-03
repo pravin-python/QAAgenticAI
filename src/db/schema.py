@@ -311,6 +311,13 @@ def init_database(database_url: Optional[str] = None) -> PostgresCapabilities:
     """Create all core tables and enable any available extensions (pgvector, pg_textsearch, pg_trgm)."""
     with get_connection(database_url) as conn:
         caps = detect_capabilities(conn)
+        from src.config import get_settings
+
+        if get_settings().pg_textsearch_required and not caps.has_pg_textsearch:
+            raise RuntimeError(
+                "pg_textsearch (BM25) is required in this profile (APP_ENV=production or REQUIRE_PG_TEXTSEARCH=true) "
+                "but is not installed. Install it, or set REQUIRE_PG_TEXTSEARCH=false to accept the weaker built-in ranking."
+            )
         with conn.cursor() as cur:
             cur.execute(CORE_SCHEMA_SQL)
             cur.execute(MIGRATIONS_SQL)

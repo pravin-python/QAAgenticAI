@@ -87,7 +87,8 @@ A standalone local Git repository per project (never polluting the application's
 ├── modules/              # One article per Graphify Leiden / Louvain code community
 ├── workflows/            # End-to-end execution & business flows (Domain -> Route -> Service -> DB)
 ├── requirements/         # Atomic REQ-* specifications with BRD page pointers & code trace status
-├── concepts/             # Cross-module patterns, domain definitions, textbook worked examples
+├── concepts/             # Cross-module patterns, domain definitions, textbook worked examples (concepts/<book>/<chapter>.md from `ingest-book`)
+├── testplans/            # TP-<REQ>.md test plans generated from requirements (`generate-tests`)
 ├── tasks/                # One file per engineering/QA task (status, REQ link, PR/commit, test result)
 ├── decisions/            # Architecture Decision Records (ADRs) with context & rationale
 ├── customizations/       # Framework wiring found in the repo (overrides, plugins, observers, routes, frontend, problems), every row cited file:line@commit
@@ -315,6 +316,9 @@ The working Phase 1 / 1.5 codebase currently lives under compact `src/`, `qa_age
 | `skills/` & `tools/` | `src/ingestion/`, `src/retrieval/`, `src/skill/` |
 | `skills/code_intelligence/` (framework wiring) | `src/ingestion/php_analyzer.py`, `wiring_common.py`, `magento_wiring.py`, `magento_frontend.py`, `customizations.py` |
 | `skills/framework_knowledge/` | `src/frameworks/` (`detector.py`, `registry.py`, `snapshots.py`, `briefs.py`, `pack.py`, `pack_index.py`) and the ADK agent in `qa_agent/framework_team/` |
+| `workflows/` (webhook, book, tests) | `src/webhook/app.py` (listener), `src/ingestion/book_ingestor.py`, `src/ingestion/wiki_sync.py`, `src/qa_gen/` (`test_generator.py`, `test_feedback.py`) |
+| `tools/` (integrations) | `src/integrations/` (`github.py`, `pr_review.py`, `trackers.py`), `src/retrieval/support_check.py`, `src/eval/tune.py` |
+| `agents/` (Teacher) | `qa_agent/team/teacher.py` |
 | `mcp_servers/knowledge_mcp/` | Built: `mcp_servers/knowledge_mcp/server.py`, registered in `.mcp.json`; plugin manifest `.claude-plugin/plugin.json` |
 | `workflows/` | [src/ingestion/pipeline.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/pipeline.py), [src/ingestion/sync_engine.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/sync_engine.py), [src/ingestion/living_memory.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/living_memory.py) |
 | `evals/` | [src/eval/harness.py](file:///e:/Django_project/internal/QAAgenticAI/src/eval/harness.py), `docs/eval/` |

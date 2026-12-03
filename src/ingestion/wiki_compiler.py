@@ -10,6 +10,16 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from src.frameworks.detector import describe_value
 from src.providers.llm import BaseLLMClient
 
+_INLINE_OK = re.compile(r"[^A-Za-z0-9_.\-/@:+^~=<>, ()\[\]]")
+
+
+def safe_inline(value: Any, limit: int = 80, words: int = 4) -> str:
+    """One short line made only of name-like characters, at most `words` words: no backticks, markdown, newlines
+    or sentences of prose survive, so text taken from a repository cannot carry an instruction into the
+    always-loaded overview."""
+    text = _INLINE_OK.sub("", re.sub(r"\s+", " ", str(value))).strip()
+    return " ".join(text.split()[:words])[:limit]
+
 
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
@@ -573,16 +583,25 @@ derived_from:
         self._write_file("INDEX.md", "\n".join(index_lines) + "\n")
 
         # Build compact PROJECT_OVERVIEW.md (strictly <= 200 lines)
+        # The overview sits in the agents' system prompt, so it is built from facts only: names and
+        # versions pass through `safe_inline`, and free text from the repository (npm script commands,
+        # package descriptions, README lines) is never copied into it.
         source_bullets = [
-            f"- `{s['source_type']}`: **{s['display_name']}** (`{s['version_label']}`)"
+            f"- `{safe_inline(s['source_type'], 20)}`: **{safe_inline(s['display_name'], 80)}** (`{safe_inline(s['version_label'], 20)}`)"
             for s in sources[:15]
         ] or ["- No sources ingested yet"]
 
         stack_bullets = []
         for f in facts:
             if f["fact_type"] in {"tech_stack", "build_test", "deployment"}:
-                val = str(f["object_value"])[:140]
-                stack_bullets.append(f"- `{f['subject_key']}` ({f['predicate']}): {val} [{f['evidence_span']}]")
+                value = f["object_value"]
+                if f["fact_type"] == "build_test" and isinstance(value, dict):
+                    val = "scripts: " + ", ".join(safe_inline(k, 30) for k in list(value)[:12])  # script names only, never the commands
+                elif isinstance(value, (list, tuple)):
+                    val = ", ".join(safe_inline(v, 40) for v in value[:12])
+                else:
+                    val = safe_inline(value, 140)
+                stack_bullets.append(f"- `{safe_inline(f['subject_key'], 60)}` ({safe_inline(f['predicate'], 40)}): {val} [{safe_inline(f['evidence_span'], 80)}]")
 
         framework_bullets = [
             describe_value(f["object_value"], f["evidence_span"])

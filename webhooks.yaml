@@ -1,0 +1,17 @@
+# Repositories served by `qa_kb.py serve-webhook` (see src/webhook/app.py and docs/architecture/07_PHASE2_PHASE3_INTEGRATIONS.md).
+# Nothing is processed until WEBHOOK_SECRET is set in .env and a repository is listed here.
+#
+# GitHub: Settings -> Webhooks -> payload URL  https://<host>/webhook/github , content type application/json,
+#         secret = WEBHOOK_SECRET, events: Pushes and Pull requests.
+# Jira:   webhook URL  https://<host>/webhook/jira?project=<kb-project> , header X-Webhook-Token = WEBHOOK_SECRET
+# Linear: webhook URL  https://<host>/webhook/linear?project=<kb-project> , signing secret = WEBHOOK_SECRET
+
+repositories: {}
+
+# repositories:
+#   owner/repo:
+#     project: ecommerce                          # knowledge-base project slug
+#     repo: https://github.com/owner/repo.git     # what `sync-repo` pulls (a local path also works)
+#     branch: main
+#     sync: true                                  # push / merged PR on `branch` -> incremental sync (Agent 6)
+#     review: false                               # opened / updated PR -> KB review comment (needs GITHUB_TOKEN)

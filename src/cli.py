@@ -116,7 +116,7 @@ def cmd_status(
 def cmd_search(
     project: str = typer.Option(..., "--project", "-p", help="Project slug"),
     query: str = typer.Argument(..., help="Search query (English or Hinglish)"),
-    scope: str = typer.Option("all", "--scope", "-s", help="all | code | brd | wiki"),
+    scope: str = typer.Option("all", "--scope", "-s", help="all | code | brd | book | wiki | framework"),
     top_k: int = typer.Option(6, "--top-k", "-k", help="Number of results"),
 ) -> None:
     """Test hybrid search + reranker directly without calling the chat agent."""
@@ -179,7 +179,7 @@ def cmd_ask(
     mode: str = typer.Option(
         "auto",
         "--mode",
-        help="Agent execution mode: auto (intent-routed) | single (fast) | team (parallel BA+TechLead+QA)",
+        help="Agent execution mode: auto (intent-routed) | single (fast) | team (parallel BA+TechLead+QA) | teach (reference book Teacher)",
     ),
     provider: Optional[str] = typer.Option(
         None,
@@ -300,8 +300,8 @@ def cmd_eval(
     with_agent: bool = typer.Option(
         False, "--with-agent", help="Also run the agent on every question (costs LLM calls)"
     ),
-    mode: str = typer.Option("single", "--mode", help="Agent mode for --with-agent: single | team | auto"),
-    scope: str = typer.Option("all", "--scope", "-s", help="all | code | brd | wiki"),
+    mode: str = typer.Option("single", "--mode", help="Agent mode for --with-agent: single | team | teach | auto"),
+    scope: str = typer.Option("all", "--scope", "-s", help="all | code | brd | book | wiki | framework"),
     top_k: int = typer.Option(8, "--top-k", "-k", help="Results per search"),
     provider: Optional[str] = typer.Option(None, "--provider", help="Override LLM provider for --with-agent"),
     model: Optional[str] = typer.Option(None, "--model", help="Override LLM model for --with-agent"),
@@ -450,6 +450,142 @@ def cmd_framework_verify(
         raise typer.Exit(1)
 
 
+# ----------------------------------------------------------------------
+# Reference books, wiki sync, tuning
+# ----------------------------------------------------------------------
+@app.command("ingest-book")
+def cmd_ingest_book(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    file: Path = typer.Option(..., "--file", "-f", help="Book PDF / DOCX / Markdown"),
+    title: Optional[str] = typer.Option(None, "--title", help="Book title (default: file name)"),
+    version: str = typer.Option("v1", "--version", help="Edition label"),
+    skip_embeddings: bool = typer.Option(False, "--skip-embeddings"),
+) -> None:
+    """Reference book mode: page gates, PageIndex outline, concepts/ (definitions, theorems, worked examples). Teach with `ask --mode teach`."""
+    from src.ingestion.book_ingestor import ingest_book
+
+    out = ingest_book(project, file, title=title, version_label=version, skip_embeddings=skip_embeddings)
+    console.print(Panel(JSON.from_data(out), title="Book ingested"))
+
+
+@app.command("push-wiki")
+def cmd_push_wiki(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    remote: str = typer.Option(..., "--remote", help="Team KB repository URL or path (a separate repo, never the application's)"),
+    branch: str = typer.Option("main", "--branch"),
+) -> None:
+    """Push knowledge/<project> to a dedicated team KB repository. Runs only when you call it."""
+    from src.ingestion.wiki_sync import push_wiki
+
+    out = push_wiki(project, remote, branch)
+    console.print(Panel(JSON.from_data(out), title="Wiki push"))
+    if not out["pushed"]:
+        raise typer.Exit(1)
+
+
+@app.command("tune-fusion")
+def cmd_tune_fusion(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    file: Path = typer.Option(..., "--file", "-f", help="Golden questions file (JSON Lines)"),
+    scope: str = typer.Option("all", "--scope", "-s"),
+    apply: bool = typer.Option(False, "--apply", help="Write fusion_weights.json when the best setting beats the current one"),
+) -> None:
+    """Tune the symbol weight and RRF k on the golden file from logged branch ranks. Dry run unless --apply."""
+    from src.eval.tune import tune_fusion
+
+    out = tune_fusion(project, file, scope=scope, apply=apply)
+    out.pop("grid", None)
+    console.print(Panel(JSON.from_data(out), title="Fusion tuning"))
+
+
+# ----------------------------------------------------------------------
+# Webhooks, review bot, trackers, generated tests
+# ----------------------------------------------------------------------
+@app.command("serve-webhook")
+def cmd_serve_webhook(
+    host: str = typer.Option("127.0.0.1", "--host"),
+    port: int = typer.Option(8088, "--port"),
+) -> None:
+    """Start the webhook listener (GitHub push / PR merge -> incremental sync, PR review comments, Jira / Linear status). Needs WEBHOOK_SECRET."""
+    import uvicorn
+
+    from src.webhook.app import create_app
+
+    settings = get_settings()
+    if not settings.webhook_secret:
+        console.print("[red]WEBHOOK_SECRET is not set in .env; the listener would refuse every request.[/red]")
+        raise typer.Exit(1)
+    uvicorn.run(create_app(settings), host=host, port=port)
+
+
+@app.command("review-pr")
+def cmd_review_pr(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    repo: Optional[str] = typer.Option(None, "--repo", help="owner/name on GitHub (fetches the changed files of --pr)"),
+    pr: Optional[int] = typer.Option(None, "--pr", help="Pull request number"),
+    files: Optional[str] = typer.Option(None, "--files", help="Comma-separated changed files (instead of --repo/--pr)"),
+    post: bool = typer.Option(False, "--post", help="Post the review as a PR comment (needs GITHUB_TOKEN). Without it the review is only printed."),
+) -> None:
+    """Review a change against the knowledge base: blast radius, linked requirements, suspect links, wiring, conformance findings."""
+    from src.integrations.github import pull_request_files, post_comment
+    from src.integrations.pr_review import review_changes
+
+    settings = get_settings()
+    if files:
+        changed = [f.strip() for f in files.split(",") if f.strip()]
+    elif repo and pr:
+        if not settings.github_token:
+            raise typer.BadParameter("GITHUB_TOKEN is not set in .env")
+        changed = [f["filename"] for f in pull_request_files(repo, pr, settings.github_token)]
+    else:
+        raise typer.BadParameter("give --files, or --repo and --pr")
+    result = review_changes(project, changed)
+    console.print(result["markdown"])
+    if post:
+        if not (repo and pr and settings.github_token):
+            raise typer.BadParameter("--post needs --repo, --pr and GITHUB_TOKEN")
+        console.print(Panel(JSON.from_data(post_comment(repo, pr, result["markdown"], settings.github_token)), title="Comment posted"))
+
+
+@app.command("tracker-sync")
+def cmd_tracker_sync(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    task: str = typer.Option(..., "--task", help="Task id (for example TASK-101)"),
+    tracker: str = typer.Option(..., "--tracker", help="jira | linear"),
+    apply: bool = typer.Option(False, "--apply", help="Create the issue. Without it nothing is sent (dry run)."),
+) -> None:
+    """Create a Jira / Linear issue from a recorded task; the issue key is stored as a trace link."""
+    from src.integrations.trackers import sync_task
+
+    console.print(Panel(JSON.from_data(sync_task(project, task, tracker, apply=apply)), title="Tracker sync"))
+
+
+@app.command("generate-tests")
+def cmd_generate_tests(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    reqs: str = typer.Option("", "--reqs", help="Comma-separated REQ ids (default: all)"),
+    kind: str = typer.Option("both", "--kind", help="pytest | playwright | both"),
+) -> None:
+    """Traceable test plans (wiki testplans/) and pytest / Playwright files (DATA_DIR/generated_tests/) from requirements, endpoints and workflows."""
+    from src.qa_gen.test_generator import generate_tests
+
+    out = generate_tests(project, [r.strip() for r in reqs.split(",") if r.strip()] or None, kind=kind)
+    console.print(Panel(JSON.from_data(out), title="Generated tests"))
+
+
+@app.command("record-test-run")
+def cmd_record_test_run(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    junit: Path = typer.Option(..., "--junit", help="JUnit XML report (pytest --junitxml, Playwright junit reporter)"),
+    label: str = typer.Option("", "--label", help="Run label, for example a CI build number"),
+) -> None:
+    """Feed a test run back: requirements become failed / verified, tasks get the result, failures become candidate lessons."""
+    from src.qa_gen.test_feedback import record_test_run
+
+    out = record_test_run(project, junit.read_text(encoding="utf-8"), label)
+    console.print(Panel(JSON.from_data(out), title="Test run recorded"))
+
+
 @app.command("trace-links")
 def cmd_trace_links(
     project: str = typer.Option(..., "--project", "-p", help="Project slug"),
@@ -540,6 +676,20 @@ def cmd_framework_approve(
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1)
     console.print(Panel(JSON.from_data(rule), title=f"Rule {rule['status']}"))
+
+
+@app.command("export-graph")
+def cmd_export_graph(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    output: Optional[Path] = typer.Option(
+        None, "--output", "-o", help="Output HTML file path (default: data/wiki/<project>/graph.html)"
+    ),
+) -> None:
+    """Export an interactive HTML5 Canvas Knowledge Graph (graph.html) for the active snapshot."""
+    from src.ingestion.graph_visualizer import export_project_graph_html
+
+    out = export_project_graph_html(project_id=project, output_path=output)
+    console.print(Panel(JSON.from_data(out), title=f"Interactive Graph Exported: {project}"))
 
 
 def main() -> None:

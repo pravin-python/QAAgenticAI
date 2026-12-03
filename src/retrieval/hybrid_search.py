@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections import defaultdict
@@ -68,6 +69,29 @@ def _build_or_tsquery(query: str) -> str:
     if not tokens:
         return ""
     return " | ".join(tokens[:24])
+
+
+DEFAULT_SYMBOL_WEIGHT = 1.2
+DEFAULT_RRF_K = 60.0
+
+
+def fusion_params(settings: Optional[AppSettings] = None) -> Tuple[float, float]:
+    """(symbol_weight, rrf_k): `<DATA_DIR>/fusion_weights.json` from `tune-fusion` first, then env, then the defaults."""
+    settings = settings or get_settings()
+    weight, k = DEFAULT_SYMBOL_WEIGHT, DEFAULT_RRF_K
+    if getattr(settings, "fusion_symbol_weight", None) is not None:
+        weight = float(settings.fusion_symbol_weight)
+    if getattr(settings, "fusion_rrf_k", None) is not None:
+        k = float(settings.fusion_rrf_k)
+    data_dir = getattr(settings, "resolved_data_dir", None)
+    f = data_dir / "fusion_weights.json" if data_dir is not None else None
+    if f is not None and f.exists():
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+            weight, k = float(data.get("symbol_weight", weight)), float(data.get("rrf_k", k))
+        except (ValueError, OSError):
+            pass
+    return weight, max(1.0, k)
 
 
 def _scope_unit_types(scope: str) -> Optional[List[str]]:
@@ -321,7 +345,7 @@ def _select_with_wiki_cap(
     return chosen
 
 
-def hybrid_search(
+def _hybrid_search_core(
     project_id: str,
     query: str,
     scope: str = "all",
@@ -371,7 +395,7 @@ def hybrid_search(
 
         rrf_scores: Dict[str, float] = defaultdict(float)
         branch_ranks: Dict[str, Dict[str, int]] = defaultdict(dict)
-        rrf_k = 60.0
+        symbol_weight, rrf_k = fusion_params(settings)
         engines: Dict[str, str] = {"lexical": "none", "vector": "off", "reranker": "none"}
         degraded: List[str] = []
 
@@ -388,7 +412,7 @@ def hybrid_search(
 
             sym_hits = _symbol_search(conn, caps, project_id, snapshot_id, qtext, unit_types, limit=25)
             for rank, (uid, _score) in enumerate(sym_hits, start=1):
-                rrf_scores[uid] += 1.2 / (rrf_k + rank)
+                rrf_scores[uid] += symbol_weight / (rrf_k + rank)
                 branch_ranks[uid][f"symbol_q{q_idx}"] = rank
 
         # Vector branch (matched to the snapshot's active embedding model)
@@ -558,3 +582,45 @@ def hybrid_search(
             "citation_rule": "Copy a result's `citation` string verbatim inside [ ]. Only results with citable=true are evidence.",
             "results": results,
         }
+
+
+_DOC_SOURCE = re.compile(r"doc:([A-Za-z0-9_.\-]+)\s")
+
+
+def _book_source_ids(project_id: str, settings: AppSettings) -> set:
+    with get_connection(settings.database_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT source_id FROM sources WHERE project_id = %s AND source_type = 'book'", (project_id,))
+            return {r["source_id"] for r in cur.fetchall()}
+
+
+def hybrid_search(
+    project_id: str,
+    query: str,
+    scope: str = "all",
+    top_k: int = 8,
+    merge_siblings: bool = False,
+    settings: Optional[AppSettings] = None,
+    registry: Optional[ProviderRegistry] = None,
+) -> Dict[str, Any]:
+    """
+    Hybrid search (see `_hybrid_search_core`). Scope `book` returns only reference-book pages and scope `brd` only BRD
+    pages; both share the document unit types, so they are told apart by their source after the search.
+    """
+    settings = settings or get_settings()
+    wanted = (scope or "all").lower().strip()
+    if wanted not in {"book", "brd"}:
+        return _hybrid_search_core(project_id, query, scope, top_k, merge_siblings, settings, registry)
+    books = _book_source_ids(project_id, settings)
+    if wanted == "book" and not books:
+        return {"project_id": project_id, "results": [], "engines": {}, "degraded": ["no_book_ingested"],
+                "message": "No reference book is ingested for this project. Say so instead of teaching from memory."}
+    res = _hybrid_search_core(project_id, query, "brd", min(20, max(top_k * 3, top_k)), merge_siblings, settings, registry)
+    kept = []
+    for r in res.get("results", []):
+        m = _DOC_SOURCE.search(r.get("citation") or "")
+        is_book = bool(m and m.group(1) in books)
+        if (wanted == "book") == is_book:
+            kept.append(r)
+    res["results"] = kept[:top_k]
+    return res

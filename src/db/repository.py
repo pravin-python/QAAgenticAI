@@ -93,6 +93,7 @@ class KnowledgeRepository:
         new_snapshot_id: int,
         replaced_source_type: str,
         commit: bool = True,
+        replaced_source_id: Optional[str] = None,
     ) -> None:
         """
         Keep previously ingested sources of other types (e.g., preserve BRD units when ingesting a new repo commit,
@@ -103,12 +104,14 @@ class KnowledgeRepository:
             return
         with conn.cursor() as cur:
             # Find source_ids from other source types
+            # `replaced_source_id` lets several sources of one type (for example books) live side by side:
+            # only that one source is replaced, the others of the same type are carried forward too.
             cur.execute(
                 """
                 SELECT source_id FROM sources
-                WHERE project_id = %s AND source_type <> %s
+                WHERE project_id = %s AND (source_type <> %s OR (%s::text IS NOT NULL AND source_id <> %s))
                 """,
-                (project_id, replaced_source_type),
+                (project_id, replaced_source_type, replaced_source_id, replaced_source_id),
             )
             keep_ids = [r["source_id"] for r in cur.fetchall()]
             if not keep_ids:
@@ -187,6 +190,7 @@ class KnowledgeRepository:
         prev_snapshot_id: Optional[int],
         failed_snapshot_id: int,
         replaced_source_type: str,
+        replaced_source_id: Optional[str] = None,
     ) -> None:
         """
         Undo carry_forward_other_sources after a failed build.
@@ -204,8 +208,8 @@ class KnowledgeRepository:
             pass
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT source_id FROM sources WHERE project_id = %s AND source_type <> %s",
-                (project_id, replaced_source_type),
+                "SELECT source_id FROM sources WHERE project_id = %s AND (source_type <> %s OR (%s::text IS NOT NULL AND source_id <> %s))",
+                (project_id, replaced_source_type, replaced_source_id, replaced_source_id),
             )
             keep_ids = [r["source_id"] for r in cur.fetchall()]
             if not keep_ids:
@@ -298,6 +302,7 @@ class KnowledgeRepository:
         stats: Dict[str, Any],
         prev_snapshot_id: Optional[int] = None,
         replaced_source_type: Optional[str] = None,
+        replaced_source_id: Optional[str] = None,
     ) -> None:
         now = datetime.now(timezone.utc)
         if prev_snapshot_id and replaced_source_type:
@@ -308,6 +313,7 @@ class KnowledgeRepository:
                 new_snapshot_id=snapshot_id,
                 replaced_source_type=replaced_source_type,
                 commit=False,
+                replaced_source_id=replaced_source_id,
             )
         with conn.cursor() as cur:
             cur.execute(

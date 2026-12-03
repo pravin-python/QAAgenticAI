@@ -91,6 +91,7 @@ def discover_modules(ctx: WiringContext) -> None:
                 rel, getattr(mod, "sourceline", 1), via="module.xml sequence",
             )
     ctx.module_order = module_load_order(ctx.modules)
+    _apply_config_php(ctx)
     for rel in ctx.files:
         if rel.endswith("theme.xml"):
             parts = rel.split("/")
@@ -100,6 +101,57 @@ def discover_modules(ctx: WiringContext) -> None:
                 if idx + 1 < len(parts) and parts[idx + 1] in AREAS:
                     area = parts[idx + 1]
             ctx.themes.append((rel[: -len("/theme.xml")] if "/" in rel else ".", area))
+
+
+CONFIG_MODULE = re.compile(r"['\"]([A-Z][A-Za-z0-9]*_[A-Za-z0-9]+)['\"]\s*=>\s*([01])")
+
+
+def parse_config_php(text: str) -> Dict[str, bool]:
+    """`app/etc/config.php`: the 'modules' array lists every module with 1 (enabled) or 0 (disabled), in load order."""
+    start = text.find("'modules'")
+    if start == -1:
+        start = text.find('"modules"')
+    section = text[start:] if start != -1 else ""
+    depth, end = 0, len(section)
+    for i, ch in enumerate(section):
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0 and i > 0:
+                end = i
+                break
+    return {m.group(1): m.group(2) == "1" for m in CONFIG_MODULE.finditer(section[:end])}
+
+
+def _apply_config_php(ctx: WiringContext) -> None:
+    """When the repository holds app/etc/config.php it is the authority: its module list is the real load order and
+    a module set to 0 is disabled, so none of its declarations take part in the effective wiring."""
+    rel = next((f for f in ctx.files if f == "app/etc/config.php" or f.endswith("/app/etc/config.php")), None)
+    if not rel:
+        return
+    try:
+        enabled = parse_config_php((ctx.repo_dir / rel).read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return
+    if not enabled:
+        return
+    ctx.config_modules = enabled
+    ctx.disabled_modules = {m for m, on in enabled.items() if not on}
+    listed = [m for m in enabled if m in ctx.modules]
+    rest = [m for m in ctx.module_order if m not in enabled]
+    ctx.module_order = listed + rest  # modules missing from config.php keep the approximated order, after the listed ones
+    if ctx.disabled_modules:  # every extractor reads ctx.files, so a disabled module's files simply do not take part
+        ctx.files = [f for f in ctx.files if ctx.module_for_path(f) not in ctx.disabled_modules or f.endswith("etc/module.xml")]
+    for name, info in ctx.modules.items():
+        node = ctx.nodes.get(f"mg:module:{name}")
+        if node is not None:
+            node["properties"]["enabled"] = enabled.get(name, None)
+            node["properties"]["load_index"] = ctx.module_order.index(name) if name in ctx.module_order else None
+        if name in ctx.disabled_modules:
+            ctx.note("module_disabled", rel, 1, f"{name} is disabled in config.php; its di.xml, events.xml, routes and layout are ignored")
+        elif name not in enabled:
+            ctx.note("module_not_in_config_php", rel, 1, f"{name} exists in the repository but is not listed in config.php (run setup:upgrade); its order is approximated")
 
 
 def module_load_order(modules: Dict[str, ModuleInfo]) -> List[str]:
@@ -132,8 +184,11 @@ def _module_index(ctx: WiringContext, rel: str) -> int:
 
 
 def _files(ctx: WiringContext, suffix: str) -> List[str]:
-    """Files ending in `suffix`, ordered by module load order so later declarations win."""
-    return sorted((f for f in ctx.files if f.endswith(suffix)), key=lambda f: (_module_index(ctx, f), f))
+    """Files ending in `suffix`, ordered by module load order so later declarations win. Files of disabled modules are left out."""
+    return sorted(
+        (f for f in ctx.files if f.endswith(suffix) and ctx.module_for_path(f) not in ctx.disabled_modules),
+        key=lambda f: (_module_index(ctx, f), f),
+    )
 
 
 # ----------------------------------------------------------------------
@@ -240,6 +295,35 @@ def _emit_preferences(ctx: WiringContext, preferences: Dict[Tuple[str, str], Lis
                 f"{iface} has {len(distinct)} different preferences in area {area}: {', '.join(distinct)}. "
                 f"Assuming the module loaded last wins ({winner}); Adobe's documentation does not state the rule.",
             )
+    _resolve_preference_chains(ctx, preferences)
+
+
+def _resolve_preference_chains(ctx: WiringContext, preferences: Dict[Tuple[str, str], List[Dict[str, Any]]]) -> None:
+    """A preference target can itself have a preference (A -> B, B -> C). The effective class is the end of the chain.
+    An area's preference overrides the global one for that area; otherwise the global one applies. Cycles are reported."""
+    winners: Dict[Tuple[str, str], Dict[str, Any]] = {key: decls[-1] for key, decls in preferences.items()}
+    areas = sorted({area for area, _ in winners})
+    for area in areas:
+        scoped = {iface: d for (a, iface), d in winners.items() if a == area}
+        merged = {iface: d for (a, iface), d in winners.items() if a == "global"}
+        merged.update(scoped)  # the area wins over global for the same interface
+        for iface in sorted(scoped):
+            chain, cur = [iface], scoped[iface]["type"]
+            seen = {iface}
+            while True:
+                chain.append(cur)
+                nxt = merged.get(cur)
+                if nxt is None or nxt["type"] == cur:
+                    break
+                if nxt["type"] in seen:
+                    ctx.note("preference_cycle", scoped[iface]["path"], scoped[iface]["line"], f"Preference chain in area {area} loops: {' -> '.join(chain + [nxt['type']])}")
+                    break
+                seen.add(cur)
+                cur = nxt["type"]
+            if len(chain) > 2:
+                d = scoped[iface]
+                ctx.edge(ctx.ensure_ref(iface), ctx.ensure_ref(chain[-1]), "resolves_to", area, "INFERRED", d["path"], d["line"],
+                         chain=chain, via="preference chain", module=d["module"])
 
 
 def _emit_plugins(ctx: WiringContext, plugins: Dict[Tuple[str, str, str], Dict[str, Any]]) -> None:
@@ -671,5 +755,8 @@ def extract_magento_wiring(
     extract_cron_acl_queue(ctx)
     extract_data_layer(ctx)
     extract_graphql(ctx)
+    from src.ingestion import magento_mftf
+
+    magento_mftf.extract_mftf(ctx)
     magento_frontend.extract_frontend(ctx)
     return ctx

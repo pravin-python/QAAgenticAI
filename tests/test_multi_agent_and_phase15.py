@@ -226,4 +226,50 @@ def test_google_adk_multi_agent_team_topology(monkeypatch):
     coord = build_coordinator_agent(single_agent=single, project_id="demo", provider_name="nvidia")
     assert isinstance(coord, LlmAgent)
     assert coord.name == "qa_coordinator_agent"
-    assert [a.name for a in coord.sub_agents] == ["qa_knowledge_agent", "multi_agent_analysis_team"]
+    assert [a.name for a in coord.sub_agents] == ["qa_knowledge_agent", "multi_agent_analysis_team", "teacher_agent"]
+
+
+def test_graph_visualizer_renders_self_contained_html(tmp_path: Path):
+    from src.ingestion.graph_visualizer import render_graph_html
+
+    out = render_graph_html(
+        project_id="demo-proj",
+        snapshot_id=7,
+        commit_sha="1234567890abcdef",
+        nodes=[
+            {
+                "node_id": "sym:a.py::foo",
+                "name": "foo",
+                "node_kind": "function",
+                "community_id": "core",
+                "source_path": "a.py",
+                "line_start": 1,
+                "line_end": 10,
+            },
+            {
+                "node_id": "sym:b.py::bar",
+                "name": "bar",
+                "node_kind": "function",
+                "community_id": "core",
+                "source_path": "b.py",
+                "line_start": 5,
+                "line_end": 20,
+            },
+        ],
+        edges=[
+            {
+                "src_node_id": "sym:a.py::foo",
+                "dst_node_id": "sym:b.py::bar",
+                "edge_kind": "calls",
+                "provenance_tag": "INFERRED",
+                "evidence_span": "a.py:4@1234567890",
+            }
+        ],
+        output_path=tmp_path / "graph.html",
+    )
+    html = out.read_text(encoding="utf-8")
+    assert "<!DOCTYPE html>" in html
+    assert "demo-proj" in html
+    assert "sym:a.py::foo" in html
+    assert "sym:b.py::bar" in html
+    assert "1234567890" in html

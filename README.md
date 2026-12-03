@@ -16,6 +16,7 @@
   - **Magento 2 wiring extractor:** `di.xml` preferences / plugins / virtual types, `events.xml`, routes, `webapi.xml`, cron, ACL, GraphQL, layout XML, `.phtml`, RequireJS mixins and Knockout templates become `kg_edges` with an area (`scope`), a provenance tag and the declaring line. Queried through `graph(operation=plugins_for | preference_for | observers_for | route_trace | template_chain | mixins_for | wiring)`.
   - **Framework packs and the `deep-research` skill (`src/skill/deep-research`):** reusable, versioned framework knowledge gathered by parallel research agents (design in [04](docs/architecture/04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md)). The **Framework Knowledge Agent** (`qa_agent/framework_team/`, Google ADK) runs a `ParallelAgent` of ten topic researchers, then a report writer and a pack synthesizer. Pages are fetched only from allowlisted official hosts and stored as snapshots (URL, time, SHA-256); the verifier keeps a rule only if its quote appears verbatim in a stored page; a person must approve each rule. The pack is indexed as a pseudo-project, so `search(project_id, query, scope="framework")` returns citable official-doc passages. Packs are built on demand with `framework-research`; none ships in the repository. The **Conformance Runner** (`framework-check`) checks a project against the approved rules (regex, graph query, allowlisted linters) and cites both the project span and the rule's source page.
   - **Living memory in PostgreSQL:** `events`, `tasks`, `trace_links` and `lessons` are filled by `record-task` / `record-lesson` and by every ingest. A link stores the fingerprint of both ends and becomes `suspect` when one changes; a requirement is `tested` only through a test file that names its `REQ-` id.
+  - **Phase 2 and 3 additions** ([07](docs/architecture/07_PHASE2_PHASE3_INTEGRATIONS.md)): per-claim support check, `ingest-book` and the Teacher (`ask --mode teach`), the webhook listener (`serve-webhook`, config in `webhooks.yaml`), `generate-tests`, `record-test-run`, the PR review bot (`review-pr`), Jira / Linear hooks (`tracker-sync`), `push-wiki` and `tune-fusion`.
   - **Lesson admission gate:** `record-lesson` writes to `lessons/` only when a test that failed before and passed after the fix is named (`--test`, `--verified`) with a code evidence span; weaker lessons stay hidden candidates, and lessons with no real root cause are rejected.
   - **Skills, MCP and plugin:** `src/skill/` (project skills, including `deep-research` used by the agent), `.claude/skills/qa-kb-framework`, `.mcp.json` + `mcp_servers/knowledge_mcp` (read-only knowledge-base MCP server) and `.claude-plugin/plugin.json` bundling them.
 - **Google ADK Multi-Agent Team (`qa_agent/`):**
@@ -32,6 +33,7 @@
 | [02_DATA_SCHEMA_AND_RETRIEVAL.md](docs/architecture/02_DATA_SCHEMA_AND_RETRIEVAL.md) | PostgreSQL 17 ER diagram & partitioning, Graphify/AST analysis, 5 BRD per-page quality gates, hybrid search + reranker + evidence ledger |
 | [03_IMPLEMENTATION_ROADMAP.md](docs/architecture/03_IMPLEMENTATION_ROADMAP.md) | Phased delivery plan (Phase 1 → Phase 1.5 → Phase 1.6 → Phase 2 → Phase 3) with acceptance gates |
 | [04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md](docs/architecture/04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md) | Framework detection from manifests, reusable framework packs, parallel `deep-research` fan-out, pack verification, and project conformance checks (design) |
+| [07_PHASE2_PHASE3_INTEGRATIONS.md](docs/architecture/07_PHASE2_PHASE3_INTEGRATIONS.md) | Per-claim support check, reference-book mode and Teacher, webhook listener, generated tests, test-run feedback, PR review bot, Jira/Linear hooks, production gates |
 | [06_AGENT_MCP_INTEGRATION.md](docs/architecture/06_AGENT_MCP_INTEGRATION.md) | Connecting external MCP servers to the ADK agents through `agent_mcp.yaml` (allowlisted tools, secrets from `.env`, per-agent scope), and exposing the knowledge base as an MCP server |
 | [05_MAGENTO2_WIRING_EXTRACTOR.md](docs/architecture/05_MAGENTO2_WIRING_EXTRACTOR.md) | Magento 2 wiring problem, research on Graphify and existing tools, graph model, extractors for `di.xml` / events / routes / layout / `.phtml` / RequireJS, validation oracles (design) |
 
@@ -213,6 +215,15 @@ python qa_kb.py framework-approve magento2 2.4 <rule_id> --by "Your Name"
 python qa_kb.py framework-verify --framework magento2 --version 2.4      # re-check the whole pack against the stored pages
 python qa_kb.py framework-index --framework magento2 --version 2.4       # (re)index without new research
 python qa_kb.py framework-check --project ecommerce                       # conformance against approved rules
+python qa_kb.py ingest-book --project ecommerce --file book.pdf --title "Payments Handbook"
+python qa_kb.py ask --project ecommerce --mode teach "Explain worked example 3.2 step by step"
+python qa_kb.py generate-tests --project ecommerce --kind both
+python qa_kb.py record-test-run --project ecommerce --junit report.xml --label build-42
+python qa_kb.py review-pr --project ecommerce --repo owner/repo --pr 12            # add --post to comment
+python qa_kb.py tracker-sync --project ecommerce --task TASK-101 --tracker jira     # add --apply to create
+python qa_kb.py serve-webhook --port 8088                                          # needs WEBHOOK_SECRET and webhooks.yaml
+python qa_kb.py push-wiki --project ecommerce --remote <team-kb-repo-url>
+python qa_kb.py tune-fusion --project ecommerce --file golden.jsonl [--apply]
 python qa_kb.py trace-links --project ecommerce --status suspect          # links whose end changed
 python qa_kb.py trace-confirm --project ecommerce --link <link_id> --by "Your Name"
 python qa_kb.py ask --project ecommerce --mode single "How should a plugin on a final method be handled in Magento?"  # uses scope=framework

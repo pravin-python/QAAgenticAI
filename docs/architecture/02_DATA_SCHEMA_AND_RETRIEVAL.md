@@ -234,7 +234,7 @@ Tools emit the citation string; the agent copies it. The model never composes on
 | Tool | Returns | Notes |
 |---|---|---|
 | `list_projects()` | Projects, active snapshot, source counts | |
-| `search(project_id, query, scope="all", top_k=8, merge_siblings=False)` | Ranked results with `citation`, `citable`, `engines`, `degraded` | `scope` ∈ `all \| code \| brd \| wiki` |
+| `search(project_id, query, scope="all", top_k=8, merge_siblings=False)` | Ranked results with `citation`, `citable`, `engines`, `degraded` | `scope` ∈ `all \| code \| brd \| book \| wiki \| framework` (`brd` excludes reference books, `book` returns only them) |
 | `read_source(project_id, ref, start_line=1, end_line=120)` | Verbatim lines or pages with a `citation` | `ref` = a `unit_id`, `brd_page:<n>`, a wiki path, or a repo file path |
 | `graph(project_id, operation, target="", depth=2)` | Callers, callees, affected nodes, communities | `operation` ∈ `callers \| callees \| affected \| community_members \| communities`, plus framework wiring: `plugins_for \| preference_for \| observers_for \| route_trace \| template_chain \| mixins_for \| wiring`. Wiring rows carry `scope`, `properties`, the declaring `evidence_span` and a `read_with` hint; cite only after `read_source` on that span |
 | `query_facts(project_id, query_type, filter_value="")` | Exact rows for counting and listing | `count` is the true total from `COUNT(*)`; `returned` and `truncated` say whether the listed rows are only the first part |
@@ -308,12 +308,12 @@ Use it to decide, not to decorate: run the same golden file before and after any
 
 | Gap | Effect today | Planned fix |
 |---|---|---|
-| Carry-forward moves rows into the building snapshot and commits before publish | While an ingest runs, the active snapshot does not see the other sources' rows. A failed build now gives them back; the window during a successful build remains. Older snapshots keep no rows, so there is no rollback or "as of" query. | Move rows inside the publish transaction, or reference rows by validity range instead of `snapshot_id` |
+| Older snapshots keep no rows | Carry-forward now happens inside the publish transaction, so a running ingest no longer shrinks the active snapshot. After a publish the earlier snapshot has no rows, so there is no rollback or "as of" query | Reference rows by validity range instead of `snapshot_id` |
 | No ANN index on `embedding_halfvec` | Exact scan per query; fine for tens of thousands of units, slow beyond | Per-model HNSW index on `halfvec(n)` once volume needs it |
-| `pg_textsearch` optional | Without it, lexical ranking is the weak built-in one | Treat it as required outside development |
-| Citation check stops at "was retrieved" | A real, retrieved span can still fail to support the sentence that cites it | Per-claim support check on (claim, cited span) pairs: small checker first, LLM judge for disputes |
-| `PROJECT_OVERVIEW.md` is loaded into the system prompt | If it ever contains text copied from a README, that text is untrusted input in a trusted position | Generate it from facts only, or deliver it as a tool result |
-| Fusion weights are fixed | The symbol branch weight (1.2) and RRF k (60) are untuned | Tune on the golden set using the logged `branch_ranks` |
+| `pg_textsearch` optional in development | Required when `APP_ENV=production` or `REQUIRE_PG_TEXTSEARCH=true` (`init-db` fails loudly); development keeps the weaker ranking and `search` reports `degraded` | Install it locally to match production |
+| Per-claim support check is lexical | Built (`support_check.py`): checker first, LLM judge for the dispute band, report-only by default. A paraphrase with different words can be flagged; the threshold (0.5) is untuned | Tune on the golden file; turn on the judge |
+| `PROJECT_OVERVIEW.md` is loaded into the system prompt | Built from facts only: `safe_inline` keeps name-like tokens (4 words max), script names, no commands, no README text | Add a golden test with a hostile README |
+| Fusion weights not tuned on real data | `tune-fusion` exists and `fusion_weights.json` is read at search time; the defaults (1.2, 60) stay until it is run on a golden file | Run it on a real project |
 | Graphify output is not used | The graph comes only from the built-in analyzer (the misleading Graphify CLI call was removed; `parser_version` is `builtin-ast:1.1[+tree-sitter-php]`) | Load a Graphify `graph.json` for real if it is ever needed |
 | Non-Python, non-PHP languages are parsed by regex | Other languages still get class / function lines only: no namespaces, inheritance or calls. PHP is covered by tree-sitter when the package is installed | More tree-sitter grammars per framework pack |
 | Framework wiring beyond Magento 2 | Only Magento 2 has an extractor (including `db_schema.xml`, `mview.xml`, `indexer.xml`, `widget.xml`). Laravel, Symfony, Django and others get detection and a researchable pack but no wiring edges | Framework packs and extractors; see [04](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md) |

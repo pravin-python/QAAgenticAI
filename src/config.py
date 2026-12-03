@@ -36,6 +36,32 @@ class AppSettings(BaseSettings):
         alias="AGENT_MCP_CONFIG_PATH",
     )
 
+    # Deployment profile. In production, pg_textsearch (BM25) is required and init-db fails without it.
+    app_env: str = Field(default="development", alias="APP_ENV")
+    require_pg_textsearch: Optional[bool] = Field(default=None, alias="REQUIRE_PG_TEXTSEARCH")
+
+    # Per-claim support check (checker first, optional LLM judge for disputed pairs)
+    enable_support_check: bool = Field(default=True, alias="ENABLE_SUPPORT_CHECK")
+    strict_support: bool = Field(default=False, alias="STRICT_SUPPORT")
+    support_min_overlap: float = Field(default=0.5, alias="SUPPORT_MIN_OVERLAP")
+    support_dispute_band: float = Field(default=0.2, alias="SUPPORT_DISPUTE_BAND")
+    use_llm_support_judge: bool = Field(default=False, alias="USE_LLM_SUPPORT_JUDGE")
+
+    # Fusion weights (tuned by `qa_kb.py tune-fusion`; a fusion_weights.json in DATA_DIR overrides these)
+    fusion_symbol_weight: Optional[float] = Field(default=None, alias="FUSION_SYMBOL_WEIGHT")
+    fusion_rrf_k: Optional[float] = Field(default=None, alias="FUSION_RRF_K")
+
+    # Webhooks and integrations (all off until configured)
+    webhook_secret: Optional[str] = Field(default=None, alias="WEBHOOK_SECRET")
+    webhook_config_path: Path = Field(default=ROOT_DIR / "webhooks.yaml", alias="WEBHOOK_CONFIG_PATH")
+    github_token: Optional[str] = Field(default=None, alias="GITHUB_TOKEN")
+    jira_base_url: Optional[str] = Field(default=None, alias="JIRA_BASE_URL")
+    jira_email: Optional[str] = Field(default=None, alias="JIRA_EMAIL")
+    jira_api_token: Optional[str] = Field(default=None, alias="JIRA_API_TOKEN")
+    jira_project_key: Optional[str] = Field(default=None, alias="JIRA_PROJECT_KEY")
+    linear_api_key: Optional[str] = Field(default=None, alias="LINEAR_API_KEY")
+    linear_team_id: Optional[str] = Field(default=None, alias="LINEAR_TEAM_ID")
+
     # Dynamic provider selection (overrides providers.yaml defaults when set)
     active_llm_provider: Optional[str] = Field(default=None, alias="ACTIVE_LLM_PROVIDER")
     active_embed_provider: Optional[str] = Field(default=None, alias="ACTIVE_EMBED_PROVIDER")
@@ -57,6 +83,12 @@ class AppSettings(BaseSettings):
     # When true, an answer that still fails citation verification after one retry is replaced
     # by an explicit abstention. When false, it is returned with grounded=false.
     strict_grounding: bool = Field(default=True, alias="STRICT_GROUNDING")
+
+    @property
+    def pg_textsearch_required(self) -> bool:
+        if self.require_pg_textsearch is not None:
+            return bool(self.require_pg_textsearch)
+        return self.app_env.strip().lower() in {"production", "prod"}
 
     @property
     def raw_dir(self) -> Path:
