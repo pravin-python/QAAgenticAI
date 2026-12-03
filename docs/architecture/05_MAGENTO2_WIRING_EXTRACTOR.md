@@ -138,7 +138,8 @@ A class that is referenced but not present (core Magento, another vendor) become
 
 | Edge | From → To | Declared in |
 |---|---|---|
-| `prefers` | interface or class → implementation | `di.xml` `<preference>` |
+| `prefers` | interface or class → implementation | `di.xml` `<preference>`, one edge per area (`scope`); the winner is chosen by module load order from `config.php` (flag `effective_guess`) |
+| `resolves_to` | interface → end of its preference chain | Resolution pass: A → B and B → C gives A → C, `INFERRED`, with the chain as a property |
 | `plugin_before` / `plugin_after` / `plugin_around` | plugin method → target method | `di.xml` `<plugin>` + method names in the plugin class |
 | `injects` | class → class, interface or virtual type | Constructor types, and `di.xml` `<argument xsi:type="object">` |
 | `virtual_of` | virtual type → base class | `di.xml` `<virtualType>` |
@@ -164,6 +165,9 @@ A class that is referenced but not present (core Magento, another vendor) become
 | `runs` | cron job → class method | `crontab.xml` |
 | `handles` | queue topic or consumer → class method | `communication.xml`, `queue_consumer.xml` |
 | `resolves` | GraphQL field → resolver class | `schema.graphqls` `@resolver` |
+| `opens_page` / `uses_section` / `uses_action_group` / `uses_data` | MFTF test → page, section, action group, data entity | `Test/Mftf/**` (`{{Page.url}}`, `{{Section.element}}`, `ref=`, `createData`) |
+| `tests_module` | MFTF test → module | folder of the `Test/Mftf` tree; the test's `<testCaseId>` is stored as a `test_case` fact and links a requirement to the test |
+| `references` / `subscribes_to` / `implemented_by` / `rendered_by` | table → table, view → table, indexer or view → class, widget → block | `db_schema.xml`, `mview.xml`, `indexer.xml`, `widget.xml` |
 
 ### 4.3 Schema changes this needs
 
