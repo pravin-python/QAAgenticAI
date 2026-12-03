@@ -6,7 +6,7 @@ Framework Knowledge Agent (Google ADK).
 SequentialAgent[
     ParallelAgent[ researcher_<topic> x N ],   # one per topic, instructions from deep-research/references/researcher.md
     report_writer,                              # instructions from deep-research/references/report-writer.md
-    pack_synthesizer,                           # proposes articles / rules / wiring spec as JSON
+    pack_synthesizer,                           # instructions from framework-pack-synthesizer/SKILL.md
 ]
 The agents only propose. Page snapshots, the verifier and human approval are deterministic code (src/frameworks).
 """
@@ -25,6 +25,7 @@ from src.frameworks.pack import ARTICLE_DIRS
 from src.frameworks.registry import FrameworkSeed, TOPICS
 from src.frameworks.snapshots import SnapshotStore
 from src.providers.registry import get_provider_registry
+from src.skill_loader import load_skill
 
 SKILL_DIR = ROOT_DIR / "src" / "skill" / "deep-research"
 
@@ -55,8 +56,7 @@ Do not invent URLs, quotes, rules or commands. If the notes do not support an it
 
 
 def _skill_text(*parts: str) -> str:
-    path = SKILL_DIR.joinpath(*parts)
-    return path.read_text(encoding="utf-8") if path.exists() else ""
+    return load_skill("deep-research", *parts, strip_yaml=False)
 
 
 def _static(text: str) -> Callable[[ReadonlyContext], str]:
@@ -107,12 +107,20 @@ def build_report_writer(topic_ids: List[str], seed: FrameworkSeed, version: str,
 
 
 def _synth_instruction(topic_ids: List[str], seed: FrameworkSeed, version: str) -> Callable[[ReadonlyContext], str]:
+    base_skill = load_skill(
+        "framework-pack-synthesizer",
+        fallback=(
+            "You are the Pack Synthesizer. You only PROPOSE content; "
+            "a verifier will check every quote against the stored official pages and a person approves rules.\n\n"
+            + SYNTH_SCHEMA % "<ARTICLE_DIRS>"
+        ),
+    ).replace("<ARTICLE_DIRS>", ", ".join(ARTICLE_DIRS))
+
     def build(ctx: ReadonlyContext) -> str:
         notes = "\n\n".join(f"### notes_{t}\n{ctx.state.get(f'notes_{t}', '(no notes)')}" for t in topic_ids)
         return (
-            f"You are the Pack Synthesizer for the {seed.display_name} {version} framework pack. You only PROPOSE content; "
-            "a verifier will check every quote against the stored official pages and a person approves rules.\n\n"
-            + SYNTH_SCHEMA % ", ".join(ARTICLE_DIRS)
+            f"Target framework pack: **{seed.display_name} {version}**.\n\n"
+            + base_skill
             + "\n\n## Narrative report\n" + str(ctx.state.get("framework_report", "(none)"))
             + "\n\n## Research notes\n" + notes
         )

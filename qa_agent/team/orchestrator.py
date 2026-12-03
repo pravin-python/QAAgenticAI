@@ -15,6 +15,7 @@ from qa_agent.team.specialists import (
 from src.config import get_settings
 from src.providers.registry import get_provider_registry
 from src.retrieval.tools import list_projects, query_facts
+from src.skill_loader import load_skill
 
 
 # Deterministic complexity signals for Workflow 2 intent routing (fast path vs parallel fan-out)
@@ -120,20 +121,15 @@ def build_coordinator_agent(
         provider_name=provider_name,
         model_name=model_name,
     )
-    instruction = (
-        "You are Agent 7 (Project Coordinator & PM Agent) for QAAgenticAI.\n"
-        "Your job is to understand the user's request and delegate to the right sub-agent:\n"
-        "1. For **simple factual lookups** (single endpoint, single file, single REQ-*, quick explanation), "
-        "transfer to `qa_knowledge_agent` (fast single-agent path).\n"
-        "2. For **complex multi-domain requests** (new feature design, BRD-vs-Code audit, blast-radius / "
-        "impact analysis, regression/test planning, multi-module debugging), transfer to "
-        "`multi_agent_analysis_team` (parallel BA + Tech Lead + QA Troubleshooter fan-out + Synthesizer).\n"
-        "3. For questions about an ingested **reference book** (explain a chapter, worked example, solve an exercise, "
-        "teach step by step), transfer to `teacher_agent`.\n"
-        "4. If the user asks which projects exist in the KB, call `list_projects()` directly.\n"
-        "5. Never answer code, BRD or book questions from memory — always delegate to a grounded sub-agent.\n"
-        + _load_project_overview(project_id)
+    coordinator_skill = load_skill(
+        "qa-coordinator",
+        fallback=(
+            "You are Agent 7 (Project Coordinator & PM Agent) for QAAgenticAI. "
+            "Route simple lookups to `qa_knowledge_agent`, complex multi-domain requests to "
+            "`multi_agent_analysis_team`, and reference-book questions to `teacher_agent`."
+        ),
     )
+    instruction = coordinator_skill + _load_project_overview(project_id)
     if project_id:
         instruction += f"\n\nDefault active `project_id`: `{project_id}`."
 
