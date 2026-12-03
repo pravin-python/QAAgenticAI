@@ -251,6 +251,39 @@ Checkout across Magento 2, Shopify, WooCommerce, Shopware 6, and MERN/MEAN is th
 2. **Days 3–4 (`src/execution/playwright_runner.py`):** Add Cart & Order Math validator, sandbox payment form filler, XHR/GraphQL capture, and pre/post session reset fixture. *Verify:* Wrong tax/total calculation fails automatically and saves screenshot + API response.
 3. **Day 5 (`src/execution/triage_loop.py`, `src/ingestion/lesson_gate.py`):** Wire failed checkout API endpoints via `graph()` blame-tracing to exact plugin/controller `file:line@commit` and candidate/2-confirmation lesson admission. *Verify:* Planted coupon validation bug pinpoints culprit file + line and records lesson via `lesson_gate.py`.
 
+### Phase 5E — Composer & Paid/Third-Party Plugin Intelligence Pipeline (NEXT)
+
+In real-world Magento 2, Laravel, Shopware 6, and WordPress/WooCommerce repositories, ~70% of critical revenue logic (payment gateways, shipping rules, ERP sync, custom checkout, promotions) lives across **Custom Modules (`app/code/`)** and **Paid/Third-Party Plugins (`composer.json`, `composer.lock`, `vendor/`)**. Skipping `vendor/` hides third-party interceptors from the knowledge graph; indexing all of `vendor/` bloats PostgreSQL with core framework internals. Phase 5E solves this with deterministic **4-tier package classification** and **selective plugin indexing** (extending `wiring_common.py`'s existing selective MFTF pattern):
+
+#### 4-Tier Package Classification (`src/ingestion/composer_analyzer.py`)
+| Category | Detection Rule (`composer.json` / `composer.lock` / `vendor/composer/installed.json` / `app/etc/config.php`) | Examples | Knowledge Base Action |
+|---|---|---|---|
+| **1. Core Framework** | `magento/*`, `laravel/framework`, `symfony/*`, `shopware/core`, `wordpress/core` | `magento/module-checkout`, `magento/module-sales` | **Skip Deep Indexing** (record version & interface signatures only to avoid DB bloat) |
+| **2. Custom In-House Code** | `app/code/<ClientVendor>/*`, `app/design/*`, custom `src/` packages | `app/code/Acme/CustomCheckout` | **100% Deep AST + XML + UI Indexing** + full wiki articles (`modules/` & `customizations/custom_modules/`) |
+| **3. Paid / Commercial Plugins** | Private repo URLs in `composer.lock` (`repo.mageplaza.com`, `composer.amasty.com`, `mirror.mirasvit.com`, `aheadworks`, `bsscommerce`, `stripe`, `razorpay`) OR proprietary license in `composer.json` | `amasty/module-one-step-checkout`, `mageplaza/layered-navigation`, `stripe/module-payments` | **Selective Deep Indexing** (index active plugins' `di.xml`, `events.xml`, `routes.xml`, `system.xml`, `db_schema.xml`, public APIs; skip vendor internal boilerplate) |
+| **4. Open-Source / Free Extensions** | `packagist.org` source URL + MIT/BSD/GPL license + `type: magento2-module` / `wordpress-plugin` | `msp/recaptcha`, `smile/elasticsuite` | **Metadata + Hook/Plugin Surface Indexing** (record where the extension intercepts core checkout/cart flows) |
+
+#### 4-Step Paid Plugin Extraction & Wiki Layout
+1. **Identity, License & Enablement (`composer.lock` + `etc/module.xml` + `app/etc/config.php`):** Extract package name, version, vendor, `<sequence>` dependencies, and enabled (`1`) vs disabled (`0`) state.
+2. **Core Interception & Override Mapping (`di.xml` + `events.xml` + `routes.xml` + `db_schema.xml`):** Map core classes intercepted (e.g., `aroundSaveAddressInformation` on `ShippingInformationManagement`), custom frontend/admin routes, and plugin DB tables.
+3. **Admin Configuration & Feature Flags (`etc/adminhtml/system.xml` + `etc/config.xml`):** Extract feature toggles and XML config paths (e.g., `payment/stripe_payments/active`).
+4. **Targeted QA Test Scenarios (`test_generator.py`):** Generate plugin-specific functional tests from extracted hooks, routes, and admin feature flags (e.g., Stripe 3DS redirect, custom delivery date persistence in `sales_order`).
+
+```text
+knowledge/<project_id>/
+├── sources/
+│   └── composer_manifest.md          # Complete inventory: Total packages, Core vs Paid vs Free vs Custom counts
+└── customizations/
+    ├── PLUGIN_INVENTORY.md           # Master table: Plugin Name | Vendor | Paid/Free | Enabled | Version | Hooked Flows
+    ├── custom_modules/               # In-house app/code/* custom module docs (e.g., acme_custom_checkout.md)
+    └── third_party_plugins/          # Paid & 3rd-party vendor/* functional docs (e.g., amasty_onestepcheckout.md, stripe_payments.md)
+```
+
+#### 3-Step Implementation Sequence
+1. **Step 1 (`src/ingestion/composer_analyzer.py`):** Parse root `composer.json`, `composer.lock`, `vendor/composer/installed.json`, and `app/etc/config.php` into `core_framework`, `custom_module`, `paid_plugin`, and `free_plugin`. *Verify:* `sources/composer_manifest.md` reports exact per-category counts.
+2. **Step 2 (`src/ingestion/magento_wiring.py`, `framework_wiring.py`, `wiring_common.py`):** Selectively run `di.xml`, `events.xml`, `routes.xml`, `system.xml`, and `db_schema.xml` extractors on classified `paid_plugin` and `free_plugin` directories inside `vendor/` while excluding `vendor/magento/*` core bloat. *Verify:* `graph("Magento\\Quote\\Model\\Quote")` returns both custom module and paid plugin interceptors in the same graph.
+3. **Step 3 (`src/ingestion/wiki_compiler.py`, `src/qa_gen/test_generator.py`):** Compile `customizations/PLUGIN_INVENTORY.md`, `customizations/custom_modules/*.md`, and `customizations/third_party_plugins/*.md` (Purpose, Hooked Core Classes, Admin Configs, DB Tables, QA Test Cases) and link into `test_generator.py`. *Verify:* Querying a paid plugin returns its exact config paths, hooks, and QA checklist with citations.
+
 ### Phase 5 Acceptance Criteria
 - `qa_kb.py eval --with-agent` achieves **`>= 95%`** citation accuracy, **`0%`** fabricated citation pass rate, and **`10/10`** abstention on unanswerable golden traps.
 - Multi-step ingestion and QA triage runs survive mid-run interrupts and resume from the last PostgreSQL checkpoint without state corruption.
@@ -258,3 +291,4 @@ Checkout across Magento 2, Shopify, WooCommerce, Shopware 6, and MERN/MEAN is th
 - UI-only Playwright failures capture `failure.png` + Vision triage report without polluting `lessons/` until 2-confirmation admission passes.
 - Generated Playwright/Pytest tests consume extracted `ui_selectors`, validation boundary rules, `required_roles`, and `risk_score` priorities from `modules/*.md` and `architecture/test_environment.md`.
 - Impact-selected checkout E2E runs complete the 7-step deployment gate (with math assertions, sandbox webhooks, and isolated session fixtures) in **3–5 minutes** and trace failures to `file:line@commit`.
+- `composer_analyzer.py` accurately classifies Core vs Custom vs Paid vs Free packages, populates `sources/composer_manifest.md` + `customizations/PLUGIN_INVENTORY.md`, and exposes active paid-plugin interceptors in `graph()` without indexing `vendor/magento/*` core bloat.

@@ -112,7 +112,7 @@ universal-knowledge-engine/
     ├── INDEX.md                              # Live catalog of every article, version & status
     ├── schema.md                             # Naming conventions, ID rules & domain glossary
     ├── log.md                                # Append-only event history (commits, BRDs, tests)
-    ├── sources/                              # Ek card per source: version, hash, parser, kitna process hua
+    ├── sources/                              # Ek card per source: version, hash, parser, kitna process hua; Phase 5E: composer_manifest.md (Core vs Paid vs Free vs Custom counts)
     ├── outline/                              # ToC trees for 400p BRDs & 1000p books (page ranges)
     ├── architecture/                         # System topology, DB schema, API contracts & error codes; Phase 5C: db_state_machines.md & test_environment.md
     ├── modules/                              # Subsystem articles mapped to NetworkX Louvain communities (Phase 5C: risk_score, has_ui_selectors, required_roles + ## QA Test Scenarios & Edge Cases)
@@ -122,7 +122,7 @@ universal-knowledge-engine/
     ├── testplans/                            # TP-<REQ>.md generated test plans (`generate-tests`)
     ├── tasks/                                # Active & completed project tasks linked to commits
     ├── decisions/                            # ADRs (status: proposed / accepted / superseded)
-    ├── customizations/                       # Is project ki framework wiring: overrides, plugins, observers, routes_and_layout, frontend, problems (har row file:line@commit)
+    ├── customizations/                       # Is project ki framework wiring: overrides, plugins, observers, routes_and_layout, frontend, problems (har row file:line@commit); Phase 5E: PLUGIN_INVENTORY.md, custom_modules/, third_party_plugins/
     └── lessons/                              # Admitted lessons only (v3.0: 2-Confirmation Quarantine Gate ke baad promote)
 
 knowledge/_frameworks/<framework>/<version>/  # Framework pack, us version ke sab projects me shared (built on demand)
@@ -515,3 +515,43 @@ E-commerce stacks (Magento 2, Shopify, WooCommerce, Shopware 6, MERN/MEAN) mein 
 1. **Days 1–2 (`playbooks.py`, `test_generator.py`):** Checkout Permutation Matrix aur `graph(affected)` based `select_impacted_checkout_tests(changed_files)` banayein. *Verify:* Shipping/discount file mein dummy change par sirf impacted checkout tests select hon.
 2. **Days 3–4 (`playwright_runner.py`):** Cart & Order Math validator, sandbox payment form filler, XHR/GraphQL capture, aur pre/post session reset fixture add karein. *Verify:* Galat tax/total par runner test fail mark karke screenshot + API response save kare.
 3. **Day 5 (`triage_loop.py`, `lesson_gate.py`):** Failed checkout API endpoint ko `graph()` se trace karke culprit plugin/controller `file:line@commit` nikalen aur candidate/2-confirmation lesson gate mein record karein. *Verify:* Planted coupon bug par exact culprit file + line number identify hokar `lesson_gate.py` mein log ho.
+
+---
+
+## 20. Composer & Paid/Third-Party Plugin Intelligence Pipeline (Phase 5E)
+
+Real-world Magento 2, Laravel, Shopware 6, aur WordPress/WooCommerce projects mein core framework ke alawa **Custom Modules (`app/code/`)** aur **Paid/Third-Party Plugins (`composer.json`, `composer.lock`, `vendor/`)** hi ~70% business logic (payment gateways, shipping rules, ERP sync, custom checkout, promotions) chalate hain. Agar engine `vendor/` ko poori tarah skip kare toh paid plugin interceptors invisible reh jate hain, aur agar poora `vendor/` index kare toh DB bloat ho jata hai. Phase 5E (`wiring_common.py` ke existing selective MFTF reader ko extend karte hue) **4-tier deterministic classification** aur **selective plugin indexing** add karta hai:
+
+### A. Composer se 4-Tier Package Classification (`src/ingestion/composer_analyzer.py`)
+
+`composer.json`, `composer.lock`, `vendor/composer/installed.json`, aur `app/etc/config.php` ko deterministically parse karke har package ko classify kiya jata hai:
+
+| Category | Detection Rule (`composer.json` / `composer.lock` / Directory) | Examples | Knowledge Base Action |
+|---|---|---|---|
+| **1. Core Framework** | `magento/*`, `laravel/framework`, `symfony/*`, `shopware/core`, `wordpress/core` | `magento/module-checkout`, `magento/module-sales` | **Skip Deep Indexing** (sirf version aur interface signatures rakhein taaki DB bloat na ho) |
+| **2. Custom In-House Code** | `app/code/<ClientVendor>/*`, `app/design/*`, custom `src/` packages | `app/code/Acme/CustomCheckout` | **100% Deep AST + XML + UI Indexing** + Full Wiki Articles (`modules/` & `customizations/custom_modules/`) |
+| **3. Paid / Commercial Plugins** | `composer.lock` mein private repo URL (`repo.mageplaza.com`, `composer.amasty.com`, `mirror.mirasvit.com`, `aheadworks`, `bsscommerce`, `stripe`, `razorpay`) OR proprietary license in `composer.json` | `amasty/module-one-step-checkout`, `mageplaza/layered-navigation`, `stripe/module-payments` | **Selective Deep Indexing** (sirf active plugins ke `di.xml`, `events.xml`, `routes.xml`, `system.xml`, `db_schema.xml`, aur public APIs index karein; internal boilerplate skip karein) |
+| **4. Open-Source / Free Extensions** | `packagist.org` source URL + MIT/BSD/GPL license + `type: magento2-module` / `wordpress-plugin` | `msp/recaptcha`, `smile/elasticsuite` | **Metadata + Hook/Plugin Surface Indexing** (ye core checkout/cart ko kahan intercept kar raha hai) |
+
+### B. Paid Plugin ka 4-Step Deep Extraction & Wiki Structure (`customizations/` Upgrade)
+
+1. **Identity & License Extraction (`composer.lock` + `etc/module.xml` + `app/etc/config.php`):** Package name, version, vendor, `<sequence>` dependencies, aur enabled (`1`) vs disabled (`0`) status extract hota hai.
+2. **Core Interception & Override Mapping (`di.xml` + `events.xml` + `routes.xml` + `db_schema.xml`):** Kaunse core class/flow ko hijack kar raha hai (e.g., `aroundSaveAddressInformation` on `ShippingInformationManagement`), custom URLs, aur plugin DB tables extract hote hain.
+3. **Admin Configuration & Feature Flags (`etc/adminhtml/system.xml` + `etc/config.xml`):** Feature toggles aur exact XML config paths (e.g., `payment/stripe_payments/active`) extract hote hain.
+4. **Targeted QA Test Scenarios (`test_generator.py`):** Extracted hooks, routes, aur admin toggles se plugin-specific test cases (e.g., Stripe 3DS redirect, custom delivery date persistence in `sales_order`) generate hote hain.
+
+```text
+knowledge/<project_id>/
+├── sources/
+│   └── composer_manifest.md          # Complete inventory: Total packages, Core vs Paid vs Free vs Custom counts
+└── customizations/
+    ├── PLUGIN_INVENTORY.md           # Master table: Plugin Name | Vendor | Paid/Free | Enabled | Version | Hooked Flows
+    ├── custom_modules/               # In-house app/code/* custom modules deep docs (e.g., acme_custom_checkout.md)
+    └── third_party_plugins/          # Paid & 3rd-party vendor/* plugins analysis (e.g., amasty_onestepcheckout.md, stripe_payments.md)
+```
+
+### C. 3-Step Implementation Sequence
+
+1. **Step 1 (`src/ingestion/composer_analyzer.py`):** Root `composer.json`, `composer.lock`, `vendor/composer/installed.json`, aur `app/etc/config.php` parse karke `core_framework`, `paid_plugin`, `free_plugin`, aur `custom_module` classify karein. *Verify:* `sources/composer_manifest.md` mein exact counts dikhen.
+2. **Step 2 (`src/ingestion/magento_wiring.py`, `framework_wiring.py`, `wiring_common.py`):** Sirf classified `paid_plugin` aur `free_plugin` ke `vendor/<vendor>/<module>/` folders par `di.xml`, `events.xml`, `routes.xml`, `system.xml`, aur `db_schema.xml` chalayein — `vendor/magento/*` skip rakhte hue. *Verify:* `graph("Magento\\Quote\\Model\\Quote")` mein custom modules ke saath paid plugin interceptors bhi ek hi graph mein dikhen.
+3. **Step 3 (`src/ingestion/wiki_compiler.py`, `src/qa_gen/test_generator.py`):** `customizations/PLUGIN_INVENTORY.md`, `customizations/custom_modules/*.md`, aur `customizations/third_party_plugins/*.md` compile karke `test_generator.py` se link karein. *Verify:* Kisi bhi paid plugin ke baare mein poochne par agent exact functionality, config paths, aur QA test checklist cite kare.

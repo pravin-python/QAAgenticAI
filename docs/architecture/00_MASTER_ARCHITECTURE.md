@@ -109,7 +109,7 @@ A standalone local Git repository per project (never polluting the application's
 ├── INDEX.md              # Automated 1-line-per-article catalog with snapshot_id & verification status
 ├── schema.md             # Naming conventions, YAML frontmatter rules, provenance tags, glossary
 ├── log.md                # Append-only audit log of every ingest, snapshot publish, sync, and QA run
-├── sources/              # Source metadata cards (Git URL, Commit SHA, BRD SHA-256, page gate report)
+├── sources/              # Source metadata cards (Git URL, Commit SHA, BRD SHA-256, page gate report); Phase 5E adds composer_manifest.md (Core vs Paid vs Free vs Custom counts)
 ├── outline/              # PageIndex hierarchical ToC trees with exact page ranges (BRDs & books)
 ├── architecture/         # System topology, API_CATALOG.md (contracts & error codes), DATA_MODELS.md, TECH_STACK.md; Phase 5C adds db_state_machines.md & test_environment.md
 ├── modules/              # One article per NetworkX Louvain community / framework module (Phase 5C adds risk_score, has_ui_selectors, required_roles frontmatter + ## QA Test Scenarios & Edge Cases [EXTRACTED])
@@ -119,7 +119,7 @@ A standalone local Git repository per project (never polluting the application's
 ├── testplans/            # TP-<REQ>.md test plans generated from requirements (`generate-tests`)
 ├── tasks/                # One file per engineering/QA task (status, REQ link, PR/commit, test result)
 ├── decisions/            # Architecture Decision Records (ADRs) with context & rationale
-├── customizations/       # Framework wiring found in the repo (overrides, plugins, observers, routes, frontend, problems), every row cited file:line@commit
+├── customizations/       # Framework wiring found in the repo (overrides, plugins, observers, routes, frontend, problems), every row cited file:line@commit; Phase 5E adds PLUGIN_INVENTORY.md, custom_modules/, third_party_plugins/
 └── lessons/              # Scoped root-cause & fix learnings from QA failures (with confirmation count)
 
 <DATA_DIR>/knowledge/_frameworks/<framework>/<version>/   # Framework pack shared by all projects on that version (Built, on demand; e-commerce QA playbooks in src/frameworks/playbooks.py)
@@ -157,7 +157,7 @@ derived_from:
 | `requirements/` | Document Analyst + Compiler | Phase 1 (Built) · Phase 5C Enhanced | BRD ingest / QA verification status update + extracted code validation/boundary constraints |
 | `architecture/` | Code Analyst + Compiler | Phase 1.5 (Built) · Phase 5C Enhanced | Repo ingest (APIs, manifests, DB models); **Phase 5C** adds `db_state_machines.md`, API payload/error contracts, and `test_environment.md` seed profile |
 | `workflows/` | Code Analyst + Compiler | Phase 1.5 | Repo + BRD cross-link compilation |
-| `customizations/` | Framework wiring extractors + `customizations.py` | Phase 1.6 & 4A (Built: Magento 2 + Shopify, Shopware 6, Laravel/WP, Django/FastAPI, JS/TS) | Repo ingest / incremental sync; generated from graph edges only, never hand-edited |
+| `customizations/` | Framework wiring extractors + `customizations.py` + `composer_analyzer.py` | Phase 1.6 & 4A (Built: Magento 2 + Shopify, Shopware 6, Laravel/WP, Django/FastAPI, JS/TS) · Phase 5E Enhanced | Repo ingest / incremental sync; generated from graph edges only, never hand-edited; **Phase 5E** adds `PLUGIN_INVENTORY.md`, `custom_modules/`, and `third_party_plugins/` via selective `vendor/` scanning of classified paid/free plugins (skipping core framework bloat) |
 | `_frameworks/<fw>/<ver>/` | Framework research fan-out (`deep-research` + `framework-pack-synthesizer` skills) + human review of `rules.yaml` + QA playbooks (`playbooks.py`) | Phase 1.6 & 4C (Built) · Phase 5D Enhanced | Framework version change or pack refresh; **Phase 5D** adds pairwise Checkout Decision Matrix, graph-impact checkout selection, math oracle, sandbox webhook checks, and isolated cart/session reset fixtures |
 | `concepts/` | Document Analyst + Compiler | Phase 2 | Reference book / glossary ingest |
 | `tasks/` | PM / Coordinator Agent | Phase 2 | Task creation, PR merge, QA run |
