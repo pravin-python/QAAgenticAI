@@ -60,6 +60,10 @@ logs/
 *.swo
 *~
 
+# Claude / AI Agent Configs
+.claude/
+.claude-plugin/
+
 # OS Files
 .DS_Store
 Thumbs.db

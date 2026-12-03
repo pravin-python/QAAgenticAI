@@ -264,6 +264,23 @@ flowchart LR
 - **Agents** get one more scope: `search(..., scope="framework")`. A statement about the framework cites the stored official page; a statement about the project cites project code. The two are never mixed in one citation.
 - The always-loaded `PROJECT_OVERVIEW.md` gains two lines only: the detected framework and version, and the pack's location.
 
+### What the QA agent asks the pack
+
+The **Framework Knowledge Agent** (the Research Coordinator, its researchers, the Report Writer, the Synthesizer and the code gates together, see section 9) exists so that the QA agent never has to guess how a framework works. The pack is organised around the questions the QA agent actually asks:
+
+| QA agent question | Pack source | Project source (always cited separately) |
+|---|---|---|
+| How is code structured in this framework (folders, module anatomy, naming)? | `architecture/`, `standards/` | `modules/`, `graph(communities)` |
+| How does a request flow (route to controller to template, events, DI)? | `architecture/`, `wiring/` | `graph(route_trace)`, `customizations/routes_and_layout.md` |
+| Which files declare behaviour and in what order do they merge? | `wiring/`, `wiring_spec.yaml` | `graph(wiring)`, the XML/config files via `read_source` |
+| How is a change supposed to be customised (the allowed way)? | `customization/` | `customizations/overrides.md`, `plugins.md`, `observers.md` |
+| Is this project's customization done correctly? | `rules.yaml` | `customizations/problems.md` (finding cites the rule and the project span) |
+| What should be tested, and with which tools? | `testing/`, `security/` | existing tests in the repo |
+| What must be re-tested after a change or an upgrade? | `upgrade/` | `graph(affected)`, `graph(plugins_for)` on the changed class |
+| What does the running install say (ground truth)? | `oracles.md` (commands to run) | command output, recorded as `ORACLE_CONFIRMED` |
+
+Rule for the QA agent: a statement about *how the framework works* cites a stored official page; a statement about *what this project does* cites project code. If the pack has no page for the question, the answer is "not in the framework pack", not model memory.
+
 ---
 
 ## 8. Keeping packs current

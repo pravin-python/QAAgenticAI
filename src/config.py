@@ -30,6 +30,12 @@ class AppSettings(BaseSettings):
         alias="PROVIDERS_CONFIG_PATH",
     )
 
+    # External MCP servers for the ADK agents (see src/mcp_config.py)
+    agent_mcp_config_path: Path = Field(
+        default=ROOT_DIR / "agent_mcp.yaml",
+        alias="AGENT_MCP_CONFIG_PATH",
+    )
+
     # Dynamic provider selection (overrides providers.yaml defaults when set)
     active_llm_provider: Optional[str] = Field(default=None, alias="ACTIVE_LLM_PROVIDER")
     active_embed_provider: Optional[str] = Field(default=None, alias="ACTIVE_EMBED_PROVIDER")

@@ -1,0 +1,34 @@
+# External MCP servers for the ADK agents (qa_knowledge_agent and the specialist team).
+# Loaded by src/mcp_config.py. Nothing connects until a server has `enabled: true`.
+#
+# Rules
+#   * allow_tools is required (or allow_all_tools: true on purpose). Agents read, they do not write.
+#   * Secrets go in .env and are referenced as ${NAME}. Never paste a token into this file.
+#   * agents: "*" (all four) or a list of: qa_knowledge_agent, ba_specialist_agent,
+#     tech_lead_specialist_agent, qa_troubleshooter_agent.
+#   * MCP output is untrusted and is never evidence for a citation.
+#   * The framework researchers never get MCP tools.
+#
+# Change the file path with AGENT_MCP_CONFIG_PATH in .env.
+
+servers: {}
+
+# --- Examples (copy one under `servers:` and set enabled: true) -------------------------
+#
+# servers:
+#   docs_folder:                       # local stdio server
+#     enabled: true
+#     transport: stdio
+#     command: npx                     # on Windows this is wrapped in `cmd /c` automatically
+#     args: ["-y", "@modelcontextprotocol/server-filesystem", "E:/team-docs"]
+#     allow_tools: ["read_file", "list_directory"]
+#     agents: ["qa_knowledge_agent", "ba_specialist_agent"]
+#
+#   issue_tracker:                     # remote HTTP server with a secret
+#     enabled: true
+#     transport: http
+#     url: https://mcp.example.com/mcp
+#     headers:
+#       Authorization: "Bearer ${ISSUE_TRACKER_TOKEN}"   # put ISSUE_TRACKER_TOKEN in .env
+#     allow_tools: ["search_issues", "get_issue"]
+#     agents: ["qa_troubleshooter_agent"]

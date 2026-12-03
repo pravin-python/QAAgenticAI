@@ -18,6 +18,31 @@ CREATE TABLE kg_edges (
 """
 
 
+OLD_FACTS = """
+CREATE TABLE facts (
+    fact_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, snapshot_id BIGINT NOT NULL, fact_type TEXT NOT NULL,
+    subject_key TEXT NOT NULL, object_value TEXT NOT NULL DEFAULT ''
+)
+"""
+
+
+def test_old_facts_key_is_widened_to_include_the_project(pg_url: str):
+    schema = f"oldf_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(pg_url, autocommit=True) as conn:
+        conn.execute(f'CREATE SCHEMA "{schema}"')
+        conn.execute(f'SET search_path TO "{schema}"')
+        conn.execute(OLD_FACTS)
+        conn.execute("INSERT INTO facts (fact_id, project_id, snapshot_id, fact_type, subject_key) VALUES ('f1', 'a', 1, 'x', 's')")
+        from src.db.schema import MIGRATIONS_SQL
+
+        conn.execute(MIGRATIONS_SQL)
+        conn.execute(MIGRATIONS_SQL)
+        # the same fact id may now exist in two projects
+        conn.execute("INSERT INTO facts (fact_id, project_id, snapshot_id, fact_type, subject_key) VALUES ('f1', 'b', 1, 'x', 's')")
+        assert conn.execute("SELECT count(*) FROM facts").fetchone()[0] == 2
+        conn.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
 def _tables(conn) -> set:
     return {r[0] for r in conn.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'")}
 

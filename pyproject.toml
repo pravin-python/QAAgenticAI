@@ -24,13 +24,15 @@ dependencies = [
     "networkx>=3.2.0",
     "pypdf>=5.0.0",
     "python-docx>=1.1.0",
+    "lxml>=5.0.0",
+    "mcp>=1.2.0",
 ]
 
 [project.optional-dependencies]
 docling = ["docling>=2.15.0"]
-treesitter = ["tree-sitter>=0.23.0", "tree-sitter-language-pack>=0.6.0"]
+treesitter = ["tree-sitter>=0.25.0", "tree-sitter-php>=0.25.0"]
 dev = ["pytest>=8.0.0"]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["src*", "qa_agent*"]
+include = ["src*", "qa_agent*", "mcp_servers*"]

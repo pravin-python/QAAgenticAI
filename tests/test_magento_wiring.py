@@ -226,3 +226,16 @@ def test_hyva_theme_files_are_not_read_for_requirejs(tmp_path: Path):
     assert not [e for e in result.edges.values() if "hyva" in (e["path"] or "")]
     # the module's own RequireJS config is still read
     assert any(e["kind"] == "mixin_of" and e["path"].endswith("Catalog/view/frontend/requirejs-config.js") for e in result.edges.values())
+
+
+def test_db_schema_mview_indexer_and_widget_wiring(ctx):
+    refs = edges(ctx, "references")
+    assert any(e["src"] == "mg:table:acme_item" and e["dst"] == "mg:table:catalog_product_entity" and e["props"].get("onDelete") == "CASCADE" for e in refs)
+    assert ctx.nodes["mg:table:acme_item"]["properties"]["columns"] == ["item_id", "product_id"]
+    assert any(e["src"] == "mg:mview:acme_item" and e["dst"] == "mg:table:acme_item" for e in edges(ctx, "subscribes_to"))
+    impl = {(e["src"], e["dst"]) for e in edges(ctx, "implemented_by")}
+    assert ("mg:mview:acme_item", "php:Acme\Catalog\Model\Indexer\ItemIndexer") in impl
+    assert ("mg:indexer:acme_item", "php:Acme\Catalog\Model\Indexer\ItemIndexer") in impl
+    assert any(e["src"] == "mg:indexer:acme_item" and e["dst"] == "mg:mview:acme_item" for e in edges(ctx, "uses_view"))
+    assert any(e["src"] == "mg:indexer:acme_item" and e["dst"] == "mg:indexer:catalog_product_price" for e in edges(ctx, "depends_on"))
+    assert any(e["src"] == "mg:widget:acme_featured" and e["dst"].endswith("Widget\Featured") for e in edges(ctx, "rendered_by"))

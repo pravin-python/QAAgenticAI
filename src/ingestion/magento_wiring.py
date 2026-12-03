@@ -542,6 +542,75 @@ def extract_cron_acl_queue(ctx: WiringContext) -> None:
                 ctx.edge(qid, ctx.ensure_method(klass.lstrip("\\"), method), "handles", "global", "EXTRACTED", rel, line)
 
 
+def extract_data_layer(ctx: WiringContext) -> None:
+    """indexer.xml, mview.xml, widget.xml and db_schema.xml: which class builds an index, which table change feeds it,
+    which block renders a widget, and how tables reference each other."""
+    for rel in _files(ctx, "etc/db_schema.xml"):
+        root = parse_xml(ctx.repo_dir / rel)
+        if root is None:
+            continue
+        for table in root.iter("table"):
+            name = table.get("name")
+            if not name:
+                continue
+            cols = [c.get("name") for c in elements(table) if local(c) == "column" and c.get("name")]
+            tid = ctx.node(f"mg:table:{name}", "mg_db_table", name, rel, getattr(table, "sourceline", 1), columns=cols, engine=table.get("engine"), resource=table.get("resource"))
+            for c in elements(table):
+                if local(c) == "constraint" and c.get("{http://www.w3.org/2001/XMLSchema-instance}type") == "foreign" and c.get("referenceTable"):
+                    line = getattr(c, "sourceline", 1)
+                    ctx.node(f"mg:table:{c.get('referenceTable')}", "mg_db_table", c.get("referenceTable"))
+                    ctx.edge(tid, f"mg:table:{c.get('referenceTable')}", "references", "global", "EXTRACTED", rel, line,
+                             column=c.get("column"), referenceColumn=c.get("referenceColumn"), onDelete=c.get("onDelete"))
+
+    for rel in _files(ctx, "etc/mview.xml"):
+        root = parse_xml(ctx.repo_dir / rel)
+        if root is None:
+            continue
+        for view in root.iter("view"):
+            vid = view.get("id")
+            if not vid:
+                continue
+            line = getattr(view, "sourceline", 1)
+            vnode = ctx.node(f"mg:mview:{vid}", "mg_mview", vid, rel, line, group=view.get("group"))
+            if view.get("class"):
+                ctx.edge(vnode, ctx.ensure_class(view.get("class").lstrip("\\")), "implemented_by", "global", "EXTRACTED", rel, line)
+            for sub in view.iter("table"):
+                if sub.get("name"):
+                    ctx.node(f"mg:table:{sub.get('name')}", "mg_db_table", sub.get("name"))
+                    ctx.edge(vnode, f"mg:table:{sub.get('name')}", "subscribes_to", "global", "EXTRACTED", rel, getattr(sub, "sourceline", line),
+                             entity_column=sub.get("entity_column"))
+
+    for rel in _files(ctx, "etc/indexer.xml"):
+        root = parse_xml(ctx.repo_dir / rel)
+        if root is None:
+            continue
+        for ix in root.iter("indexer"):
+            iid = ix.get("id")
+            if not iid or ix.getparent() is not None and local(ix.getparent()) == "dependencies":
+                continue
+            line = getattr(ix, "sourceline", 1)
+            inode = ctx.node(f"mg:indexer:{iid}", "mg_indexer", iid, rel, line, primary=ix.get("primary"))
+            if ix.get("class"):
+                ctx.edge(inode, ctx.ensure_class(ix.get("class").lstrip("\\")), "implemented_by", "global", "EXTRACTED", rel, line)
+            if ix.get("view_id"):
+                ctx.node(f"mg:mview:{ix.get('view_id')}", "mg_mview", ix.get("view_id"))
+                ctx.edge(inode, f"mg:mview:{ix.get('view_id')}", "uses_view", "global", "EXTRACTED", rel, line)
+            for dep in ix.iter("indexer"):
+                if dep is not ix and dep.get("id"):
+                    ctx.node(f"mg:indexer:{dep.get('id')}", "mg_indexer", dep.get("id"))
+                    ctx.edge(inode, f"mg:indexer:{dep.get('id')}", "depends_on", "global", "EXTRACTED", rel, getattr(dep, "sourceline", line))
+
+    for rel in _files(ctx, "etc/widget.xml"):
+        root = parse_xml(ctx.repo_dir / rel)
+        if root is None:
+            continue
+        for w in root.iter("widget"):
+            if w.get("id") and w.get("class"):
+                line = getattr(w, "sourceline", 1)
+                wnode = ctx.node(f"mg:widget:{w.get('id')}", "mg_widget", w.get("id"), rel, line)
+                ctx.edge(wnode, ctx.ensure_class(w.get("class").lstrip("\\")), "rendered_by", "adminhtml", "EXTRACTED", rel, line)
+
+
 GQL_FIELD = re.compile(r'^\s*(\w+)\s*(?:\([^)]*\))?\s*:\s*[^@]*@resolver\(\s*class\s*:\s*"([^"]+)"')
 GQL_TYPE = re.compile(r"^\s*(?:type|extend\s+type)\s+(\w+)")
 
@@ -600,6 +669,7 @@ def extract_magento_wiring(
     extract_routes(ctx, ctx.facts)
     extract_webapi(ctx, ctx.facts)
     extract_cron_acl_queue(ctx)
+    extract_data_layer(ctx)
     extract_graphql(ctx)
     magento_frontend.extract_frontend(ctx)
     return ctx

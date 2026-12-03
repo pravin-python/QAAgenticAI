@@ -1,0 +1,13 @@
+{
+  "server": "qa-agentic-knowledge",
+  "access": "read-only",
+  "tools": [
+    {"name": "list_projects", "purpose": "Projects, active snapshot, source counts"},
+    {"name": "search", "purpose": "Hybrid search; scope all|code|brd|wiki|framework"},
+    {"name": "read_source", "purpose": "Verbatim lines at the active commit, or document pages"},
+    {"name": "graph", "purpose": "Callers, callees, blast radius, communities, framework wiring"},
+    {"name": "query_facts", "purpose": "Exact counts and lists"},
+    {"name": "framework_pack_status", "purpose": "Framework packs for a project, their status and active rules"}
+  ],
+  "not_exposed": ["ingest-*", "sync-repo", "record-task", "record-lesson", "framework-approve", "framework-research"]
+}

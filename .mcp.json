@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "qa-agentic-knowledge": {
+      "type": "stdio",
+      "command": "cmd",
+      "args": ["/c", ".venv\\Scripts\\python.exe", "-m", "mcp_servers.knowledge_mcp.server"],
+      "env": {
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

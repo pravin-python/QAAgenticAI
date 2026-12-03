@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Optional
 
 from google.adk.agents import LlmAgent
+from src.mcp_config import with_mcp
 
 from src.providers.registry import get_provider_registry
 from src.retrieval.tools import graph, list_projects, query_facts, read_source, search
@@ -47,6 +48,7 @@ def build_ba_agent(
         + SHARED_CITATION_RULES
         + _project_context_suffix(project_id)
     )
+    tools, instruction = with_mcp("ba_specialist_agent", [list_projects, search, read_source, query_facts], instruction)
     return LlmAgent(
         name="ba_specialist_agent",
         model=adk_model,
@@ -55,7 +57,7 @@ def build_ba_agent(
             "acceptance criteria, and BRD-vs-Code gaps."
         ),
         instruction=instruction,
-        tools=[list_projects, search, read_source, query_facts],
+        tools=tools,
         output_key="ba_findings",
     )
 
@@ -74,12 +76,14 @@ def build_tech_lead_agent(
         "Your responsibility:\n"
         "1. Locate relevant modules, classes, functions, API endpoints, and stack manifests.\n"
         "2. Use `search(project_id, query, scope='code')` and `query_facts(project_id, 'endpoints')` / `'modules'`.\n"
-        "3. Use `graph(project_id, operation='callers'|'callees'|'affected', target=...)` to trace call chains and blast radius.\n"
+        "3. Use `graph(project_id, operation='callers'|'callees'|'affected', target=...)` to trace call chains and blast radius. For framework wiring use operation='plugins_for'|'preference_for'|'observers_for'|'route_trace'|'template_chain'|'mixins_for'|'wiring', then `read_source` the cited lines before citing; it is declared wiring.\n"
+        "3b. For how the framework itself works or is meant to be customised, use `search(project_id, query, scope='framework')` and cite those results as framework knowledge, never as project code. If no framework pack exists, say it is not in the knowledge base.\n"
         "4. Call `read_source` on every code file before asserting implementation details.\n"
         "5. Output a concise architectural & blast-radius brief with exact `[path:start-end@commit]` citations.\n"
         + SHARED_CITATION_RULES
         + _project_context_suffix(project_id)
     )
+    tools, instruction = with_mcp("tech_lead_specialist_agent", [list_projects, search, read_source, graph, query_facts], instruction)
     return LlmAgent(
         name="tech_lead_specialist_agent",
         model=adk_model,
@@ -88,7 +92,7 @@ def build_tech_lead_agent(
             "API/module tracing, and technical architecture assessment."
         ),
         instruction=instruction,
-        tools=[list_projects, search, read_source, graph, query_facts],
+        tools=tools,
         output_key="tech_lead_findings",
     )
 
@@ -113,6 +117,7 @@ def build_qa_troubleshooter_agent(
         + SHARED_CITATION_RULES
         + _project_context_suffix(project_id)
     )
+    tools, instruction = with_mcp("qa_troubleshooter_agent", [list_projects, search, read_source, graph], instruction)
     return LlmAgent(
         name="qa_troubleshooter_agent",
         model=adk_model,
@@ -121,7 +126,7 @@ def build_qa_troubleshooter_agent(
             "regression risks, and produces grounded test & debugging guidance."
         ),
         instruction=instruction,
-        tools=[list_projects, search, read_source, graph],
+        tools=tools,
         output_key="qa_findings",
     )
 

@@ -647,7 +647,7 @@ class KnowledgeRepository:
                     %(predicate)s, %(object_value)s::jsonb, %(evidence_unit_id)s, %(evidence_span)s,
                     %(confidence_tag)s, %(scope)s
                 )
-                ON CONFLICT (fact_id) DO UPDATE SET
+                ON CONFLICT (project_id, fact_id) DO UPDATE SET
                     snapshot_id = EXCLUDED.snapshot_id,
                     object_value = EXCLUDED.object_value
                 """,

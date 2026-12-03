@@ -181,7 +181,7 @@ CREATE INDEX IF NOT EXISTS idx_reqs_active ON requirements (project_id, snapshot
 
 -- 8. Bi-Temporal Scoped Facts (Exact SQL counts/listings for query_facts)
 CREATE TABLE IF NOT EXISTS facts (
-    fact_id             TEXT PRIMARY KEY,
+    fact_id             TEXT NOT NULL,
     project_id          TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
     snapshot_id         BIGINT NOT NULL,
     fact_type           TEXT NOT NULL,
@@ -193,7 +193,8 @@ CREATE TABLE IF NOT EXISTS facts (
     confidence_tag      TEXT NOT NULL DEFAULT 'EXTRACTED',
     scope               TEXT NOT NULL DEFAULT 'global',
     valid_from          TIMESTAMPTZ NOT NULL DEFAULT now(),
-    valid_until         TIMESTAMPTZ
+    valid_until         TIMESTAMPTZ,
+    PRIMARY KEY (project_id, fact_id)
 );
 CREATE INDEX IF NOT EXISTS idx_facts_active ON facts (project_id, snapshot_id, fact_type) WHERE valid_until IS NULL;
 
@@ -268,7 +269,7 @@ CREATE INDEX IF NOT EXISTS idx_lessons_module ON lessons (project_id, module) WH
 MIGRATIONS_SQL = """
 DO $$
 BEGIN
-    IF NOT EXISTS (
+    IF to_regclass('kg_edges') IS NOT NULL AND NOT EXISTS (
         SELECT 1 FROM information_schema.columns
         WHERE table_schema = current_schema() AND table_name = 'kg_edges' AND column_name = 'scope'
     ) THEN
@@ -277,10 +278,19 @@ BEGIN
         ALTER TABLE kg_edges DROP CONSTRAINT IF EXISTS kg_edges_pkey;
         ALTER TABLE kg_edges ADD PRIMARY KEY (project_id, snapshot_id, src_node_id, dst_node_id, edge_kind, scope);
     END IF;
-    IF NOT EXISTS (
+    -- facts used to be keyed by fact_id alone, so two projects holding the same file (for example
+    -- requirements.txt) overwrote each other's facts. The key now includes the project.
+    IF to_regclass('facts') IS NOT NULL AND EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = to_regclass('facts') AND contype = 'p' AND array_length(conkey, 1) = 1
+    ) THEN
+        ALTER TABLE facts DROP CONSTRAINT facts_pkey;
+        ALTER TABLE facts ADD PRIMARY KEY (project_id, fact_id);
+    END IF;
+    IF to_regclass('kg_edges') IS NOT NULL AND NOT EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'kg_edges_provenance_tag_check'
-          AND conrelid = 'kg_edges'::regclass
+          AND conrelid = to_regclass('kg_edges')
           AND pg_get_constraintdef(oid) LIKE '%ORACLE_CONFIRMED%'
     ) THEN
         ALTER TABLE kg_edges DROP CONSTRAINT IF EXISTS kg_edges_provenance_tag_check;

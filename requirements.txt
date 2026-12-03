@@ -21,6 +21,11 @@ rich>=13.7.0
 networkx>=3.2.0
 pypdf>=5.0.0
 python-docx>=1.1.0
+lxml>=5.0.0
+mcp>=1.2.0
+# PHP / Magento 2 structure + wiring (src/ingestion/php_analyzer.py); without them PHP falls back to the line regex
+tree-sitter>=0.25.0
+tree-sitter-php>=0.25.0
 
 # Optional (recommended for full Docling layout/table parsing & multi-lang AST):
 # pip install docling tree-sitter tree-sitter-language-pack

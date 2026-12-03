@@ -52,11 +52,15 @@ def search(
     Args:
         project_id: Project slug (e.g. 'demo-project').
         query: Natural language, Hinglish, requirement ID, or code symbol query.
-        scope: Filter results to 'all', 'code', 'brd', or 'wiki'.
+        scope: Filter results to 'all', 'code', 'brd', 'wiki', or 'framework'. 'framework' searches the stored
+               official documentation of the project's detected framework(s): cite those results as framework
+               knowledge, never as project code.
         top_k: Number of top passages to return (1-20).
         merge_siblings: Set True for dense multi-paragraph BRD questions to merge sibling chunks under the same section.
     """
     bounded_k = max(1, min(int(top_k), 20))
+    if (scope or "").lower().strip() == "framework":
+        return framework_search(project_id, query, top_k=bounded_k)
     return hybrid_search(
         project_id=project_id,
         query=query,
@@ -64,6 +68,33 @@ def search(
         top_k=bounded_k,
         merge_siblings=bool(merge_siblings),
     )
+
+
+def framework_search(project_id: str, query: str, top_k: int = 6) -> Dict[str, Any]:
+    """
+    Search the stored official documentation (framework pack) of the framework(s) this project uses.
+    A statement about how the framework works must cite one of these results; a statement about what
+    this project does must cite project code. Results carry `framework_pack`: pass it as `project_id`
+    to `read_source` to read the full stored page.
+    """
+    from src.frameworks.pack_index import packs_for_project
+
+    packs = packs_for_project(project_id)
+    indexed = [p for p in packs if p["indexed"]]
+    if not indexed:
+        return {
+            "results": [], "packs": packs, "degraded": ["no_framework_pack"],
+            "message": "No framework pack is indexed for this project. Say that framework behaviour is not in the knowledge base instead of answering from memory.",
+        }
+    merged: List[Dict[str, Any]] = []
+    degraded: List[str] = []
+    for p in indexed:
+        res = hybrid_search(project_id=p["pack_project_id"], query=query, scope="all", top_k=top_k)
+        degraded.extend(res.get("degraded") or [])
+        for r in res.get("results", []):
+            merged.append({**r, "framework_pack": p["pack_project_id"], "framework": p["framework"], "framework_version": p["version"]})
+    return {"results": merged[: max(1, top_k)], "packs": packs, "degraded": sorted(set(degraded)),
+            "citation_rule": "Copy a result's `citation` verbatim. Only citable=true results are evidence; pack articles are navigation aids."}
 
 
 def read_source(
@@ -275,6 +306,171 @@ def read_source(
             }
 
 
+def _like(text: str) -> str:
+    """Escape a value for use inside LIKE / ILIKE. PHP names contain backslashes, which LIKE treats as an escape."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+WIRING_OPERATIONS = ("plugins_for", "preference_for", "observers_for", "route_trace", "template_chain", "mixins_for", "wiring")
+ROUTE_TRACE_KINDS = [
+    "routes_to", "uses_handle", "includes_handle", "declares_block", "references_block", "block_class",
+    "uses_template", "view_model", "initializes_js", "renders_template", "calls_block_method",
+    "declares_ui_component", "defined_in",
+]
+EDGE_COLUMNS = """
+    e.edge_kind, e.scope, e.provenance_tag, e.confidence, e.evidence_span, e.properties,
+    s.name AS src_name, s.node_kind AS src_kind, d.name AS dst_name, d.node_kind AS dst_kind
+"""
+EDGE_JOINS = """
+    FROM kg_edges e
+    JOIN kg_nodes s ON s.project_id = e.project_id AND s.snapshot_id = e.snapshot_id AND s.node_id = e.src_node_id
+    JOIN kg_nodes d ON d.project_id = e.project_id AND d.snapshot_id = e.snapshot_id AND d.node_id = e.dst_node_id
+"""
+
+
+def _read_hint(span: Optional[str]) -> Optional[Dict[str, Any]]:
+    """`path:line@commit` -> arguments for read_source, so the agent can read the declaring lines before citing them."""
+    if not span or ":" not in span:
+        return None
+    path, _, rest = span.rpartition(":")
+    line = rest.split("@")[0]
+    return {"ref": path, "start_line": max(1, int(line) - 2), "end_line": int(line) + 12} if line.isdigit() else None
+
+
+def _with_hints(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out = []
+    for r in rows:
+        r = dict(r)
+        r["read_with"] = _read_hint(r.get("evidence_span"))
+        out.append(r)
+    return out
+
+
+def _match_wiring_nodes(cur: Any, project_id: str, snap_id: int, target: str, kinds: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    """Nodes whose name or id matches `target` (names only, never file paths), exact matches first."""
+    params: List[Any] = [project_id, snap_id, target, f"%{_like(target)}%"]
+    kind_clause = ""
+    if kinds:
+        kind_clause = "AND node_kind = ANY(%s)"
+        params.append(kinds)
+    params.append(target)  # placeholder order: the exact-match sort comes after the kind filter
+    cur.execute(
+        f"""
+        SELECT node_id, node_kind, name, source_path, line_start
+        FROM kg_nodes
+        WHERE project_id = %s AND snapshot_id = %s
+          AND (node_id = %s OR name ILIKE %s)
+          {kind_clause}
+        ORDER BY (name = %s) DESC, length(name)
+        LIMIT 12
+        """,
+        params,
+    )
+    return list(cur.fetchall())
+
+
+def _wiring_operation(
+    cur: Any, op: str, project_id: str, snap_id: int, target: str, depth: int,
+) -> Dict[str, Any]:
+    """Framework wiring queries over kg_edges. Rows carry scope (area), provenance and the declaring file:line."""
+    php = ["php_class", "php_interface", "php_trait", "php_enum", "php_method", "php_external", "php_external_method", "mg_virtual_type"]
+    base = {"operation": op, "target": target, "note": "Declared wiring only: module load order, plugin execution order and runtime state are not resolved. Read the cited lines with read_source before citing them."}
+
+    def edges_where(condition: str, params: List[Any], limit: int = 80) -> List[Dict[str, Any]]:
+        cur.execute(
+            f"SELECT {EDGE_COLUMNS} {EDGE_JOINS} WHERE e.project_id = %s AND e.snapshot_id = %s AND {condition} ORDER BY e.scope, e.edge_kind, s.name LIMIT {limit}",
+            [project_id, snap_id, *params],
+        )
+        return _with_hints(list(cur.fetchall()))
+
+    if op == "plugins_for":
+        nodes = _match_wiring_nodes(cur, project_id, snap_id, target, php)
+        if not nodes:
+            return {**base, "matches": [], "message": "No matching class or method."}
+        ids = [n["node_id"] for n in nodes]
+        class_nodes = [n for n in nodes if n["node_kind"] not in {"php_method", "php_external_method"}]
+        patterns = [_like(n["node_id"]) + "::%" for n in class_nodes]
+        declared_on = [n["name"] for n in class_nodes]
+        # also the rows where a plugin declared on this class (usually an interface) reaches an implementation
+        rows = edges_where(
+            "e.edge_kind IN ('plugin_before','plugin_after','plugin_around','plugin_of') "
+            "AND (e.dst_node_id = ANY(%s) OR e.dst_node_id LIKE ANY(%s) OR e.properties->>'inherited_from' = ANY(%s))",
+            [ids, patterns or ["\\0"], declared_on or [""]],
+        )
+        return {**base, "matched_nodes": nodes, "plugins": rows}
+
+    if op == "preference_for":
+        nodes = _match_wiring_nodes(cur, project_id, snap_id, target, php)
+        if not nodes:
+            return {**base, "matches": [], "message": "No matching class."}
+        ids = [n["node_id"] for n in nodes]
+        return {**base, "matched_nodes": nodes, "preferences": edges_where("e.edge_kind IN ('prefers','virtual_of') AND (e.src_node_id = ANY(%s) OR e.dst_node_id = ANY(%s))", [ids, ids])}
+
+    if op == "observers_for":
+        nodes = _match_wiring_nodes(cur, project_id, snap_id, target, ["mg_event"] + php)
+        if not nodes:
+            return {**base, "matches": [], "message": "No matching event or class."}
+        ids = [n["node_id"] for n in nodes]
+        return {**base, "matched_nodes": nodes, "events": edges_where("e.edge_kind IN ('observes','dispatches') AND (e.src_node_id = ANY(%s) OR e.dst_node_id = ANY(%s))", [ids, ids])}
+
+    if op == "mixins_for":
+        nodes = _match_wiring_nodes(cur, project_id, snap_id, target, ["js_module", "js_external"])
+        if not nodes:
+            return {**base, "matches": [], "message": "No matching JavaScript module."}
+        ids = [n["node_id"] for n in nodes]
+        return {**base, "matched_nodes": nodes, "mixins": edges_where("e.edge_kind IN ('mixin_of','alias_of') AND (e.src_node_id = ANY(%s) OR e.dst_node_id = ANY(%s))", [ids, ids])}
+
+    if op == "template_chain":
+        nodes = _match_wiring_nodes(cur, project_id, snap_id, target, ["mg_template"])
+        if not nodes:
+            return {**base, "matches": [], "message": "No matching template."}
+        ids = [n["node_id"] for n in nodes]
+        return {**base, "matched_nodes": nodes, "chain": edges_where(
+            "(e.src_node_id = ANY(%s) AND e.edge_kind IN ('defined_in','calls_block_method','initializes_js','amd_requires')) OR (e.dst_node_id = ANY(%s) AND e.edge_kind = 'uses_template')", [ids, ids])}
+
+    if op == "route_trace":
+        starts = _match_wiring_nodes(cur, project_id, snap_id, target, ["mg_route", "mg_layout_handle", "php_class"])
+        if not starts:
+            cur.execute(
+                "SELECT node_id, node_kind, name, source_path, line_start FROM kg_nodes WHERE project_id = %s AND snapshot_id = %s AND node_kind = 'mg_route' AND properties->>'front_name' = %s LIMIT 12",
+                (project_id, snap_id, target),
+            )
+            starts = list(cur.fetchall())
+        if not starts:
+            return {**base, "matches": [], "message": "No matching route, controller or layout handle. Try a route id, a front name or a controller class."}
+        hops = min(int(depth), 8) if depth and int(depth) > 2 else 6  # the default depth of 2 is too shallow for a request path
+        cur.execute(
+            f"""
+            WITH RECURSIVE walk(src, dst, kind, scope, tag, ev, props, hop) AS (
+                SELECT e.src_node_id, e.dst_node_id, e.edge_kind, e.scope, e.provenance_tag, e.evidence_span, e.properties, 1
+                FROM kg_edges e
+                WHERE e.project_id = %s AND e.snapshot_id = %s AND e.src_node_id = ANY(%s) AND e.edge_kind = ANY(%s)
+              UNION
+                SELECT e.src_node_id, e.dst_node_id, e.edge_kind, e.scope, e.provenance_tag, e.evidence_span, e.properties, w.hop + 1
+                FROM kg_edges e JOIN walk w ON e.src_node_id = w.dst
+                WHERE e.project_id = %s AND e.snapshot_id = %s AND e.edge_kind = ANY(%s) AND w.hop < %s
+            )
+            SELECT DISTINCT ON (w.src, w.dst, w.kind, w.scope) w.hop, w.kind AS edge_kind, w.scope, w.tag AS provenance_tag,
+                   w.ev AS evidence_span, w.props AS properties, s.name AS src_name, d.name AS dst_name
+            FROM walk w
+            JOIN kg_nodes s ON s.project_id = %s AND s.snapshot_id = %s AND s.node_id = w.src
+            JOIN kg_nodes d ON d.project_id = %s AND d.snapshot_id = %s AND d.node_id = w.dst
+            ORDER BY w.src, w.dst, w.kind, w.scope, w.hop
+            LIMIT 200
+            """,
+            (project_id, snap_id, [n["node_id"] for n in starts], ROUTE_TRACE_KINDS, project_id, snap_id, ROUTE_TRACE_KINDS, hops, project_id, snap_id, project_id, snap_id),
+        )
+        steps = sorted(_with_hints(list(cur.fetchall())), key=lambda r: (r["hop"], r["src_name"]))
+        return {**base, "matched_nodes": starts, "steps": steps}
+
+    # generic: every edge except structural containment, both directions
+    nodes = _match_wiring_nodes(cur, project_id, snap_id, target)
+    if not nodes:
+        return {**base, "matches": [], "message": "No matching node."}
+    ids = [n["node_id"] for n in nodes]
+    return {**base, "matched_nodes": nodes, "edges": edges_where("e.edge_kind <> 'contains' AND (e.src_node_id = ANY(%s) OR e.dst_node_id = ANY(%s))", [ids, ids])}
+
+
 def graph(
     project_id: str,
     operation: str,
@@ -282,13 +478,18 @@ def graph(
     depth: int = 2,
 ) -> Dict[str, Any]:
     """
-    Query the deterministic AST code knowledge graph for structural dependencies.
+    Query the deterministic code knowledge graph for structural dependencies and framework wiring.
 
     Args:
         project_id: Project slug.
-        operation: One of 'callers', 'callees', 'affected', 'community_members', 'communities'.
-        target: Symbol name, file path, node_id, or community slug.
-        depth: Traversal hops (1-4) for 'affected' queries.
+        operation: Structural: 'callers', 'callees', 'affected', 'community_members', 'communities'.
+            Framework wiring (Magento 2 and similar): 'plugins_for' (class or Class::method),
+            'preference_for' (interface or class), 'observers_for' (event name or observer class),
+            'route_trace' (route id, front name or controller: route -> controller -> layout handle ->
+            blocks -> templates -> JS), 'template_chain' (template id), 'mixins_for' (JS module id),
+            'wiring' (every non-structural edge of a node).
+        target: Symbol name, fully qualified class name, file path, node_id, or community slug.
+        depth: Traversal hops (1-4) for 'affected'; up to 8 for 'route_trace'.
     """
     settings = get_settings()
     with get_connection(settings.database_url) as conn:
@@ -300,6 +501,8 @@ def graph(
             snap_id = int(proj["active_snapshot_id"])
 
             op = operation.lower().strip()
+            if op in WIRING_OPERATIONS:
+                return _wiring_operation(cur, op, project_id, snap_id, target, int(depth))
             if op == "communities":
                 cur.execute(
                     """
@@ -322,7 +525,7 @@ def graph(
                     ORDER BY source_path, line_start
                     LIMIT 60
                     """,
-                    (project_id, snap_id, f"%{target}%"),
+                    (project_id, snap_id, f"%{_like(target)}%"),
                 )
                 return {"community": target, "members": list(cur.fetchall())}
 
@@ -335,7 +538,7 @@ def graph(
                   AND (node_id = %s OR name ILIKE %s OR source_path ILIKE %s)
                 LIMIT 10
                 """,
-                (project_id, snap_id, target, f"%{target}%", f"%{target}%"),
+                (project_id, snap_id, target, f"%{_like(target)}%", f"%{_like(target)}%"),
             )
             matched_nodes = list(cur.fetchall())
             if not matched_nodes:
@@ -346,7 +549,7 @@ def graph(
             if op == "callers":
                 cur.execute(
                     """
-                    SELECT e.edge_kind, e.provenance_tag, e.confidence, e.evidence_span,
+                    SELECT e.edge_kind, e.scope, e.provenance_tag, e.confidence, e.evidence_span, e.properties,
                            n.node_id, n.name, n.source_path, n.line_start, n.line_end
                     FROM kg_edges e
                     JOIN kg_nodes n
@@ -361,7 +564,7 @@ def graph(
             if op == "callees":
                 cur.execute(
                     """
-                    SELECT e.edge_kind, e.provenance_tag, e.confidence, e.evidence_span,
+                    SELECT e.edge_kind, e.scope, e.provenance_tag, e.confidence, e.evidence_span, e.properties,
                            n.node_id, n.name, n.source_path, n.line_start, n.line_end
                     FROM kg_edges e
                     JOIN kg_nodes n
@@ -399,7 +602,12 @@ def graph(
                 )
                 return {"operation": op, "matched_nodes": matched_nodes, "affected": list(cur.fetchall())}
 
-            return {"error": f"Unknown graph operation '{operation}'. Use callers|callees|affected|community_members|communities."}
+            return {
+                "error": (
+                    f"Unknown graph operation '{operation}'. Use callers|callees|affected|community_members|communities"
+                    f"|{'|'.join(WIRING_OPERATIONS)}."
+                )
+            }
 
 
 def query_facts(

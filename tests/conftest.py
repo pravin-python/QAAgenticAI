@@ -88,5 +88,6 @@ def kb_env(pg_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     get_settings.cache_clear()
     get_provider_registry(refresh=True)
     yield get_settings()
+    monkeypatch.undo()  # restore the real environment first, or the caches below would be rebuilt from the test values
     get_settings.cache_clear()
     get_provider_registry(refresh=True)

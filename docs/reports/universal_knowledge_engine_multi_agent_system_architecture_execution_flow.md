@@ -82,11 +82,13 @@ universal-knowledge-engine/
 ├── storage/                                  # Immutable Raw Store (Plane 1)
 │   └── <project_id>/
 │       ├── raw_docs/                         # Original BRDs (v1, v2), SRS, 1000p Books
-│       └── git_mirror/                       # Complete bare Git repo (every commit & branch)
+│       └── git_mirror/                       # Git mirror; read_source uses `git show <active commit>:<path>`, never the working tree
+│   └── _frameworks/<framework>/<version>/pages/   # Official-doc snapshots (URL, fetch time, SHA-256) - planned
 │
 ├── database/                                 # PostgreSQL + Vector Store (Plane 2), one partition per project
-│   ├── sources & units                       # Page-level doc units & AST symbol units (parser name/version, page range)
-│   ├── kg_nodes & kg_edges                   # Graphify AST edges (EXTRACTED/INFERRED/HUMAN_VERIFIED)
+│   ├── sources & units                       # Page-level doc units & AST symbol units (parser name/version, page range); XML/phtml/less files too
+│   ├── kg_nodes & kg_edges                   # AST + framework wiring edges: scope (area), properties, provenance (EXTRACTED/INFERRED/AMBIGUOUS/HUMAN_VERIFIED/LSP_CONFIRMED/ORACLE_CONFIRMED)
+│   ├── facts                                 # key (project_id, fact_id): endpoints, models, framework (name, version, evidence span)
 │   ├── trace_links                           # REQ <-> task <-> commit <-> test, with source of link + end hashes
 │   ├── bi_temporal_facts                     # Time-stamped facts (valid_from, valid_until, scope)
 │   ├── events                                # Append-only: commits, BRD versions, test runs, QA results
@@ -107,8 +109,34 @@ universal-knowledge-engine/
     ├── concepts/                             # Book concepts: definitions, full worked solutions, provenance per field
     ├── tasks/                                # Active & completed project tasks linked to commits
     ├── decisions/                            # ADRs (status: proposed / accepted / superseded)
+    ├── customizations/                       # Is project ki framework wiring: overrides, plugins, observers, routes_and_layout, frontend, problems (har row file:line@commit)
     └── lessons/                              # Admitted lessons only (section 8 ke rules ke baad)
+
+knowledge/_frameworks/<framework>/<version>/  # Framework pack, us version ke sab projects me shared (planned)
+    ├── PACK.md · sources/ · standards/ · wiring/ · testing/ · security/
+    └── rules.yaml (human-reviewed) · wiring_spec.yaml · glossary.yaml
 ```
+
+### Framework knowledge flow
+
+1. **Detect:** `src/frameworks/detector.py` manifests/lock files padhta hai (koi LLM nahi) aur `framework` facts likhta hai. *(Built)*
+2. **Pack check:** `_frameworks/<framework>/<version>/` hai to dobara research nahi. *(Built)*
+3. **Research fan-out:** Google ADK `ParallelAgent` me 10 topic researchers (deep-research skill ke instructions) official docs aur coding standards laate hain; har URL ka snapshot SHA-256 ke saath; phir report writer aur pack synthesizer. *(Built; scripted model se test hua, real network par abhi nahi chala)*
+4. **Verify:** har rule ka text stored official page me verbatim ho; `rules.yaml` human approval ke bina active nahi (`framework-approve`). *(Built)*
+5. **Wiring extract:** repo ka framework wiring (Magento 2: di.xml, events, routes, layout, RequireJS, Knockout) deterministic extractors se `kg_edges` aur `customizations/` pages me. *(Built for Magento 2)*
+6. **Query:** `graph(plugins_for | preference_for | observers_for | route_trace | template_chain | mixins_for | wiring)`, phir `read_source` se declaring lines padh kar cite.
+
+### Abhi kya bana hai
+
+| Hissa | Status |
+|---|---|
+| Evidence ledger, grounding gate, snapshot-pinned `read_source`, eval harness | Built |
+| Framework detector, PHP tree-sitter, Magento 2 wiring (db_schema, mview, indexer, widget included), `customizations/` pages | Built, end-to-end test PostgreSQL par pass |
+| `kg_edges` scope/properties, `facts` per-project key, `events/tasks/trace_links/lessons` tables | Built (lifecycle tables khali) |
+| Pack registry, snapshot store, brief generator, verifier, ADK agent, CLI, `scope="framework"` search, MCP server | Built (99 tests pass) |
+| Lesson admission gate (test-confirmed fix hi `lessons/` me jata hai) | Built |
+| Suspect links, "tested" sirf requirement-marked test se, lifecycle tables fill karna | Planned |
+| Conformance Runner (linters + graph rules) | Planned |
 
 Har markdown file ke upar metadata: `id`, `type`, `status` (`draft | verified | stale`), `derived_from` (source path/page + **content hash** + commit), `valid_from`, `superseded_by`. Source ka koi hash badle to file apne aap `stale` ho jati hai.
 

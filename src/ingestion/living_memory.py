@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.config import AppSettings, get_settings
+from src.ingestion.lesson_gate import ADMITTED, CANDIDATE, REJECTED, evaluate_lesson, store_candidate
 from src.ingestion.wiki_compiler import WikiCompiler, _git_commit_wiki
 
 
@@ -82,11 +83,18 @@ def record_lesson(
     root_cause: str,
     fix: str,
     evidence_span: str = "",
+    test_ref: str = "",
+    verified_by_test: bool = False,
     settings: Optional[AppSettings] = None,
 ) -> Dict[str, Any]:
     """
-    Workflow 3 Event 3B: Deterministically record a scoped QA root-cause & fix learning
-    in `lessons/<module>.md` with a confirmation counter.
+    Workflow 3 Event 3B: record a scoped QA root-cause & fix learning in `lessons/<module>.md`
+    with a confirmation counter, but only through the admission gate (see lesson_gate.py):
+
+    * admitted  : fix confirmed by a test that failed before and passed after (`test_ref` + `verified_by_test`)
+                  and a code evidence span -> written to `lessons/`.
+    * candidate : anything weaker -> kept in `.candidates/lessons.jsonl`, never shown to agents.
+    * rejected  : no real root cause -> nothing is written ("no lesson").
     Strictly NEVER modifies `PROJECT_OVERVIEW.md` (Rule 3).
     """
     settings = settings or get_settings()
@@ -96,6 +104,19 @@ def record_lesson(
     compiler.ensure_living_memory_scaffolds()
 
     safe_mod = _slug(module_slug)
+    decision = evaluate_lesson(symptom, root_cause, fix, evidence_span, test_ref, verified_by_test)
+    if decision.status == REJECTED:
+        return {"project_id": project_id, "module": safe_mod, "status": REJECTED, "reasons": decision.reasons, "wiki_file": None}
+    if decision.status == CANDIDATE:
+        stored = store_candidate(
+            wiki_dir, safe_mod,
+            {"symptom": symptom.strip(), "root_cause": root_cause.strip(), "fix": (fix or "").strip(),
+             "evidence": evidence_span, "test_ref": test_ref, "verified_by_test": verified_by_test, "reasons": decision.reasons},
+        )
+        compiler.append_log(f"Lesson for `{safe_mod}` kept as a candidate: {'; '.join(decision.reasons)}")
+        return {"project_id": project_id, "module": safe_mod, "status": CANDIDATE, "reasons": decision.reasons, "wiki_file": None, "candidate_file": stored}
+
+    evidence_span = f"{evidence_span}" + (f" | test: {test_ref}" if test_ref else "")
     rel_path = f"lessons/{safe_mod}.md"
     full_path = wiki_dir / rel_path
     now = _utc_now()
@@ -119,6 +140,7 @@ def record_lesson(
             return {
                 "project_id": project_id,
                 "module": safe_mod,
+                "status": ADMITTED,
                 "wiki_file": rel_path,
                 "confirmation_count": new_count,
                 "wiki_commit": wiki_commit,
@@ -138,6 +160,7 @@ def record_lesson(
         return {
             "project_id": project_id,
             "module": safe_mod,
+            "status": ADMITTED,
             "wiki_file": rel_path,
             "confirmation_count": count,
             "wiki_commit": wiki_commit,
@@ -166,6 +189,7 @@ updated_at: {now}
     return {
         "project_id": project_id,
         "module": safe_mod,
+        "status": ADMITTED,
         "wiki_file": rel_path,
         "confirmation_count": 1,
         "wiki_commit": wiki_commit,

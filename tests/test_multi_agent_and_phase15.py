@@ -170,6 +170,8 @@ def test_workflow3_living_memory_preserves_overview(tmp_path: Path):
         root_cause="Missing idempotency key check",
         fix="Enforce unique idempotency key on refund table",
         evidence_span="src/pay.py:42@abc1234",
+        test_ref="tests/test_refund.py::test_idempotent",
+        verified_by_test=True,
         settings=fake_settings,
     )
     assert l1["confirmation_count"] == 1
@@ -181,6 +183,8 @@ def test_workflow3_living_memory_preserves_overview(tmp_path: Path):
         root_cause="Missing idempotency key check",
         fix="Enforce unique idempotency key on refund table",
         evidence_span="src/pay.py:42@def5678",
+        test_ref="tests/test_refund.py::test_idempotent",
+        verified_by_test=True,
         settings=fake_settings,
     )
     assert l2["confirmation_count"] == 2

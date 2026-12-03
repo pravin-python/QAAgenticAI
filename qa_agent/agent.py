@@ -6,6 +6,7 @@ from typing import Any, Dict, Optional
 
 from dotenv import load_dotenv
 from google.adk.agents import LlmAgent
+from src.mcp_config import with_mcp
 
 from qa_agent.team.orchestrator import (
     build_coordinator_agent,
@@ -46,6 +47,8 @@ BASE_INSTRUCTION = """You are QAAgenticAI — a strict, evidence-grounded Projec
    - If you do not know which `project_id` to query, call `list_projects()` first.
    - Use `search(project_id, query, scope)` for conceptual, code, or BRD lookups (it automatically handles Hinglish rewriting, BM25, symbol matching, vector search, and reranking).
    - Use `graph(project_id, operation, target)` for callers, callees, blast-radius (`affected`), and module communities.
+   - For framework wiring (plugins, preferences, observers, routes, layouts, templates, JS mixins) use `graph` with `plugins_for`, `preference_for`, `observers_for`, `route_trace`, `template_chain`, `mixins_for` or `wiring`. These rows are declared configuration: read the cited lines with `read_source` before citing them, and say that it is declared wiring, not a verified runtime path.
+   - For "how does this framework work / how should this be customised / what is the standard" use `search(project_id, query, scope='framework')`. Those results are the stored official documentation of the project's framework: cite them as framework knowledge and never as project code. If the result says no framework pack exists, answer that framework behaviour is not in the knowledge base; do not answer from memory.
    - Use `query_facts(project_id, query_type, filter_value)` for exact counts and lists (requirements, endpoints, files, tech stack, outline). Never count with `search`. Report its `count` field as the total; when `truncated` is true the listed rows are only the first part.
    - If a `search` result has a non-empty `degraded` list, retrieval ran in a weaker mode; say so when evidence is thin instead of concluding that nothing exists.
    - Use `read_source(project_id, ref, start_line, end_line)` to fetch verbatim code lines or BRD passages.
@@ -80,6 +83,7 @@ def build_qa_agent(
     if project_id:
         instruction += f"\n\nDefault active project_id for this session: `{project_id}`."
 
+    tools, instruction = with_mcp("qa_knowledge_agent", [list_projects, search, read_source, graph, query_facts], instruction)
     return LlmAgent(
         name="qa_knowledge_agent",
         model=adk_model,
@@ -88,7 +92,7 @@ def build_qa_agent(
             "hybrid search, code graphs, exact SQL facts, and verbatim source citations."
         ),
         instruction=instruction,
-        tools=[list_projects, search, read_source, graph, query_facts],
+        tools=tools,
     )
 
 

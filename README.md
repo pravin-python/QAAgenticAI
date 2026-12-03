@@ -1,4 +1,4 @@
-# QAAgenticAI — Tri-Store Knowledge Engine & Google ADK Multi-Agent Team
+# QAAgenticAI Tri-Store Knowledge Engine & Google ADK Multi-Agent Team
 
 **QAAgenticAI** ingests GitHub repositories and BRDs (PDF/DOCX/Markdown) into a research-backed **3-Plane Tri-Store** (**Immutable Raw Store + Partitioned PostgreSQL 17 + 14-Folder Git-Versioned Wiki**) and powers a **Google ADK Multi-Agent Team** (`Coordinator` → fast single Q&A agent OR parallel `BA ‖ Tech Lead ‖ QA Troubleshooter` → `Synthesizer`) with strict per-question **Evidence Ledger** citation verification and programmatic abstention.
 
@@ -9,7 +9,14 @@
 - **3-Plane Tri-Store Knowledge Base:**
   1. **Plane 1 — Raw Store (`data/raw/<project>/` → target `storage/<project>/`):** Immutable Git mirror (`@commit` exact lines) + raw BRD/book files.
   2. **Plane 2 — Single PostgreSQL 17+ DB:** `LIST`-partitioned per `project_id` (`knowledge_units`, reversible `unit_embeddings` side table, `kg_nodes`/`kg_edges`, `outline_nodes`, `requirements`, `facts`, atomic `active_snapshot_id`). Auto-uses `pgvector`, `pg_trgm`, `pgcrypto`, and `pg_textsearch` (with OR-FTS fallback).
-  3. **Plane 3 — Git-Versioned Wiki (`data/wiki/<project>/` → target `knowledge/<project>/`):** Full 14-artifact navigation wiki (`PROJECT_OVERVIEW.md` ≤200 lines, `INDEX.md`, `schema.md`, `log.md`, `sources/`, `outline/`, `architecture/`, `modules/`, `workflows/`, `requirements/`, `concepts/`, `tasks/`, `decisions/`, `lessons/`).
+  3. **Plane 3 — Git-Versioned Wiki (`data/wiki/<project>/` → target `knowledge/<project>/`):** Full 14-artifact navigation wiki (`PROJECT_OVERVIEW.md` ≤200 lines, `INDEX.md`, `schema.md`, `log.md`, `sources/`, `outline/`, `architecture/`, `modules/`, `workflows/`, `requirements/`, `concepts/`, `tasks/`, `decisions/`, `lessons/`) plus **`customizations/`** (framework wiring generated from the graph, every row cited to `file:line@commit`).
+- **Framework-aware ingestion (`src/frameworks/`, `src/ingestion/php_analyzer.py`, `magento_wiring.py`, `magento_frontend.py`):**
+  - **Framework Detector:** reads manifests, lock files and marker files (no LLM) and stores `framework` facts with version, edition, role and evidence span.
+  - **PHP structure with tree-sitter:** fully qualified class names, methods, inheritance, constructor-injected calls.
+  - **Magento 2 wiring extractor:** `di.xml` preferences / plugins / virtual types, `events.xml`, routes, `webapi.xml`, cron, ACL, GraphQL, layout XML, `.phtml`, RequireJS mixins and Knockout templates become `kg_edges` with an area (`scope`), a provenance tag and the declaring line. Queried through `graph(operation=plugins_for | preference_for | observers_for | route_trace | template_chain | mixins_for | wiring)`.
+  - **Framework packs and the `deep-research` skill (`src/skill/deep-research`):** reusable, versioned framework knowledge gathered by parallel research agents (design in [04](docs/architecture/04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md)). The **Framework Knowledge Agent** (`qa_agent/framework_team/`, Google ADK) runs a `ParallelAgent` of ten topic researchers, then a report writer and a pack synthesizer. Pages are fetched only from allowlisted official hosts and stored as snapshots (URL, time, SHA-256); the verifier keeps a rule only if its quote appears verbatim in a stored page; a person must approve each rule. The pack is indexed as a pseudo-project, so `search(project_id, query, scope="framework")` returns citable official-doc passages. Packs are built on demand with `framework-research`; none ships in the repository.
+  - **Lesson admission gate:** `record-lesson` writes to `lessons/` only when a test that failed before and passed after the fix is named (`--test`, `--verified`) with a code evidence span; weaker lessons stay hidden candidates, and lessons with no real root cause are rejected.
+  - **Skills, MCP and plugin:** `src/skill/` (project skills, including `deep-research` used by the agent), `.claude/skills/qa-kb-framework`, `.mcp.json` + `mcp_servers/knowledge_mcp` (read-only knowledge-base MCP server) and `.claude-plugin/plugin.json` bundling them.
 - **Google ADK Multi-Agent Team (`qa_agent/`):**
   - **Fast Path (`--mode single`):** Single grounded `qa_knowledge_agent` using 5 read-only tools (`list_projects`, `search`, `read_source`, `graph`, `query_facts`).
   - **Parallel Team (`--mode team`):** `ParallelAgent([ba_specialist_agent, tech_lead_specialist_agent, qa_troubleshooter_agent])` → `solutions_architect_synthesizer`, all sharing one per-question Evidence Ledger.
@@ -24,6 +31,7 @@
 | [02_DATA_SCHEMA_AND_RETRIEVAL.md](docs/architecture/02_DATA_SCHEMA_AND_RETRIEVAL.md) | PostgreSQL 17 ER diagram & partitioning, Graphify/AST analysis, 5 BRD per-page quality gates, hybrid search + reranker + evidence ledger |
 | [03_IMPLEMENTATION_ROADMAP.md](docs/architecture/03_IMPLEMENTATION_ROADMAP.md) | Phased delivery plan (Phase 1 → Phase 1.5 → Phase 1.6 → Phase 2 → Phase 3) with acceptance gates |
 | [04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md](docs/architecture/04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md) | Framework detection from manifests, reusable framework packs, parallel `deep-research` fan-out, pack verification, and project conformance checks (design) |
+| [06_AGENT_MCP_INTEGRATION.md](docs/architecture/06_AGENT_MCP_INTEGRATION.md) | Connecting external MCP servers to the ADK agents through `agent_mcp.yaml` (allowlisted tools, secrets from `.env`, per-agent scope), and exposing the knowledge base as an MCP server |
 | [05_MAGENTO2_WIRING_EXTRACTOR.md](docs/architecture/05_MAGENTO2_WIRING_EXTRACTOR.md) | Magento 2 wiring problem, research on Graphify and existing tools, graph model, extractors for `di.xml` / events / routes / layout / `.phtml` / RequireJS, validation oracles (design) |
 
 ---
@@ -38,13 +46,15 @@ QAAgenticAI/
 │       ├── raw_docs/                         # Original 1000p Books (PDF), 400p BRDs, SRS
 │       ├── git_mirror/                       # Git repo mirror (exact commit & branch history)
 │       └── artifacts/                        # Extracted images, diagram bounding boxes, formula crops
+│   └── _frameworks/<framework>/<version>/    # Framework pack sources: page snapshots (URL, fetch time, SHA-256)
+│       └── pages/
 │
 ├── database/                                 # ═════ PLANE 2: Canonical Machine Store (PostgreSQL 17+) ═════
 │   ├── migrations/                           # PostgreSQL DDLs & schema versioning
 │   │   ├── 001_source_units.sql              # Page-level doc units & AST symbol spans (hashes)
-│   │   ├── 002_kg_graph.sql                  # Graphify / Tree-sitter AST nodes & edges
-│   │   ├── 003_traceability.sql              # Doorstop-style links: REQ <-> Task <-> Commit <-> Test
-│   │   ├── 004_bitemporal_facts.sql          # Time-stamped facts (valid_from, valid_until)
+│   │   ├── 002_kg_graph.sql                  # Tree-sitter AST + framework wiring nodes & edges (scope = area, properties, provenance incl. ORACLE_CONFIRMED)
+│   │   ├── 003_traceability.sql              # Doorstop-style links: REQ <-> Task <-> Commit <-> Test (tables: events, tasks, trace_links, lessons)
+│   │   ├── 004_bitemporal_facts.sql          # Time-stamped facts, keyed by (project_id, fact_id) (valid_from, valid_until)
 │   │   └── 005_hybrid_index.sql              # pgvector (halfvec) + BM25 + pg_trgm indices
 │   ├── seeds/                                # Initial domain seeds & schema definitions
 │   └── queries/                              # Optimized SQL routines (fast graph walk, suspect link check)
@@ -73,7 +83,11 @@ QAAgenticAI/
 │       ├── concepts/                         # Book concepts: theories, definitions, worked solutions
 │       ├── tasks/                            # Active & completed tasks (linked to commits)
 │       ├── decisions/                        # Architecture Decision Records (ADRs)
+│       ├── customizations/                   # Framework wiring (overrides, plugins, observers, routes, frontend, problems) - cited file:line@commit
 │       └── lessons/                          # Post-testing lessons (bugs, root cause, confirmation counters)
+│   └── _frameworks/<framework>/<version>/    # Framework pack shared by every project on that version (built by `framework-research`, see docs/architecture/04)
+│       ├── PACK.md  sources/  standards/  wiring/  testing/  security/
+│       └── rules.yaml  wiring_spec.yaml  glossary.yaml    # rules.yaml is human-reviewed
 │
 ├── prompts/                                  # ═════ Prompts & Schemas (Zero Python Code) ═════
 │   ├── schemas/                              # Strict JSON/Pydantic output validation contracts
@@ -90,7 +104,8 @@ QAAgenticAI/
 │
 ├── skills/                                   # ═════ Executable Micro-Capabilities ═════
 │   ├── document_analysis/                    # Docling + PageIndex ToC + BRD EARS extractor
-│   ├── code_intelligence/                    # Tree-sitter AST + Graphify community sync
+│   ├── code_intelligence/                    # Tree-sitter AST (+ PHP), framework wiring (Magento 2: di/events/routes/layout/RequireJS/KO) -> kg_edges
+│   ├── framework_knowledge/                  # Framework detector + packs from official docs via the deep-research skill (src/frameworks, src/skill/deep-research)
 │   ├── qa_verification/                      # Citation span verifier, suspect detector, lesson updater
 │   └── teaching_pedagogy/                    # Step-by-step book problem solver
 │
@@ -113,7 +128,7 @@ QAAgenticAI/
 │
 ├── mcp_servers/                              # Model Context Protocol (MCP) implementations
 │   ├── codebase_mcp/                         # Code intelligence MCP server (server.py, tools.json)
-│   └── knowledge_mcp/                        # Wiki & Tri-Store read-only query server (server.py, tools.json)
+│   └── knowledge_mcp/                        # Built: read-only KB MCP server (server.py, tools.json), registered in .mcp.json
 │
 ├── evals/                                    # ═════ Quality Gates & Evaluation ═════
 │   ├── benchmarks/                           # Synthetic benchmark datasets
@@ -128,7 +143,7 @@ QAAgenticAI/
 └── README.md
 ```
 
-> **Note on Current Layout:** The active Phase 1 / 1.5 implementation runs cleanly under `src/`, `qa_agent/`, `data/`, and `tests/` and maps directly into the target structure above (see [00_MASTER_ARCHITECTURE.md §6](docs/architecture/00_MASTER_ARCHITECTURE.md) for the exact 1-to-1 migration map).
+> **Note on Current Layout:** The active Phase 1 / 1.5 implementation runs cleanly under `src/`, `qa_agent/`, `data/`, and `tests/` and maps directly into the target structure above (see [00_MASTER_ARCHITECTURE.md §6](docs/architecture/00_MASTER_ARCHITECTURE.md) for the exact 1-to-1 migration map). Framework-aware code lives in `src/frameworks/` (detector) and `src/ingestion/` (`php_analyzer.py`, `wiring_common.py`, `magento_wiring.py`, `magento_frontend.py`, `customizations.py`); design in [04](docs/architecture/04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md) and [05](docs/architecture/05_MAGENTO2_WIRING_EXTRACTOR.md). Framework packs under `_frameworks/` are built on demand by `framework-research`. External MCP servers for the agents are configured in `agent_mcp.yaml` (code: `src/mcp_config.py`, see [06](docs/architecture/06_AGENT_MCP_INTEGRATION.md)).
 
 ---
 
@@ -185,7 +200,16 @@ python qa_kb.py ask --project ecommerce --mode single --provider gemini "List al
 
 # Workflow 3 Living Memory (deterministic gatekeeper)
 python qa_kb.py record-task --project ecommerce --id TASK-101 --title "Align refund window to 30 days" --reqs REQ-PAY-001
-python qa_kb.py record-lesson --project ecommerce --module payments --symptom "14-day rejection" --root-cause "Hardcoded 14d limit" --fix "Read 30d from config"
+python qa_kb.py record-lesson --project ecommerce --module payments --symptom "14-day rejection" --root-cause "Hardcoded 14d limit in refund handler" --fix "Read 30d from config" --evidence "src/refund.py:42@abc1234" --test "tests/test_refund.py::test_30d" --verified
+
+# Framework knowledge (Framework Knowledge Agent, Google ADK)
+python qa_kb.py framework-detect --repo E:\path	o
+epo
+python qa_kb.py framework-research --framework magento2 --repo E:\path	o
+epo --researcher-model <cheaper-model>
+python qa_kb.py framework-status --framework magento2 --version 2.4
+python qa_kb.py framework-approve magento2 2.4 <rule_id> --by "Your Name"
+python qa_kb.py ask --project ecommerce --mode single "How should a plugin on a final method be handled in Magento?"  # uses scope=framework
 
 # Benchmark Single vs Multi-Agent Team on Golden Questions
 python qa_kb.py eval --project ecommerce --file docs/eval/golden_questions.example.jsonl --with-agent --mode single

@@ -254,9 +254,11 @@ def cmd_record_lesson(
     symptom: str = typer.Option(..., "--symptom", help="Observed QA failure or bug symptom"),
     root_cause: str = typer.Option(..., "--root-cause", help="Verified root cause"),
     fix: str = typer.Option(..., "--fix", help="Verified fix"),
-    evidence: str = typer.Option("", "--evidence", help="Code/test evidence span"),
+    evidence: str = typer.Option("", "--evidence", help="Code evidence span, path:lines@commit"),
+    test: str = typer.Option("", "--test", help="Test that proves the fix (for example tests/test_pay.py::test_refund)"),
+    verified: bool = typer.Option(False, "--verified", help="That test failed before the fix and passes after it"),
 ) -> None:
-    """Workflow 3: Append a scoped root-cause learning to lessons/<module>.md (never modifies PROJECT_OVERVIEW.md)."""
+    """Workflow 3: Record a lesson through the admission gate. Only test-confirmed fixes reach lessons/<module>.md."""
     out = record_lesson(
         project_id=project,
         module_slug=module,
@@ -264,8 +266,10 @@ def cmd_record_lesson(
         root_cause=root_cause,
         fix=fix,
         evidence_span=evidence,
+        test_ref=test,
+        verified_by_test=verified,
     )
-    console.print(Panel(JSON.from_data(out), title=f"Lesson Recorded: {out['module']}"))
+    console.print(Panel(JSON.from_data(out), title=f"Lesson {out['status']}: {out['module']}"))
 
 
 @app.command("record-decision")
@@ -316,6 +320,154 @@ def cmd_eval(
         mode=mode,
     )
     console.print(Panel(JSON.from_data(report), title="Evaluation Report"))
+
+
+# ----------------------------------------------------------------------
+# Framework knowledge (Framework Knowledge Agent, see docs/architecture/04)
+# ----------------------------------------------------------------------
+@app.command("framework-detect")
+def cmd_framework_detect(
+    repo: Path = typer.Option(..., "--repo", "-r", help="Local repository path"),
+) -> None:
+    """Detect the framework(s), versions and evidence in a repository (no LLM)."""
+    from src.frameworks.detector import detect_frameworks
+    from src.frameworks.registry import get_seed, pack_id
+
+    out = []
+    for f in detect_frameworks(repo):
+        d = f.to_dict()
+        d["pack_project_id"] = pack_id(f.framework, f.version)
+        d["seed_available"] = get_seed(f.framework) is not None
+        out.append(d)
+    console.print(Panel(JSON.from_data(out), title="Detected frameworks"))
+
+
+@app.command("framework-brief")
+def cmd_framework_brief(
+    framework: str = typer.Option(..., "--framework", "-f"),
+    version: Optional[str] = typer.Option(None, "--version", "-v"),
+) -> None:
+    """Print the ten research briefs that the Framework Knowledge Agent hands to its parallel researchers."""
+    from qa_agent.framework_team.runner import resolve_fact
+    from src.frameworks.briefs import build_briefs
+    from src.frameworks.registry import get_seed
+
+    seed = get_seed(framework)
+    if seed is None:
+        raise typer.BadParameter(f"No seed list for '{framework}'.")
+    console.print(Panel(JSON.from_data(build_briefs(resolve_fact(framework, version), seed)), title="Research briefs"))
+
+
+@app.command("framework-research")
+def cmd_framework_research(
+    framework: str = typer.Option(..., "--framework", "-f"),
+    version: Optional[str] = typer.Option(None, "--version", "-v", help="Defaults to the version found in --repo"),
+    repo: Optional[Path] = typer.Option(None, "--repo", "-r", help="Repository to detect the version from"),
+    force: bool = typer.Option(False, "--force", help="Research again even if a fresh verified pack exists"),
+    topics: Optional[str] = typer.Option(None, "--topics", help="Comma-separated topic ids (default: all ten)"),
+    provider: Optional[str] = typer.Option(None, "--provider"),
+    researcher_model: Optional[str] = typer.Option(None, "--researcher-model", help="Cheaper model for the parallel researchers"),
+    writer_model: Optional[str] = typer.Option(None, "--writer-model", help="Model for report writer and synthesizer"),
+    skip_embeddings: bool = typer.Option(False, "--skip-embeddings"),
+) -> None:
+    """Run the Google ADK Framework Knowledge Agent: parallel research, report, verified pack, search index."""
+    from qa_agent.framework_team.runner import build_framework_pack
+
+    init_database(get_settings().database_url)
+    result = build_framework_pack(
+        framework,
+        version,
+        repo_dir=repo,
+        force=force,
+        topics=[t.strip() for t in topics.split(",")] if topics else None,
+        provider_name=provider,
+        researcher_model_name=researcher_model,
+        writer_model_name=writer_model,
+        skip_embeddings=skip_embeddings,
+    )
+    console.print(Panel(JSON.from_data(result), title="Framework pack"))
+
+
+@app.command("framework-status")
+def cmd_framework_status(
+    framework: str = typer.Option(..., "--framework", "-f"),
+    version: Optional[str] = typer.Option(None, "--version", "-v"),
+) -> None:
+    """Show a pack's status, verification counts and which rules are approved."""
+    from src.frameworks.pack import load_rules, pack_meta
+    from src.frameworks.registry import pack_dir
+
+    pdir = pack_dir(framework, version)
+    meta = pack_meta(pdir)
+    if meta is None:
+        console.print(f"[yellow]No pack at {pdir}[/yellow]")
+        raise typer.Exit(1)
+    summary = {
+        "pack_dir": str(pdir),
+        "meta": meta,
+        "rules": [{"id": r["id"], "status": r["status"], "verified": r["verified"], "text": r["text"]} for r in load_rules(pdir)],
+    }
+    console.print(Panel(JSON.from_data(summary), title="Framework pack status"))
+
+
+@app.command("framework-snapshot")
+def cmd_framework_snapshot(
+    framework: str = typer.Option(..., "--framework", "-f"),
+    version: Optional[str] = typer.Option(None, "--version", "-v"),
+    url: str = typer.Option(..., "--url", "-u", help="Official page to store (must be on the framework's allowlist)"),
+) -> None:
+    """Store one official page by hand (for example a page the researchers could not reach)."""
+    from src.frameworks.registry import get_seed, pages_dir
+    from src.frameworks.snapshots import SnapshotError, SnapshotStore
+
+    seed = get_seed(framework)
+    if seed is None:
+        raise typer.BadParameter(f"No seed list for '{framework}'.")
+    try:
+        snap, _links = SnapshotStore(pages_dir(framework, version), seed).fetch(url)
+    except SnapshotError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+    console.print(Panel(JSON.from_data(snap.__dict__), title="Page stored"))
+
+
+@app.command("framework-verify")
+def cmd_framework_verify(
+    framework: str = typer.Option(..., "--framework", "-f"),
+    version: Optional[str] = typer.Option(None, "--version", "-v"),
+) -> None:
+    """Re-check every rule's quote against the stored pages. A rule that fails loses its approval."""
+    from src.frameworks.pack import reverify_rules
+    from src.frameworks.registry import get_seed, pack_dir, pages_dir
+    from src.frameworks.snapshots import SnapshotStore
+
+    seed = get_seed(framework)
+    if seed is None:
+        raise typer.BadParameter(f"No seed list for '{framework}'.")
+    report = reverify_rules(pack_dir(framework, version), SnapshotStore(pages_dir(framework, version), seed))
+    console.print(Panel(JSON.from_data({"ok": report.ok, "counts": report.counts, "errors": report.errors}), title="Rule verification"))
+    if not report.ok:
+        raise typer.Exit(1)
+
+
+@app.command("framework-approve")
+def cmd_framework_approve(
+    framework: str = typer.Argument(...),
+    version: str = typer.Argument(...),
+    rule_id: str = typer.Argument(...),
+    by: str = typer.Option(..., "--by", help="Name of the person approving the rule"),
+    reject: bool = typer.Option(False, "--reject", help="Reject instead of approve"),
+) -> None:
+    """A person approves (or rejects) one verified rule. Rules are never active without this."""
+    from src.frameworks.pack import approve_rule, reject_rule
+    from src.frameworks.registry import pack_dir
+
+    try:
+        rule = (reject_rule if reject else approve_rule)(pack_dir(framework, version), rule_id, by)
+    except (KeyError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+    console.print(Panel(JSON.from_data(rule), title=f"Rule {rule['status']}"))
 
 
 def main() -> None:

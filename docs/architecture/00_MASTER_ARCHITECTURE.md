@@ -90,7 +90,11 @@ A standalone local Git repository per project (never polluting the application's
 ├── concepts/             # Cross-module patterns, domain definitions, textbook worked examples
 ├── tasks/                # One file per engineering/QA task (status, REQ link, PR/commit, test result)
 ├── decisions/            # Architecture Decision Records (ADRs) with context & rationale
+├── customizations/       # Framework wiring found in the repo (overrides, plugins, observers, routes, frontend, problems), every row cited file:line@commit
 └── lessons/              # Scoped root-cause & fix learnings from QA failures (with confirmation count)
+
+<DATA_DIR>/knowledge/_frameworks/<framework>/<version>/   # Framework pack shared by all projects on that version (planned, see 04)
+<DATA_DIR>/raw_store/_frameworks/<framework>/<version>/pages/   # Fetched official-doc snapshots (URL, fetch time, SHA-256)
 ```
 
 ---
@@ -124,6 +128,8 @@ derived_from:
 | `requirements/` | Document Analyst + Compiler | Phase 1 (Built) | BRD ingest / QA verification status update |
 | `architecture/` | Code Analyst + Compiler | Phase 1.5 | Repo ingest (APIs, manifests, DB models) |
 | `workflows/` | Code Analyst + Compiler | Phase 1.5 | Repo + BRD cross-link compilation |
+| `customizations/` | Framework wiring extractor + `customizations.py` | Phase 1.6 (Built for Magento 2) | Repo ingest / incremental sync; generated from graph edges only, never hand-edited |
+| `_frameworks/<fw>/<ver>/` | Framework research fan-out (deep-research skill) + human review of `rules.yaml` | Phase 1.6 (Built, on demand) | Framework version change or pack refresh |
 | `concepts/` | Document Analyst + Compiler | Phase 2 | Reference book / glossary ingest |
 | `tasks/` | PM / Coordinator Agent | Phase 2 | Task creation, PR merge, QA run |
 | `decisions/` | Solutions Architect / Humans | Phase 2 | Architecture Decision Record creation |
@@ -210,7 +216,9 @@ QAAgenticAI/
 │       ├── concepts/                         # Book concepts: theories, definitions, worked solutions
 │       ├── tasks/                            # Active & completed tasks (linked to REQ-* & commits)
 │       ├── decisions/                        # Architecture Decision Records (ADRs)
+│       ├── customizations/                   # Framework wiring: overrides, plugins, observers, routes, frontend, problems (cited file:line@commit)
 │       └── lessons/                          # Post-testing lessons (bugs, root cause, confirmation counters)
+│   └── _frameworks/<framework>/<version>/    # Framework pack shared across projects (PACK.md, standards/, wiring/, rules.yaml, wiring_spec.yaml) - planned
 │
 ├── prompts/                                  # ═════ Prompts & Output Schemas (Zero Python Code) ═════
 │   ├── schemas/                              # Strict JSON/Pydantic output validation contracts
@@ -302,9 +310,12 @@ The working Phase 1 / 1.5 codebase currently lives under compact `src/`, `qa_age
 | `storage/<project>/` | `data/raw/<project>/` (configured via `DATA_DIR`) |
 | `knowledge/<project>/` | `data/wiki/<project>/` (configured via `DATA_DIR`) |
 | `database/` | `src/db/` ([schema.py](file:///e:/Django_project/internal/QAAgenticAI/src/db/schema.py), [repository.py](file:///e:/Django_project/internal/QAAgenticAI/src/db/repository.py), [connection.py](file:///e:/Django_project/internal/QAAgenticAI/src/db/connection.py)) |
-| `config/` | `providers.yaml`, `.env`, [src/config.py](file:///e:/Django_project/internal/QAAgenticAI/src/config.py) |
+| `config/` | `providers.yaml`, `agent_mcp.yaml` (external MCP servers for agents, loaded by `src/mcp_config.py`), `.env`, [src/config.py](file:///e:/Django_project/internal/QAAgenticAI/src/config.py) |
 | `agents/` | `qa_agent/` ([agent.py](file:///e:/Django_project/internal/QAAgenticAI/qa_agent/agent.py), [qa_agent/team/](file:///e:/Django_project/internal/QAAgenticAI/qa_agent/team/orchestrator.py)) |
 | `skills/` & `tools/` | `src/ingestion/`, `src/retrieval/`, `src/skill/` |
+| `skills/code_intelligence/` (framework wiring) | `src/ingestion/php_analyzer.py`, `wiring_common.py`, `magento_wiring.py`, `magento_frontend.py`, `customizations.py` |
+| `skills/framework_knowledge/` | `src/frameworks/` (`detector.py`, `registry.py`, `snapshots.py`, `briefs.py`, `pack.py`, `pack_index.py`) and the ADK agent in `qa_agent/framework_team/` |
+| `mcp_servers/knowledge_mcp/` | Built: `mcp_servers/knowledge_mcp/server.py`, registered in `.mcp.json`; plugin manifest `.claude-plugin/plugin.json` |
 | `workflows/` | [src/ingestion/pipeline.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/pipeline.py), [src/ingestion/sync_engine.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/sync_engine.py), [src/ingestion/living_memory.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/living_memory.py) |
 | `evals/` | [src/eval/harness.py](file:///e:/Django_project/internal/QAAgenticAI/src/eval/harness.py), `docs/eval/` |
 | `prompts/`, `mcp_servers/`, `scripts/`, `Dockerfile` | Planned for Phase 2 / 3 |

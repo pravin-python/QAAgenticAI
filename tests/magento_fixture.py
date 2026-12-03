@@ -69,6 +69,30 @@ FILES: Dict[str, str] = {
         + '    <group id="default">\n        <job name="acme_cleanup" instance="Acme\\Catalog\\Cron\\Cleanup" method="execute">\n'
         "            <schedule>0 1 * * *</schedule>\n        </job>\n    </group>\n</config>\n"
     ),
+    "app/code/Acme/Catalog/etc/db_schema.xml": (
+        XML_HEAD.format(root="schema")
+        + '    <table name="acme_item" resource="default" engine="innodb">\n'
+        '        <column xsi:type="int" name="item_id" nullable="false"/>\n'
+        '        <column xsi:type="int" name="product_id" nullable="false"/>\n'
+        '        <constraint xsi:type="foreign" referenceId="ACME_ITEM_PRODUCT" table="acme_item" column="product_id"'
+        ' referenceTable="catalog_product_entity" referenceColumn="entity_id" onDelete="CASCADE"/>\n'
+        "    </table>\n</schema>\n"
+    ),
+    "app/code/Acme/Catalog/etc/mview.xml": (
+        XML_HEAD.format(root="config")
+        + '    <view id="acme_item" class="Acme\\Catalog\\Model\\Indexer\\ItemIndexer" group="indexer">\n'
+        '        <subscriptions>\n            <table name="acme_item" entity_column="item_id"/>\n        </subscriptions>\n    </view>\n</config>\n'
+    ),
+    "app/code/Acme/Catalog/etc/indexer.xml": (
+        XML_HEAD.format(root="config")
+        + '    <indexer id="acme_item" view_id="acme_item" class="Acme\\Catalog\\Model\\Indexer\\ItemIndexer">\n'
+        "        <title>Acme items</title>\n"
+        '        <dependencies>\n            <indexer id="catalog_product_price"/>\n        </dependencies>\n    </indexer>\n</config>\n'
+    ),
+    "app/code/Acme/Catalog/etc/widget.xml": (
+        XML_HEAD.format(root="widgets")
+        + '    <widget id="acme_featured" class="Acme\\Catalog\\Block\\Widget\\Featured">\n        <label>Featured</label>\n    </widget>\n</widgets>\n'
+    ),
     "app/code/Acme/Catalog/etc/acl.xml": (
         XML_HEAD.format(root="config")
         + '    <acl>\n        <resources>\n            <resource id="Magento_Backend::admin">\n'
