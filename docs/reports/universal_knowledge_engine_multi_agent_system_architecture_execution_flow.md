@@ -1,6 +1,6 @@
-# Universal Project & Document Knowledge Engine — Multi-Agent System Architecture & Execution Flow
+# Universal Project & Document Knowledge Engine — Multi-Agent System Architecture & Execution Flow (v3.0)
 
-> **Revision (2026-12-03):** Ye document deep research (`docs/reports/Agent knowledge base improvements.md`) aur latest codebase audit ke hisab se update hua hai. Graphify runtime mein use nahi hota (built-in AST + Tree-sitter + Framework Wiring Extractors use hote hain). Har item par **Built / Partial / Planned (Phase 4)** status clear rakha gaya hai; jahan hamara apna anumaan hai wahan "(anumaan)" likha hai.
+> **Revision (2026-12-04 · v3.0 Senior-Level Hardening):** Ye document deep research (`docs/reports/Agent knowledge base improvements.md`) aur latest codebase (`c0b2aaf`) audit ke hisab se upgrade hua hai. Graphify runtime mein use nahi hota (built-in AST + Tree-sitter + Framework Wiring Extractors use hote hain). Har item par **Built (`c0b2aaf`)** vs **Phase 5 / v3.0 Hardening Target** status clear rakha gaya hai; jahan hamara apna anumaan hai wahan "(anumaan)" likha hai.
 
 ---
 
@@ -45,7 +45,8 @@
 |                                  5. UNIFIED KNOWLEDGE STORAGE                                     |
 |  ┌───────────────────────────────────────────┐ ┌───────────────────────────────────────────────┐  |
 |  │ Markdown Wiki (Git Repo)                  │ │ PostgreSQL (Canonical State & Facts)          │  |
-|  │ Human & agent-readable structured wiki    │ │ Bi-temporal facts, graph edges, trace links   │  |
+|  │ Human & agent-readable structured wiki    │ │ Bi-temporal facts, graph edges, trace links,  │  |
+|  │                                           │ │ persistent checkpoints, confidence/trust cols │  |
 |  └───────────────────────────────────────────┘ └───────────────────────────────────────────────┘  |
 |  ┌───────────────────────────────────────────┐ ┌───────────────────────────────────────────────┐  |
 |  │ pgvector + BM25 (Semantic Search)         │ │ Object Storage                                │  |
@@ -55,8 +56,15 @@
                                                  │
                                                  ▼
 +---------------------------------------------------------------------------------------------------+
-|                 7. AGENT LAYER (start with 1 agent, add more only if measured)                    |
-|      Grounded Answers  •  Source Citations  •  File Paths  •  Page Numbers  •  Commit Hashes      |
+|             6. CRAG RELEVANCE EVALUATOR & <source_data> SANDBOX (v3.0 Hardening Layer)          |
+|  Tiered CAG (<100K) vs Hybrid RAG -> Reranker Score Check -> HyDE Retry OR Hard Abstention        |
+|  Read-Only Input Sandboxing: Wrap all retrieved code comments & PDF spans in <source_data>         |
++---------------------------------------------------------------------------------------------------+
+                                                 │
+                                                 ▼
++---------------------------------------------------------------------------------------------------+
+|      7. AGENT LAYER (Context-Isolated Swarm + Fresh-Context Critic Gate, temperature=0.0)         |
+|  Parallel Specialists -> Evidence Ledger JSON (No Raw History) -> Blind Critic -> Verbatim Spans  |
 +---------------------------------------------------------------------------------------------------+
                                                  │
                                                  ▼
@@ -115,13 +123,22 @@ universal-knowledge-engine/
     ├── tasks/                                # Active & completed project tasks linked to commits
     ├── decisions/                            # ADRs (status: proposed / accepted / superseded)
     ├── customizations/                       # Is project ki framework wiring: overrides, plugins, observers, routes_and_layout, frontend, problems (har row file:line@commit)
-    └── lessons/                              # Admitted lessons only (section 8 ke rules ke baad)
+    └── lessons/                              # Admitted lessons only (v3.0: 2-Confirmation Quarantine Gate ke baad promote)
 
 knowledge/_frameworks/<framework>/<version>/  # Framework pack, us version ke sab projects me shared (built on demand)
     ├── PACK.md · sources/ · standards/ · wiring/ · testing/ · security/
     ├── playbooks/                            # Storefront E2E & Admin/API QA playbooks (`src/frameworks/playbooks.py`, Built Phase 4C)
     └── rules.yaml (human-reviewed) · wiring_spec.yaml · glossary.yaml
 ```
+
+### v3.0 Knowledge Storage & Memory Rules (Built vs. Hardening Upgrades)
+
+| Storage Component | Pehle Kya Hota Tha (`c0b2aaf`) | v3.0 Senior-Level Hardening Upgrade (Phase 5) |
+|---|---|---|
+| **`lessons/<module>.md` & `lesson_gate.py`** | Ek verified fail→pass run par lesson `lessons/` mein admit ho sakta tha (cosine `>= 0.85` dedup ke saath). | **2-Confirmation Rule & Auto-Quarantine:** Naya lesson pehle PostgreSQL mein `candidate` state mein rehta hai; jab tak **2 alag runs** mein confirm (`confirmations >= 2`) na ho, active `lessons/*.md` mein promote nahi hota. Contradiction milne par auto-quarantine ho jata hai. |
+| **PostgreSQL `bi_temporal_facts` & `knowledge_units`** | Active snapshot aur basic provenance/metadata (`trust_tier`) store hota tha. | Har chunk aur fact par **`confidence_score`**, **`trust_tier`** (`raw_authoritative` vs `derived_verified`), aur **`contradiction_count`** enforce honge. |
+| **Multi-Turn QA State & Checkpoints** | `snapshot_archive.py` ingestion snapshots archive karta hai; multi-turn QA session state persistent checkpointed nahi tha. | **Persistent PostgreSQL Checkpointer (`src/db/connection.py`):** Har multi-turn QA debugging / triage session ka state step-by-step PostgreSQL mein save hoga taaki mid-run crash par exact node se resume ho sake. |
+| **Retrieval Cache (`context_router.py`)** | `use_cag=False` default; har query par hybrid search chalta tha. | **Tiered CAG + CRAG:** `<100K` tokens ke single-module scope par pre-cached CAG `tool_result` context use hoga (eval-validated), aur bade multi-repo scopes par CRAG hybrid search chalega. |
 
 ### Framework knowledge flow
 
@@ -202,59 +219,72 @@ Pehle ye farq: jo kaam code kar sakta hai (parse, hash, diff, existence check), 
 
 ---
 
-## 5. End-to-End Agentic Workflow (Step-by-Step)
+## 5. End-to-End Agentic Workflow (Step-by-Step · v3.0 Closed-Loop CRAG + Fresh Critic)
 
 ```text
 [User Query / New Task / Git Commit / QA Failure]
                        │
                        ▼
-┌─────────────────────────────────────────────┐
-│ STEP 1: Coordinator & Router Agent (Serial) │  ──► Intent classify + Project Scope lock + Hinglish sawaal ko
-└──────────────────────┬──────────────────────┘      English mai rewrite (original query bhi search mai rehti hai)
+┌──────────────────────────────────────────────────────────┐
+│ STEP 1: Coordinator & Router + Retrieval Sandboxing      │  ──► Intent classify + Hinglish rewrite +
+│  • Tiered CAG (<100K) vs Hybrid RAG -> CRAG Score Check  │      Low score par HyDE second-pass; still low -> Abstain
+│  • Read-Only Sandboxing: wrap spans in <source_data>     │
+└──────────────────────┬───────────────────────────────────┘
                        │
-        ┌──────────────┼──────────────┐             (STEP 2: PARALLEL FAN-OUT, sirf complex requests pe)
+        ┌──────────────┼──────────────┐             (STEP 2: STRICT CONTEXT-ISOLATED PARALLEL FAN-OUT)
         ▼              ▼              ▼
 ┌──────────────┐ ┌──────────────┐ ┌──────────────┐
-│  BA Agent    │ │  Architect   │ │  Tech Lead   │  ──► Teeno apne domain ka knowledge retrieve karte hain
-│ (BRD & REQs) │ │ (Graph/ADRs) │ │ (Code/Bugs)  │      (search, read_source, graph, query_facts)
+│  BA Agent    │ │  Architect   │ │  Tech Lead   │  ──► Isolated context windows; Synthesizer ko raw history nahi,
+│ (BRD & REQs) │ │ (Graph/ADRs) │ │ (Code/Bugs)  │      sirf Structured Evidence Ledger JSON bhejte hain
 └──────┬───────┘ └──────┬───────┘ └──────┬───────┘
-       └──────────────┼──────────────┘             (FAN-IN SYNTHESIS)
+       └──────────────┼──────────────┘             (FAN-IN: Structured Evidence Ledger JSON -> temperature=0.0)
                       ▼
-┌─────────────────────────────────────────────┐
-│ STEP 3: PM / Troubleshooter / Teacher Agent │  ──► Task plan banata hai / QA test run karta hai /
-│                 (Serial)                    │      ya Book se step-by-step concept samjhata hai
-└──────────────────────┬──────────────────────┘
+┌──────────────────────────────────────────────────────────┐
+│ STEP 3: PM / Troubleshooter / Teacher Agent (Serial)     │  ──► Task plan / QA sandbox test / Book worked steps
+│         (Persistent PostgreSQL Session Checkpoints)      │      Crash par last saved checkpoint se resume
+└──────────────────────┬───────────────────────────────────┘
                        │
                        ▼
-┌─────────────────────────────────────────────┐
-│ STEP 4: Validation & Verifier Gate (Serial) │  ──► Har file path, line, page aur quote raw store se cross-verify;
-│                                             │      final jawab raw source cite karta hai, wiki page nahi
-└──────────────────────┬──────────────────────┘
+┌──────────────────────────────────────────────────────────┐
+│ STEP 4: Fresh-Context Critic Gate (temperature=0.0)      │  ──► Blind to generator reasoning: sirf (Claim + Exact Span)
+│         Citation Verifier + Support Check                │      verify karta hai; final jawab raw span cite karta hai
+└──────────────────────┬───────────────────────────────────┘
                        │
           ┌────────────┴────────────┐
           ▼ (Verified)              ▼ (Failed / Missing Evidence)
 ┌──────────────────────┐  ┌──────────────────────────────────────┐
-│ Grounded Response +  │  │ Retry max 2 times, phir Abstain      │
-│ Exact Citations      │  │ ("No evidence found") jawab          │
+│ Grounded Response +  │  │ Programmatic Abstention Lock         │
+│ Exact Citations      │  │ ("No verified evidence found")       │
 └──────────┬───────────┘  └──────────────────────────────────────┘
            │
            ▼ (If New Fix / New Commit / New Task)
-┌─────────────────────────────────────────────┐
-│ STEP 5: Sync & Impact Worker (Async Loop)   │  ──► tasks/, modules/ incrementally; lessons/ sirf admission
-│                                             │      gate ke baad (purani history safe rakh kar)
-└─────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────┐
+│ STEP 5: Sync & Impact Worker (Async Loop)                │  ──► tasks/, modules/ incrementally; lessons/ sirf
+│         2-Confirmation Quarantine Gate                   │      >= 2 independent confirmations ke baad promote
+└──────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 6. Hallucination Roknay ke Rules (Verifier aur Grounding)
+## 6. Hallucination Roknay ke Rules & Failure Guardrails (v3.0 Verifier, Grounding & Sandboxing)
 
-1. **Citation API se nikle:** Tools Claude `search_result` blocks return karte hain (`source` = `path@commit` ya `document:page`, ek block = ek line/chhoti unit). API khud `cited_text` nikalta hai, to har pointer asli text ko point karta hai. Do limits: ye guarantee support ki nahi hai (sirf pointer ki), aur citations structured outputs ke saath nahi chalte.
-2. **Verifier ke teen tier:** (a) code: cited span exist karta hai aur quote match karta hai; (b) chhota checker model har (claim, cited span) pair ko screen karta hai; (c) LLM judge sirf disputed cases ke liye. Threshold apne labelled sample pe tune karo; "wrong answer" aur "wrong refusal" alag report karo.
-3. **Wiki article ki verification:** pehle deterministic check ki article mai jo function, class, file, flag, config key aaye wo graph mai us commit pe maujood hain; fir sentence-by-sentence check code aur ek-hop dependency context ke against. Ek akeli "kya ye summary sahi hai?" call kamzor hai (research mai F1 0.28 vs 0.73).
-4. **Wiki page retrieval aid hai, citation nahi.** Final jawab raw source span cite karta hai.
-5. **Abstention mechanism:** jab claim citation ya support check fail kare, code jawab ko "No evidence found" mai badal de. Sirf prompt mai permission kaafi nahi: context mai jawab na ho tab bhi models 15-40% sawaalon pe galat jawab dete hain, aur retrieved context unhe kam abstain karata hai.
+1. **Citation API / Evidence Ledger se nikle + Programmatic Abstention Lock:** Tools `search_result` / ledger-tracked blocks return karte hain (`source` = `path:start-end@commit` ya `doc:<source_id> p.start-end`). **v3.0 Hardening:** Core claim ke cited span ya threshold fail hone par output rewrite karne ke bajay hard-coded `"No verified evidence found"` return hota hai (`temperature=0.0` factual Q&A, code analysis aur verification par enforced).
+2. **Fresh-Context Critic Gate (Verifier ke teen tier):** (a) code: cited span exist karta hai aur ledger/quote match karta hai; (b) chhota checker (`support_check.py`: lexical + embedding similarity); (c) **Blind Fresh-Context Critic (`temperature=0.0`)** — generator agent ki reasoning trace hide karke sirf `(Claim + Exact Source Span)` verify karta hai taaki self-confirmation bias zero ho.
+3. **Wiki article ki verification:** pehle deterministic check ki article mai jo function, class, file, flag, config key aaye wo graph mai us commit pe maujood hain (ETF); fir sentence-by-sentence check code aur ek-hop dependency context ke against.
+4. **Wiki page retrieval aid hai, citation nahi.** Final jawab raw source span cite karta hai (`citable: true` only).
+5. **Abstention mechanism:** jab claim citation ya support check fail kare, code jawab ko `"No evidence found"` mai badal de. Sirf prompt mai permission kaafi nahi: context mai jawab na ho tab bhi models 15-40% sawaalon pe galat jawab dete hain.
 6. **Ek jawab, ek snapshot:** purana aur naya version mix nahi hota (`snapshot_id`).
+
+### Failure Modes & v3.0 Guardrails Table
+
+| Failure Mode / Risk | Guardrail & Recovery Rule | Target / Code Module |
+|---|---|---|
+| **Low Retrieval Confidence** | Reranker top-3 score log karein; threshold se neeche ho toh **CRAG HyDE second-pass search** chalayein; phir bhi low rahe toh hallucinate karne ke bajay abstain / clarification maangein. | `src/retrieval/hybrid_search.py`, `context_router.py` |
+| **Untrusted Repo Prompt Injection** | Ingested code comments, READMEs, PDF spans, aur MCP snippets ko hamesha read-only **`<source_data>` untrusted delimiters** mein wrap karein; `secrets_gate.py` credentials block karta hai. | `src/retrieval/tools.py`, `src/mcp_config.py`, `secrets_gate.py` |
+| **Mid-Run Crash / Session Loss** | Multi-turn QA triage / LangGraph sessions **persistent PostgreSQL checkpoints** se exact node par resume hon + atomic **`snapshot_archive.py`** rollback se active KB kabhi corrupt na ho. | `src/db/connection.py`, `src/db/snapshot_archive.py` |
+| **Fake Citations / Misinterpretation** | **Programmatic Abstention Lock** + **Fresh-Context Critic Gate** (`temperature=0.0`, blind to generator reasoning) + `STRICT_GROUNDING` / `STRICT_SUPPORT`. | `citation_verifier.py`, `support_check.py`, `grounding.py` |
+| **Context Rot / Token Bloat** | `PROJECT_OVERVIEW.md` cap (`<=200` lines) + **Strict Sub-Agent Context Isolation** (Specialists Synthesizer ko raw history nahi, sirf **Evidence Ledger JSON** dete hain). | `qa_agent/team/orchestrator.py`, `specialists.py` |
+| **Flaky Tests / Memory Poisoning** | **2-Confirmation Promotion Rule** (`candidate` in Postgres → `>= 2` runs confirm par active `lessons/<module>.md`; contradiction par auto-quarantine). | `lesson_gate.py`, `triage_loop.py`, `schema.py` |
 
 ---
 
@@ -262,7 +292,7 @@ Pehle ye farq: jo kaam code kar sakta hai (parse, hash, diff, existence check), 
 
 Koi agent direct database ya raw folder dump nahi padhta. Sab ek **Knowledge Retrieval Engine (4 read-only tools)** se data lete hain. Tools ki sankhya 4 hi rahe: routing `search` ke andar hoti hai, kyunki agents alag semantic tool ko bahut kam use karte hain.
 
-1. **`search(query, scope)`:** Vector + BM25 (OR semantics) + symbol trigram parallel, reciprocal rank fusion, fir cross-encoder reranking (top 50). Per-project partition ke andar. Results `search_result` blocks. *(Phase 4B Built inside `search()`, tool count 4 hi rakh kar: `source_ids`/`frameworks` filters, single-hit `expand_parent`, optional eval-gated `use_hyde` vector query, `use_cag` `<100K` `tool_result` preload, aur optional `expand_graph` auto 1-hop graph + cross-repo + lessons bundle.)*
+1. **`search(query, scope)`:** Tiered CAG + CRAG routing (`context_router.py` `<100K` tokens single-module preload as `tool_result` spans, ya `hybrid_search.py` Vector + BM25 OR + symbol trigram + RRF + Cross-Encoder Reranker). **v3.0 CRAG Loop:** reranker top-3 score threshold se kam ho toh HyDE query rewrite se second pass chalta hai, aur saare returned spans `<source_data>` delimiters mein wrap hote hain. *(Phase 4B Built inside `search()`: `source_ids`/`frameworks` filters, `expand_parent`, `use_hyde`, `use_cag`, `expand_graph`.)*
 2. **`read_source(source_id, start, end)`:** Raw store se exact lines (`commit:path:line`) ya exact pages (`page_start–page_end`).
 3. **`graph(symbol, relation_type, depth)`:** Callers, callees, impacted files aur `REQ-*` trace links, har edge pe tag (`EXTRACTED / INFERRED / HUMAN_VERIFIED`).
 4. **`query_facts(structured_filter)`:** Counting aur listing wale sawaal ("kitne tasks pending", "kaunsi requirements failed") seedha SQL se.
@@ -280,7 +310,8 @@ Har SDLC aur QA event ek **append-only event** hai, aur status sirf saboot se aa
 | Task create | `planned` | `tasks/TASK-<id>.md`, requirement se link (task banate waqt chuna hua) |
 | PR merge | `implemented` | Sync Worker changed functions aur unke callers ka hash check karta hai; sirf impacted `modules/*.md` stale; Compiler → Verifier se rebuild |
 | Test pass (requirement-marked) | `tested` | Test evidence requirement aur module pe jud jata hai |
-| Test fail | `failed` | Lesson **candidate** event (seedha lesson nahi) |
+| Test fail | `failed` | Lesson **`candidate`** event PostgreSQL mein (seedha active `lessons/` mein nahi) |
+| Fix + 2nd independent pass (**v3.0**) | `admitted` | **2-Confirmation Quarantine Gate:** Jab tak `confirmations >= 2` runs na hon, active `lessons/<module>.md` mein promote nahi hota; contradiction par auto-quarantine |
 | Naya BRD version | `changed` | Badli requirements ke purane links band; naye `not_verified` |
 
 **Status ke niyam:**
@@ -288,14 +319,15 @@ Har SDLC aur QA event ek **append-only event** hai, aur status sirf saboot se aa
 * Link ka type uske source se aata hai (merged PR, passing test), kisi model ke shabdon se nahi.
 * Purana fact kabhi delete nahi hota, usko closing date milti hai.
 
-**Lessons admission rules** (kismat se hui failure se bana lesson agle session ko 11.6% baar galat raaste le gaya, jabki waise 0.4%):
+**Lessons admission rules (v3.0 2-Confirmation Quarantine Gate)** (kismat se hui failure se bana lesson agle session ko 11.6% baar galat raaste le gaya, jabki waise 0.4%):
 1. Lessons safal fix aur passing run se bhi bante hain, sirf failure se nahi; "no lesson" ek valid outcome hai.
-2. Har lesson ek chhota record: `id`, source events, root cause ka evidence, scope, aur confirm/contradict counters.
-3. Merge aur update deterministic code se. Poora LLM rewrite nahi: ek rewrite mai playbook 18,282 se 122 tokens ho gaya aur accuracy baseline se neeche gayi.
-4. Consolidation job reviewable diff propose karta hai, in-place edit nahi.
-5. Lessons module ke hisab se tab dikhte hain jab agent usi module ko chhue; overview mai nahi.
-6. Raw events wiki ke saath search ho sakte rahein: distilled memory mai evidence kho jata hai.
-7. Flaky test lesson loop ko galat lessons dega, isliye flaky tests alag mark hon.
+2. **2-Confirmation Promotion Rule & Auto-Quarantine (v3.0 Phase 5):** Koi bhi naya QA lesson seedha active `lessons/<module>.md` mein nahi jaata — pehle PostgreSQL mein `candidate` state mein rehta hai, aur jab tak kam se kam **2 alag runs** mein confirm (`confirmations >= 2`) na ho jaye, promote nahi hota. Contradiction milne par auto-quarantine (`status = 'quarantined'`) ho jata hai.
+3. Har lesson ek chhota record: `id`, source events, root cause ka evidence, scope, `confidence_score`, `trust_tier`, aur confirm/contradict counters.
+4. Merge aur update deterministic code se (`cosine >= 0.85` dedup). Poora LLM rewrite nahi: ek rewrite mai playbook 18,282 se 122 tokens ho gaya aur accuracy baseline se neeche gayi.
+5. Consolidation job reviewable diff propose karta hai, in-place edit nahi.
+6. Lessons module ke hisab se tab dikhte hain jab agent usi module ko chhue; overview mai nahi.
+7. Raw events wiki ke saath search ho sakte rahein: distilled memory mai evidence kho jata hai.
+8. Flaky test lesson loop ko galat lessons dega, isliye flaky tests alag mark aur quarantine hon.
 
 ---
 
@@ -404,8 +436,13 @@ Phase 4A/4B/4C code mein implement ho chuke hain aur sections 6, 7, 8, 11, 12 ke
 
 1. **4-Tool Interface intact (Sec 7):** `source_ids`, `frameworks`, `expand_parent`, `use_hyde`, `use_cag`, aur `expand_graph` sab `search()` ke andar hain — naye retrieval tools nahi banaye gaye.
 2. **CAG & HyDE anti-hallucination (Sec 6 & 12):** `context_router.py` CAG preload kabhi system prompt mein dump nahi karta — sirf citable `tool_result` blocks (`path:line@commit`) deta hai aur Evidence Ledger mein register karta hai. HyDE snippet sirf vector branch mein chalta hai, kabhi citable evidence nahi banta.
-3. **Live Playwright Runner "Rule of Two" (Sec 8 & 12):** `playwright_runner.py` sirf allowlisted staging/localhost `QA_BASE_URL` chalata hai (`ExecutionSafetyError` on non-allowlisted hosts). `triage_loop.py` strictly read-only hai; failure sirf `candidate` event banata hai, aur `admit_verified_fix()` flaky runs ko reject karke sirf **failed-before → passed-after** re-run par hi `lesson_gate.py` + deterministic cosine dedup (`>= 0.85`) ke through `lessons/` mein admit karta hai.
-4. **Eval Gate (Sec 11):** `use_hyde`, `use_cag`, aur `expand_graph` default `False` hain jab tak Phase 5 ke golden suites (`>= 95%`) par measurable gain prove na ho.
+3. **Live Playwright Runner "Rule of Two" (Sec 8 & 12):** `playwright_runner.py` sirf allowlisted staging/localhost `QA_BASE_URL` chalata hai (`ExecutionSafetyError` on non-allowlisted hosts). `triage_loop.py` strictly read-only hai; failure sirf `candidate` event banata hai, aur `admit_verified_fix()` flaky runs ko reject karke **failed-before → passed-after** re-run par `lesson_gate.py` + deterministic cosine dedup (`>= 0.85`) chalata hai (**Phase 5 v3.0** ise **2-Confirmation Quarantine Gate** tak tighten karega: `confirmations >= 2` ke bina active `lessons/*.md` promotion nahi).
+4. **Eval Gate (Sec 11):** `use_hyde`, `use_cag`, aur `expand_graph` default `False` hain jab tak Phase 5 ke golden suites (`>= 95%` citation accuracy, `0%` fabricated citation pass rate, `10/10` unanswerable abstention) par measurable gain prove na ho.
+5. **Phase 5 Senior-Level Hardening Execution Checklist (4 Production Steps):**
+   - *Step 1 (`support_check.py`, `tools.py`, `providers/llm.py`):* Factual Q&A, code analysis, aur verification calls par `temperature=0.0` lock + hard abstention fallback + Fresh-Context Critic Gate; `docs/eval/golden_questions.example.jsonl` mein 10 unanswerable questions par `10/10` `"No evidence found"`.
+   - *Step 2 (`hybrid_search.py`):* Reranker scores log + CRAG low-confidence HyDE second-pass; Hinglish/vague queries par `test_retrieval_grounding.py` recall lift.
+   - *Step 3 (`src/db/connection.py`, `snapshot_archive.py`):* Persistent PostgreSQL checkpointing + rollback; mid-run interrupt ke baad last saved checkpoint se clean resume.
+   - *Step 4 (`tests/test_hardening.py`, `src/eval/harness.py`):* Dummy file fake-rule injection + broken line citations + `<source_data>` sandboxing eval → citation accuracy `>= 95%`, fabricated citation pass rate `0%`.
 
 ---
 
@@ -413,6 +450,6 @@ Phase 4A/4B/4C code mein implement ho chuke hain aur sections 6, 7, 8, 11, 12 ke
 
 | Goal / Problem | Exact Built Solution (Codebase) | Phase 5 Final Hardening |
 |---|---|---|
-| **1. Agent kabhi hallucinate na kare** (fake file/line/page ya unsupported claim) | • Per-question **Evidence Ledger** (`evidence.py`) + **Citation Verifier** (`citation_verifier.py`) + 1 retry → automatic abstention (`grounding.py`)<br>• **Per-Claim Support Check** (`support_check.py`) har claim ko cited span se match karta hai<br>• `read_source` pinned `git show <commit>:<path>` padhta hai (zero version mixing)<br>• `PROJECT_OVERVIEW.md` facts-only (`safe_inline`); CAG sirf `tool_result` spans mein; HyDE non-citable | Har framework ke liye 20–30 golden questions + CI `>= 95%` accuracy gate |
-| **2. Agentic QA testing ke waqt agent ko proper data milta rahe** | • **18 frameworks detected** + deep wiring extractors (Magento 2, Shopify, Shopware 6, WordPress/WooCommerce, Laravel/Symfony, Django/FastAPI, React/Next/Express/Nest/Angular)<br>• **Cross-Repo `api_contract_link`** (`cross_repo.py`, `link-repos`) Frontend `fetch()` ko Backend endpoint se jodta hai<br>• **Atomic `brd_table` units** + `expand_parent` + `source_ids`/`frameworks` toggles + `expand_graph=True` (1-hop wiring + cross-repo + lessons ek hi call mein)<br>• Pre-built E-Commerce QA Playbooks (`playbooks.py`: `storefront_e2e`, `admin_api`) + `playwright_runner.py` failure bundle (`junit`, `console`, `4xx/5xx`, `DOM`, `failure.png`) | • **Playwright Vision triage** (`failure.png` UI defects jab HTTP 500 na ho)<br>• SQL area composite index + explicit `area_ambiguity: true` flag (`frontend` vs `adminhtml`)<br>• Scanned PDF OCR/VLM fallback + Gate #6 (bookmarks check)<br>• JS/TS Tree-sitter pass |
-| **3. KB hamesha accurately aur safely update hoti rahe** | • **GitHub Webhook + Sync Engine** (`sync_engine.py`, `serve-webhook`): `body_sha256` & `callers_sha256` diff se sirf impacted `modules/*.md` rebuild hote hain; Doorstop suspect links flag hote hain (`lifecycle.py`)<br>• **Atomic Snapshot Cut-Over:** `active_snapshot_id` tabhi flip hota hai jab validation gates pass hon (zero broken live state)<br>• **Closed-Loop QA Upgrade:** `run-qa` → `test_runs` + `test_feedback.py` (`REQ` failed/verified, `task` blocked/verified) → `triage_loop.py` → fix ke baad passing re-run par hi `admit_verified_fix()` + `lesson_gate.py` + **cosine `>= 0.85` dedup** se `lessons/<module>.md` update hota hai (`PROJECT_OVERVIEW.md` kabhi bloat nahi hota) | Production PostgreSQL 17 (`pg_textsearch` + `pgvector >= 0.8.4` HNSW) smoke test + Magento 2.4 `framework-approve` + real client pilot |
+| **1. Agent kabhi hallucinate na kare** (fake file/line/page ya unsupported claim) | • Per-question **Evidence Ledger** (`evidence.py`) + **Citation Verifier** (`citation_verifier.py`) + 1 retry → automatic abstention (`grounding.py`)<br>• **Per-Claim Support Check** (`support_check.py`) har claim ko cited span se match karta hai<br>• `read_source` pinned `git show <commit>:<path>` padhta hai (zero version mixing)<br>• `PROJECT_OVERVIEW.md` facts-only (`safe_inline`); CAG sirf `tool_result` spans mein; HyDE non-citable | • **Programmatic Abstention Lock + `temperature=0.0`** (10/10 unanswerable abstention)<br>• **Fresh-Context Critic Gate** (blind to generator reasoning)<br>• **`<source_data>` sandboxing** + poisoned-source eval (`>= 95%` citation accuracy, `0%` fabricated) |
+| **2. Agentic QA testing ke waqt agent ko proper data milta rahe** | • **18 frameworks detected** + deep wiring extractors (Magento 2, Shopify, Shopware 6, WordPress/WooCommerce, Laravel/Symfony, Django/FastAPI, React/Next/Express/Nest/Angular)<br>• **Cross-Repo `api_contract_link`** (`cross_repo.py`, `link-repos`) Frontend `fetch()` ko Backend endpoint se jodta hai<br>• **Atomic `brd_table` units** + `expand_parent` + `source_ids`/`frameworks` toggles + `expand_graph=True` (1-hop wiring + cross-repo + lessons ek hi call mein)<br>• Pre-built E-Commerce QA Playbooks (`playbooks.py`: `storefront_e2e`, `admin_api`) + `playwright_runner.py` failure bundle (`junit`, `console`, `4xx/5xx`, `DOM`, `failure.png`) | • **CRAG low-confidence HyDE loop** + **Tiered CAG `<100K`** + **Sub-Agent Context Isolation** (Evidence Ledger JSON only)<br>• **Playwright Vision triage** (`failure.png` UI defects jab HTTP 500 na ho)<br>• SQL area composite index + `area_ambiguity: true` flag (`frontend` vs `adminhtml`)<br>• Scanned PDF OCR/VLM fallback + Gate #6 + JS/TS Tree-sitter pass |
+| **3. KB hamesha accurately aur safely update hoti rahe** | • **GitHub Webhook + Sync Engine** (`sync_engine.py`, `serve-webhook`): `body_sha256` & `callers_sha256` diff se sirf impacted `modules/*.md` rebuild hote hain; Doorstop suspect links flag hote hain (`lifecycle.py`)<br>• **Atomic Snapshot Cut-Over:** `active_snapshot_id` tabhi flip hota hai jab validation gates pass hon (zero broken live state)<br>• **Closed-Loop QA Upgrade:** `run-qa` → `test_runs` + `test_feedback.py` (`REQ` failed/verified, `task` blocked/verified) → `triage_loop.py` → fix ke baad passing re-run par hi `admit_verified_fix()` + `lesson_gate.py` + **cosine `>= 0.85` dedup** se `lessons/<module>.md` update hota hai (`PROJECT_OVERVIEW.md` kabhi bloat nahi hota) | • **2-Confirmation Quarantine Gate** (`confirmations >= 2` to promote `candidate` → active `lessons/<module>.md`; contradiction par auto-quarantine)<br>• **Persistent PostgreSQL Checkpointing** + `snapshot_archive.py` rollback<br>• Production PostgreSQL 17 (`pg_textsearch` + `pgvector >= 0.8.4` HNSW) smoke test + Magento 2.4 `framework-approve` + client pilot |

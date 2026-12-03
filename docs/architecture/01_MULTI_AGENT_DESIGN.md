@@ -1,6 +1,7 @@
-# QAAgenticAI — 10-Agent Team & Google ADK Workflow Specification
+# QAAgenticAI — 10-Agent Team & Google ADK Workflow Specification (v3.0)
 
-> **Design Principle:** Use **deterministic zero-LLM Python engines** wherever static parsing, hashing, graph math, or verification suffices; reserve **LLM agents (Google ADK)** for synthesis, reasoning, multi-source correlation, and interactive problem-solving.
+> **Design Principle:** Use **deterministic zero-LLM Python engines** wherever static parsing, hashing, graph math, or verification suffices; reserve **LLM agents (Google ADK)** for synthesis, reasoning, multi-source correlation, and interactive problem-solving.  
+> **v3.0 Hardening Contract:** Factual Q&A, code analysis, and critic verification enforce `temperature=0.0`, `<source_data>` read-only sandboxing, CRAG low-confidence retry, strict sub-agent context isolation (Evidence Ledger JSON only), and a Fresh-Context Critic Gate.
 
 ---
 
@@ -40,6 +41,11 @@ The system is organized into two distinct groups:
 >
 > **Write boundary:** Group B agents read through the tools and never write to the wiki or database directly. Where a row above says an agent "records" something (tasks, decisions, lessons), it emits a proposal event that the deterministic pipeline admits or rejects.
 >
+> **v3.0 Context Isolation & Input Sandboxing (Phase 5 Hardening Target):**
+> - **Read-Only `<source_data>` Sandboxing:** All retrieved repo code, comments, PDF text, and MCP snippets are wrapped in `<source_data>` untrusted delimiters before entering any agent prompt.
+> - **Strict Sub-Agent Context Isolation:** Each parallel specialist (`ba_specialist_agent`, `tech_lead_specialist_agent`, `qa_troubleshooter_agent`) searches inside its own isolated context window and passes ONLY a structured **Evidence Ledger JSON** (`claims`, `exact_spans`, `tool_queries`) to `solutions_architect_synthesizer` — never raw chat history or verbose search dumps.
+> - **Persistent PostgreSQL Checkpointing:** Multi-turn QA triage and debugging sessions persist step-by-step state in PostgreSQL so mid-run crashes resume cleanly from the last saved node without corrupting state.
+>
 > **Dedicated Agent Skills (`src/skill_loader.py` + `src/skill/`):** Every Google ADK agent loads its role instructions from a version-controlled `SKILL.md` (single source of truth shared with `.claude-plugin/plugin.json`):
 > - `qa_knowledge_agent` → `src/skill/qa-knowledge/SKILL.md`
 > - `qa_coordinator_agent` → `src/skill/qa-coordinator/SKILL.md`
@@ -77,26 +83,32 @@ flowchart TD
 
 ---
 
-### Workflow 2: Query & Problem-Solving Flow (Google ADK)
+### Workflow 2: Query & Problem-Solving Flow (v3.0 Closed-Loop CRAG + Fresh-Context Critic)
 
 ```mermaid
 flowchart TD
-    U["User / Developer / QA Query<br/>(English or Hinglish)"] --> C["Agent 7: Project Coordinator<br/>Reads PROJECT_OVERVIEW.md + Intent Classification"]
-    C -->|"Simple Fact / Lookup<br/>(Fast Path - Phase 1)"| FAST["Single Grounded ADK LlmAgent<br/>5 Read-Only Tools"]
-    C -->|"Complex Design / Audit / Debug<br/>(Parallel Fan-Out - Phase 2)"| PAR["Google ADK ParallelAgent"]
-    subgraph PAR["Parallel Specialist Evidence Gathering"]
+    U["User / Developer / QA Query<br/>(English or Hinglish)"] --> C["Agent 7: Project Coordinator<br/>Reads PROJECT_OVERVIEW.md + Intent Classification<br/>(Tiered CAG &lt;100K vs CRAG Hybrid Search)"]
+    C -->|"Simple Fact / Lookup<br/>(Fast Path - Phase 1)"| FAST["Single Grounded ADK LlmAgent<br/>Read-Only Tools + &lt;source_data&gt; Sandbox<br/>(temperature=0.0)"]
+    C -->|"Complex Design / Audit / Debug<br/>(Parallel Fan-Out - Phase 2+)"| PAR["Google ADK ParallelAgent<br/>(Strict Context Isolation)"]
+    subgraph PAR["Parallel Specialist Evidence Gathering (Isolated Context Windows)"]
         BA["Agent 8: BA Agent<br/>BRD Rules & REQ-*"]
         TL["Agent 9: Tech Lead Agent<br/>Graph Blast Radius & APIs"]
         QA["Agent 10: Troubleshooter Agent<br/>Past Lessons & Edge Cases"]
     end
-    PAR --> SYN["Solutions Architect Synthesis<br/>Unified Plan + Exact Raw Spans"]
-    FAST --> VER{"Deterministic Citation Verifier<br/>every citation must be in the evidence ledger"}
-    SYN --> VER
-    VER -->|"All citations retrieved"| OUT["Grounded Response +<br/>Verbatim Citations"]
-    VER -->|"Invalid / missing citations"| RETRY["One retry with the list<br/>of rejected citations"]
-    RETRY --> VER2{"Verifier again"}
+    FAST --> CRAG{"CRAG Relevance Evaluator<br/>Top-3 Reranker Score >= Threshold?"}
+    PAR --> CRAG
+    CRAG -->|"Low Score (Pass 1)"| HYDE["HyDE Query Rewrite +<br/>Second Retrieval Pass"]
+    HYDE --> CRAG2{"Score >= Threshold?"}
+    CRAG2 -->|"Still Weak"| ABS0["Hard Abstention:<br/>No verified evidence found"]
+    CRAG -->|"Pass"| LEDGER["Structured Evidence Ledger JSON<br/>(No Raw Chat History)"]
+    CRAG2 -->|"Pass"| LEDGER
+    LEDGER --> SYN["Solutions Architect Synthesis<br/>Unified Plan + Exact Raw Spans<br/>(temperature=0.0)"]
+    SYN --> VER{"Agent 5: Fresh-Context Critic Gate<br/>(temperature=0.0, Blind to Generator Reasoning)<br/>Claim + Exact Span + Evidence Ledger"}
+    VER -->|"All citations & support verified"| OUT["Grounded Response +<br/>Verbatim Citations"]
+    VER -->|"Invalid / unsupported core claims"| RETRY["Controlled Retry (max 1) OR<br/>Programmatic Abstention Lock"]
+    RETRY --> VER2{"Critic Gate again"}
     VER2 -->|"Pass"| OUT
-    VER2 -->|"Fail"| ABS["Answer replaced by:<br/>No evidence found in the knowledge base<br/>+ what was searched"]
+    VER2 -->|"Fail"| ABS["Programmatic Abstention Lock:<br/>No verified evidence found<br/>+ what was searched"]
 ```
 
 ---
@@ -138,12 +150,13 @@ flowchart TD
     ART --> FB["test_feedback.py<br/>REQ -> failed · Task -> blocked · Hidden Candidate Lesson"]
     ART --> TRI["triage_loop.py (Read-Only)<br/>Correlate failing URLs -> facts / kg_edges / cross_repo_edges"]
     TRI --> FIX["Developer / Agent Fix + Re-Run"]
-    FIX -->|"PASS (0 failures, not flaky)"| GATE["admit_verified_fix() -> lesson_gate.py<br/>Cosine >= 0.85 Dedup -> lessons/<module>.md"]
+    FIX -->|"PASS (0 failures, not flaky)"| GATE["admit_verified_fix() -> lesson_gate.py<br/>Cosine >= 0.85 Dedup<br/>v3.0 Target: 2-Confirmation Gate -> lessons/<module>.md<br/>(Auto-Quarantine on Contradiction)"]
 ```
 
 **How this guarantees zero hallucination & fresh KB data during QA:**
 1. **Rich Grounded QA Data:** Agents query one unified `search()` tool supporting `source_ids`/`frameworks` toggles, atomic `brd_table` units, `expand_parent`, optional HyDE (vector-only, never citable), optional CAG `<100K` (`tool_result` spans in ledger), and `expand_graph=True` (1-hop wiring + cross-repo links + admitted module lessons).
-2. **Zero Silent Memory Poisoning:** Failing tests NEVER write straight into `lessons/` or `PROJECT_OVERVIEW.md`; flaky runs are rejected by `admit_verified_fix()`, and semantically duplicate root causes (`cosine >= 0.85`) increment `confirmation_count` deterministically.
+2. **Zero Silent Memory Poisoning (2-Confirmation Promotion Rule):** Failing tests NEVER write straight into `lessons/` or `PROJECT_OVERVIEW.md`; flaky runs are rejected by `admit_verified_fix()`, and semantically duplicate root causes (`cosine >= 0.85`) increment `confirmation_count` deterministically. Under **v3.0 Hardening (Phase 5)**, a new QA lesson stays in PostgreSQL `lessons` (`status='candidate'`) until confirmed across **at least 2 independent runs** (`confirmations >= 2`) before promotion to active `lessons/<module>.md`, and any contradicting run triggers **auto-quarantine**.
+3. **Crash-Safe Multi-Turn Checkpointing (v3.0 Target):** Multi-turn QA triage and debugging sessions persist step-by-step state in PostgreSQL checkpoints alongside `snapshot_archive.py` rollback so mid-run interrupts resume cleanly.
 
 ---
 
@@ -155,8 +168,8 @@ flowchart TD
 | **Repo & Document Parsing** | Parallel | Agent 2 (Doc Analyst) ‖ Agent 3 (Code Analyst) | Both depend on Agent 1; fully independent of each other. |
 | **Wiki Compilation** | Sequential | Agent 4 (Knowledge Compiler) | Depends on both Agent 2 & Agent 3 so BRD `REQ-*` and code communities can be cross-linked. |
 | **Verification & Publish** | Sequential | Agent 5 (Verifier) → Agent 6 (Sync) | Depends on Agent 4; no snapshot flips `ready` before verification gates complete. |
-| **Simple Q&A Lookup** | Sequential (Fast Path) | Grounded ADK Q&A Agent → Citation Verifier | Single LLM loop using 5 read-only tools for low latency & token cost. |
-| **Complex Design / Audit** | Parallel Fan-Out → Merge | Coordinator → `[BA ‖ Tech Lead ‖ Troubleshooter]` → Architect → Verifier | Specialists gather raw evidence concurrently; Architect merges only verified spans. |
+| **Simple Q&A Lookup** | Sequential (Fast Path) | Grounded ADK Q&A Agent → Fresh-Context Critic Gate | Single LLM loop (`temperature=0.0` target) using 5 read-only tools + `<source_data>` sandboxing for low latency & token cost. |
+| **Complex Design / Audit** | Parallel Fan-Out → Merge | Coordinator → `[BA ‖ Tech Lead ‖ Troubleshooter]` → Architect → Fresh-Context Critic | Specialists gather raw evidence in isolated contexts and emit only Structured Evidence Ledger JSON (no raw history); Architect merges verified spans; blind critic checks `(Claim + Span)` at `temperature=0.0`. |
 | **1000-Page Book Teaching** | Sequential | Agent 10 (Teacher mode) | `outline/` ToC → `read_source` exact pages → `concepts/` worked examples → step-by-step explanation. |
 
 ---
@@ -166,7 +179,7 @@ flowchart TD
 Group B agents NEVER directly write to PostgreSQL or read arbitrary unindexed files. They interact strictly through 5 scoped, read-only tools ([src/retrieval/tools.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/tools.py)):
 
 1. **`list_projects()`** — Lists ingested projects, active snapshot IDs, and source counts.
-2. **`search(project_id, query, scope="all", top_k=8, merge_siblings=False)`** — Hybrid retrieval (BM25 or OR-FTS + `pg_trgm` + vector, RRF, cross-encoder reranker, Hinglish rewrite kept beside the original query). `scope` ∈ `all | code | brd | wiki`. Each result carries a ready `citation` and a `citable` flag; the response carries `engines` and `degraded` so weaker modes are visible.
+2. **`search(project_id, query, scope="all", top_k=8, merge_siblings=False, ...)`** — Hybrid retrieval (BM25 or OR-FTS + `pg_trgm` + vector, RRF, cross-encoder reranker, Hinglish rewrite kept beside the original query). `scope` ∈ `all | code | brd | book | wiki | framework`. Each result carries a ready `citation`, a `citable` flag, and (v3.0 target) reranker confidence score + `<source_data>` sandboxing; the response carries `engines` and `degraded` so weaker modes are visible. Under v3.0 CRAG, low top-3 reranker scores trigger a HyDE second pass before returning or abstaining.
 3. **`read_source(project_id, ref, start_line=1, end_line=120)`** — `ref` is a `unit_id`, `brd_page:<n>`, a wiki path, or a repo file path. Code is read with `git show` at the active snapshot's commit. Returns the text and its `citation`.
 4. **`graph(project_id, operation, target="", depth=2)`** — `operation` ∈ `callers | callees | affected | community_members | communities` over `kg_nodes` and `kg_edges`.
 5. **`query_facts(project_id, query_type, filter_value="")`** — Exact SQL rows for `summary`, `sources`, `requirements`, `outline`, `endpoints`, `tech_stack`, `files`, `modules`. `count` is the true total; `truncated` says when the listed rows are only the first part.

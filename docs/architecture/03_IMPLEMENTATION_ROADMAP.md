@@ -165,27 +165,42 @@ A design review pointed out that the Magento edge table described *extraction* w
 
 ---
 
-## Phase 5 — Production Hardening, Vision Triage, Area Enforcement & Multi-Framework Golden Eval (NEXT)
+## Phase 5 — Senior-Level Production Hardening (v3.0), Vision Triage & Multi-Framework Golden Eval (NEXT)
 
-**Goal:** Close the final operational and accuracy gaps identified in the v2.0 Blueprint review so agents reach **>= 95% citation & abstention accuracy** on live client projects.
+**Goal:** Close the 6 senior-level production hardening vulnerabilities (cross-checked against `c0b2aaf`) plus the remaining v2.0 Blueprint operational gaps so agents achieve **`>= 95%` citation accuracy**, **`0%` fabricated citation pass rate**, and **10/10 unanswerable abstention** on live client projects.
 
-### Engineering Tasks
-1. **Multi-Framework Golden Eval Suites & CI Accuracy Gate (`>= 95%`):**
+### Phase 5A — Senior-Level Production Hardening Execution Plan (6 Vulnerabilities)
+
+| # | Hardening Upgrade | Target Modules | Verification Gate |
+|---|---|---|---|
+| **1** | **Enforce Hard Abstention Lock & `temperature=0.0`** | `src/retrieval/support_check.py`, `src/retrieval/grounding.py`, `src/retrieval/tools.py`, `src/providers/llm.py` | Lock `temperature=0.0` for factual Q&A, code analysis, and verification calls; wire hard `"No verified evidence found"` fallback on core-span or threshold failure. **Verify:** Add 10 unanswerable questions to `docs/eval/golden_questions.example.jsonl` → `10/10` `"No evidence found"` returns. |
+| **2** | **Fresh-Context Critic Gate (Anti-Confirmation Bias)** | `src/retrieval/support_check.py`, `qa_agent/team/orchestrator.py` | Hide generator reasoning trace completely; send only `(Claim + Exact Source Span)` to an independent critic call at `temperature=0.0` with `STRICT_SUPPORT=true` in production. |
+| **3** | **CRAG Low-Confidence Loop & Score Logging + Tiered CAG** | `src/retrieval/hybrid_search.py`, `src/retrieval/context_router.py` | Log cross-encoder reranker scores; if top-3 relevance falls below threshold, auto-trigger HyDE query rewrite + second retrieval pass; if still low, abstain / ask clarification. Use pre-cached CAG `<100K` tokens for single-module scopes and CRAG hybrid search for multi-repo scopes. **Verify:** Measurable recall lift on Hinglish/vague queries in `tests/test_retrieval_grounding.py`. |
+| **4** | **Strict Sub-Agent Context Isolation** | `qa_agent/team/specialists.py`, `qa_agent/team/orchestrator.py`, `src/skill/solutions-synthesizer/SKILL.md` | Parallel specialists (`BA`, `Tech Lead`, `Troubleshooter`) operate in isolated context windows and pass ONLY structured **Evidence Ledger JSON** (no raw chat history) to `solutions_architect_synthesizer`. |
+| **5** | **2-Confirmation Lesson Promotion Rule & Trust Metadata** | `src/ingestion/lesson_gate.py`, `src/execution/triage_loop.py`, `src/db/schema.py` | Keep new QA lessons in PostgreSQL `lessons` (`status='candidate'`) until confirmed across `>= 2` independent runs before promoting to active `lessons/<module>.md`; auto-quarantine on contradiction; enforce `confidence_score`, `trust_tier`, and `contradiction_count` on units & facts. |
+| **6** | **Read-Only `<source_data>` Sandboxing & Adversarial Eval** | `src/retrieval/tools.py`, `src/mcp_config.py`, `tests/test_hardening.py`, `src/eval/harness.py` | Deterministically wrap all retrieved repo code, comments, PDF text, and MCP outputs in untrusted `<source_data>` XML delimiters. **Verify:** Inject fake rules into a dummy repo file + test broken line citations via `pytest tests/test_hardening.py` and `src/eval/harness.py` → citation accuracy `>= 95%` and fabricated citation pass rate `0%`. |
+
+### Phase 5B — Operational Durability, Vision Triage & Multi-Framework Completeness
+
+1. **Persistent PostgreSQL Checkpointing & Atomic Snapshots (`src/db/connection.py`, `src/db/snapshot_archive.py`):**
+   - Enable persistent PostgreSQL session checkpointing for multi-turn QA debugging / LangGraph-style triage flows alongside `snapshot_archive.py` rollback so mid-run crashes never corrupt KB state.
+   - **Verify:** Interrupt a multi-step ingestion or QA run mid-flight and restart → pipeline resumes cleanly from the last saved checkpoint.
+2. **Multi-Framework Golden Eval Suites & CI Accuracy Gate (`>= 95%`):**
    - Build 20–30 real golden questions + unanswerable/near-miss traps per stack (Magento 2, Shopify, Shopware 6, Laravel/WordPress, Django/FastAPI, MERN/MEAN).
    - Run `qa_kb.py eval --with-agent` and `qa_kb.py tune-fusion --apply` before enabling HyDE, CAG `<100K`, or `expand_graph=True` by default.
-2. **Playwright + Vision Screenshot Triage (`src/execution/vision_triage.py`):**
+3. **Playwright + Vision Screenshot Triage (`src/execution/vision_triage.py`):**
    - Analyze `failure.png` via multimodal Vision (configured in `providers.yaml`) to diagnose UI-only regressions (blank screen, blocked CTA, broken layout) where no HTTP 500 occurred; outputs stay read-only triage notes (never citable as source code).
-3. **Strict Area Resolution Index & Ambiguity Guard:**
+4. **Strict Area Resolution Index & Ambiguity Guard:**
    - Add composite SQL index `ON kg_edges (project_id, snapshot_id, edge_kind, dst_node_id, scope)`.
    - When `graph()` is queried without an explicit area and multiple areas (`frontend`, `adminhtml`, `graphql`) override the same class, return all areas with `area_ambiguity: true` and `(area=<scope>)` citation qualifiers (never silently assume `global`).
-4. **Scanned PDF OCR/VLM Fallback & Gate #6:**
+5. **Scanned PDF OCR/VLM Fallback & Gate #6:**
    - Add Gate #6 (verify detected headings against PDF bookmarks) and optional OCR/VLM fallback (Tesseract / MinerU / Vision) for image-only quarantined PDF pages, flagged in `sources/`.
-5. **Tree-sitter AST for JavaScript / TypeScript:**
+6. **Tree-sitter AST for JavaScript / TypeScript & Live Production Smoke Test:**
    - Add optional `tree-sitter-typescript` / `tree-sitter-javascript` pass inside `js_ts_framework_extractor.py` for multi-line decorators, barrel re-exports, and wrapper API clients.
-6. **Live Production Smoke Test & Client Pilot:**
    - Run live PostgreSQL 17 (`pg_textsearch` BM25 + `pgvector >= 0.8.4` HNSW via `create-ann-index`) with real API keys, approve pending Magento 2.4 rules (`framework-approve`), and validate Magento wiring against live `bin/magento` oracles.
 
 ### Phase 5 Acceptance Criteria
-- `qa_kb.py eval --with-agent` achieves **>= 95%** citation validity and abstention recall with 0 broken citations across golden suites.
+- `qa_kb.py eval --with-agent` achieves **`>= 95%`** citation accuracy, **`0%`** fabricated citation pass rate, and **`10/10`** abstention on unanswerable golden traps.
+- Multi-step ingestion and QA triage runs survive mid-run interrupts and resume from the last PostgreSQL checkpoint without state corruption.
 - Multi-area Magento/framework queries never silently return `global` when `frontend`/`adminhtml` overrides diverge.
-- UI-only Playwright failures capture `failure.png` + Vision triage report without polluting `lessons/` until a fix passes re-run.
+- UI-only Playwright failures capture `failure.png` + Vision triage report without polluting `lessons/` until 2-confirmation admission passes.

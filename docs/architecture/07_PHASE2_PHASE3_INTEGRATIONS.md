@@ -2,16 +2,22 @@
 
 Everything here is deterministic first; an LLM is optional and only where stated. Nothing leaves the machine unless a person turned it on (a secret in `.env`, an entry in a config file, or an explicit flag such as `--post` / `--apply`).
 
-## 1. Per-claim support check ([support_check.py](../../src/retrieval/support_check.py))
+## 1. Per-claim support check & Fresh-Context Critic Gate ([support_check.py](../../src/retrieval/support_check.py))
 
 The evidence ledger proves a cited span was **retrieved**; it did not prove the span **supports** the sentence. After the grounding verdict, each (claim, cited span) pair is checked:
 
 1. A deterministic checker scores the share of the claim's specific content (identifiers, numbers, rare words) found in the cited span.
 2. Clearly above `SUPPORT_MIN_OVERLAP + SUPPORT_DISPUTE_BAND`: supported. Clearly below `SUPPORT_MIN_OVERLAP - SUPPORT_DISPUTE_BAND`: unsupported.
-3. Inside the band only, an LLM judge answers SUPPORTED / UNSUPPORTED (`USE_LLM_SUPPORT_JUDGE=true`). Without a judge the threshold decides.
+3. Inside the band only, embedding similarity runs first (`SUPPORT_USE_EMBEDDINGS`), then an LLM judge answers SUPPORTED / UNSUPPORTED at `temperature=0.0` (`USE_LLM_SUPPORT_JUDGE=true`). Without a judge the threshold decides.
 4. A claim with several citations is supported when at least one span supports it.
 
-The answer carries `support` (claims checked, unsupported claims with the missing terms, pairs the judge decided). Default is **report only**. With `STRICT_SUPPORT=true` an answer with unsupported claims is retried once with the list of weak claims, then replaced by an abstention. Turn the whole check off with `ENABLE_SUPPORT_CHECK=false`. The threshold is a starting value; tune it on the golden file (`eval`), do not trust 0.5.
+The answer carries `support` (claims checked, unsupported claims with the missing terms, pairs the judge decided). Default today is **report only**. With `STRICT_SUPPORT=true` an answer with unsupported claims is retried once with the list of weak claims, then replaced by an abstention. Turn the whole check off with `ENABLE_SUPPORT_CHECK=false`. The threshold is a starting value; tune it on the golden file (`eval`), do not trust 0.5.
+
+> **v3.0 Hardening Target (Fresh-Context Critic Gate & Abstention Lock):** In Phase 5 production mode, the LLM judge becomes a mandatory **Fresh-Context Critic Gate** (`temperature=0.0` enforced across factual Q&A, code analysis, and verification calls), strictly blind to the generator agent's reasoning trace (receiving only `(Claim + Exact Source Span)` wrapped in `<source_data>` delimiters). Failing core claims trigger a **Programmatic Abstention Lock** (`"No verified evidence found"` / `ABSTAIN_TEXT`) rather than an ungrounded rewrite.
+
+> **v3.0 Hardening Target (Fresh-Context Critic Gate & Hard Abstention Lock):**
+> - **Fresh-Context Critic Gate:** Hide the generator agent's reasoning trace completely and pass ONLY `(Claim + Exact Source Span)` to an independent verifier call at `temperature=0.0` (eliminating self-confirmation bias).
+> - **Temperature `0.0` & Hard Abstention Lock:** Lock `temperature=0.0` for all factual Q&A, code analysis, and verification calls (`support_check.py`, `tools.py`, `providers/llm.py`) and enable `STRICT_SUPPORT=true` + `STRICT_GROUNDING=true` in production so threshold or core-span failures deterministically return `"No verified evidence found"`.
 
 ## 2. Operations hardening
 
@@ -85,8 +91,8 @@ Each item below was listed as a known weakness; each now has code and tests (`te
 
 ## 8. Known limits
 
-- The support checker scores words, then embeddings, then (optionally) a judge; thresholds are untuned defaults.
+- The support checker scores words, then embeddings, then (optionally) a judge; thresholds are untuned defaults. *(v3.0 Phase 5 enforces Fresh-Context Critic Gate at `temperature=0.0` + `STRICT_SUPPORT=true` abstention lock.)*
 - Concept extraction is pattern-based (Definition / Theorem / Example …); books with other conventions need extra markers.
-- Generated tests are scaffolds: smoke tests plus honest skips, not full behavioural suites. *(Phase 4C built the sandboxed [playwright_runner.py](../../src/execution/playwright_runner.py), e-commerce QA [playbooks.py](../../src/frameworks/playbooks.py) (`storefront_e2e`, `admin_api`), closed-loop failure [triage_loop.py](../../src/execution/triage_loop.py), and CLI `qa_kb.py run-qa` / `link-repos`. Phase 5 adds multimodal Vision screenshot triage for UI-only defects; see [03_IMPLEMENTATION_ROADMAP.md](03_IMPLEMENTATION_ROADMAP.md).)*
+- Generated tests are scaffolds: smoke tests plus honest skips, not full behavioural suites. *(Phase 4C built the sandboxed [playwright_runner.py](../../src/execution/playwright_runner.py), e-commerce QA [playbooks.py](../../src/frameworks/playbooks.py) (`storefront_e2e`, `admin_api`), closed-loop failure [triage_loop.py](../../src/execution/triage_loop.py), and CLI `qa_kb.py run-qa` / `link-repos`. Phase 5 adds multimodal Vision screenshot triage for UI-only defects, **2-Confirmation Lesson Promotion + Auto-Quarantine**, **CRAG low-confidence HyDE loop**, **`<source_data>` sandboxing**, **Strict Sub-Agent Context Isolation**, and **Persistent PostgreSQL Checkpointing**; see [03_IMPLEMENTATION_ROADMAP.md](03_IMPLEMENTATION_ROADMAP.md).)*
 - The review bot sees the snapshot as of the last ingest; files added after it are listed as unknown.
 - Nothing here has been run against live GitHub, Jira or Linear servers: HTTP calls are tested with fakes.

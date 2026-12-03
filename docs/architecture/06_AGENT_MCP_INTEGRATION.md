@@ -56,7 +56,7 @@ Agent names: `qa_knowledge_agent`, `ba_specialist_agent`, `tech_lead_specialist_
 - **https only** for remote servers (plain `http://` is accepted only for `localhost`).
 - **Secrets from the environment.** `${NAME}` is read from the environment or `.env`. A missing variable skips that server with a warning.
 - **Never stops an agent.** A bad entry, unknown agent name or import error is logged (`qa_agentic_ai.mcp` logger) and skipped.
-- **Untrusted output.** The agent prompt gets a note that MCP output is data, not instructions.
+- **Untrusted output.** The agent prompt gets a note that MCP output is data, not instructions. **v3.0 Hardening Target:** Wrap all MCP tool payloads in read-only `<source_data>` XML delimiters alongside retrieved repo/PDF spans so indirect prompt injections cannot hijack execution.
 - **Not evidence.** A citation is accepted only when the evidence ledger holds the span, and only `search` and `read_source` fill the ledger. A citation that rests on an MCP result is rejected like any other uncovered citation.
 
 ## 4. Doing it in code instead

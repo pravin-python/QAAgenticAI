@@ -1,8 +1,8 @@
-# QAAgenticAI — PostgreSQL 17 Schema, Ingestion Gates & Hybrid Retrieval
+# QAAgenticAI — PostgreSQL 17 Schema, Ingestion Gates & Hybrid Retrieval (v3.0)
 
-> **Code References:** [src/db/schema.py](file:///e:/Django_project/internal/QAAgenticAI/src/db/schema.py) · [src/db/repository.py](file:///e:/Django_project/internal/QAAgenticAI/src/db/repository.py) · [src/retrieval/hybrid_search.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/hybrid_search.py) · [src/retrieval/evidence.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/evidence.py) · [src/retrieval/citation_verifier.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/citation_verifier.py) · [src/retrieval/grounding.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/grounding.py) · [src/eval/harness.py](file:///e:/Django_project/internal/QAAgenticAI/src/eval/harness.py)
+> **Code References:** [src/db/schema.py](file:///e:/Django_project/internal/QAAgenticAI/src/db/schema.py) · [src/db/repository.py](file:///e:/Django_project/internal/QAAgenticAI/src/db/repository.py) · [src/retrieval/hybrid_search.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/hybrid_search.py) · [src/retrieval/context_router.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/context_router.py) · [src/retrieval/evidence.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/evidence.py) · [src/retrieval/citation_verifier.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/citation_verifier.py) · [src/retrieval/support_check.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/support_check.py) · [src/retrieval/grounding.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/grounding.py) · [src/eval/harness.py](file:///e:/Django_project/internal/QAAgenticAI/src/eval/harness.py)
 >
-> This document describes what the code does today. Where the code is weaker than the target design, the gap is stated in section 5 instead of being described as done.
+> This document describes what the code does today (`c0b2aafd`). Where the code is weaker than the v3.0 senior-level hardening design, the gap and target spec are explicitly stated in section 5 instead of being described as already built.
 
 ---
 
@@ -154,7 +154,14 @@ erDiagram
 3. **Snapshot publishing.** Each ingest creates a `building` snapshot and flips `projects.active_snapshot_id` only at the end. Rows of the sources that were not re-ingested are carried into the new snapshot. If the build fails, `restore_carried_rows` moves them back so the active snapshot is whole again. See section 5 for what this does not yet guarantee.
 4. **Graph edges carry an area and properties.** `kg_edges` has `scope` (`global`, `frontend`, `adminhtml`, `crontab`, `graphql`, ...) in its primary key and a `properties` JSONB column (plugin `sortOrder`, `disabled`, `inherited_from`, ...), so the same relation declared in two areas does not collide. Provenance now includes `ORACLE_CONFIRMED`.
 5. **Facts are keyed per project.** `facts` has `PRIMARY KEY (project_id, fact_id)`. Before this fix `fact_id` was globally unique, so two projects containing the same file overwrote each other's facts. `init_database` migrates an old database by dropping the single-column key.
-6. **Lifecycle tables are filled** ([lifecycle.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/lifecycle.py)). `events` is append-only (ingests, tasks, lessons, link changes, conformance runs). `record-task` writes `tasks` and `trace_links` (task to requirement, commit). `record-lesson` writes `lessons` after the admission gate (`lesson_gate.py`). Every link stores the fingerprint of both ends; after each ingest `refresh_suspect_links` marks a link `suspect` when an end changed or vanished, and only a named person can confirm it (`trace-confirm`). A requirement becomes `tested` only through a test file that names its id (`REQ-...`); it falls back to `suspect` when that link goes suspect. Files are read with `git show` at the snapshot commit, never from the working tree.
+6. **Lifecycle tables are filled** ([lifecycle.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/lifecycle.py)). `events` is append-only (ingests, tasks, lessons, link changes, conformance runs). `record-task` writes `tasks` and `trace_links` (task to requirement, commit). `record-lesson` writes `lessons` after the admission gate (`lesson_gate.py`, currently admitting on 1 verified fail→pass run; **v3.0 target** enforces **2 independent run confirmations** before promoting from `candidate` to active `lessons/<module>.md`, and auto-quarantines on contradiction). Every link stores the fingerprint of both ends; after each ingest `refresh_suspect_links` marks a link `suspect` when an end changed or vanished, and only a named person can confirm it (`trace-confirm`). A requirement becomes `tested` only through a test file that names its id (`REQ-...`); it falls back to `suspect` when that link goes suspect. Files are read with `git show` at the snapshot commit, never from the working tree.
+7. **v3.0 Storage & Checkpointing Additions (Phase 5 Target):**
+   - **Trust & Contradiction Tracking:** Enforce `confidence_score`, `trust_tier` (`raw_authoritative` vs `derived_verified`), and `contradiction_count` across `knowledge_units` and `facts` / `bi_temporal_facts`.
+   - **Persistent PostgreSQL Session Checkpointing:** Persist multi-turn QA triage / LangGraph execution state step-by-step in PostgreSQL (`src/db/connection.py` checkpointer + `snapshot_archive.py` rollback) so mid-run crashes resume cleanly from the last saved node without corrupting KB state.
+7. **v3.0 Storage, Trust & Checkpoint Hardening (Phase 5 Target):**
+   - **2-Confirmation Lesson Promotion & Auto-Quarantine:** `lessons` already tracks `confirmations`, `contradictions`, and `status` (`candidate | admitted | retired`). Phase 5 enforces `confirmations >= 2` across independent runs before promoting a candidate lesson into active `lessons/<module>.md`, and auto-quarantines (`quarantined`) whenever `contradictions > 0`.
+   - **Trust & Contradiction Enforcement:** Enforce `confidence_score`, `trust_tier` (`raw_authoritative` vs `derived_verified`), and `contradiction_count` across `knowledge_units` and bi-temporal `facts`.
+   - **Persistent PostgreSQL Session Checkpointing:** Persist multi-turn QA debugging / LangGraph session state in PostgreSQL ([src/db/connection.py](file:///e:/Django_project/internal/QAAgenticAI/src/db/connection.py)) alongside `snapshot_archive.py` rollback so mid-run crashes resume from the last saved node.
 
 ---
 
@@ -191,26 +198,35 @@ Each parsed page is compared with the PDF's own text layer before it is stored:
 
 ## 3. Retrieval: how an agent gets knowledge
 
-### 3.1 The search pipeline
+### 3.1 The search pipeline (Built + v3.0 CRAG Loop)
 
 ```mermaid
 flowchart LR
-    Q["Query<br/>(English / Hinglish)"] --> RW["Hinglish detected?<br/>LLM rewrite to English<br/>(original query kept)"]
+    Q["Query<br/>(English / Hinglish)"] --> RT["Tiered Context Router<br/>(<100K CAG vs Hybrid RAG)"]
+    RT -->|"Hybrid RAG"| RW["Hinglish detected?<br/>LLM rewrite to English<br/>(original query kept)"]
     RW --> B1["BM25, or FTS with OR<br/>(per query)"]
     RW --> B2["pg_trgm / ILIKE<br/>on symbols and paths"]
     RW --> B3["Vector cosine<br/>(snapshot's embedding model)"]
     B1 --> RRF["Reciprocal rank fusion<br/>k=60, symbol branch x1.2"]
     B2 --> RRF
     B3 --> RRF
-    RRF --> RR["Cross-encoder rerank<br/>of the fused top 50"]
-    RR --> CAP["Wiki cap<br/>(scope=all)"]
-    CAP --> MG["Optional sibling merge<br/>(merge_siblings=true)"]
-    MG --> RES["top_k results, each with<br/>citation + citable flag"]
+    RRF --> RR["Cross-encoder rerank<br/>of the fused top 50<br/>(log top-3 scores)"]
+    RR --> CRAG{"CRAG Score Check<br/>[Phase 5 Target]<br/>Top-3 >= Threshold?"}
+    CRAG -->|"Low Score (Pass 1)"| HYDE["HyDE Query Rewrite +<br/>Second Retrieval Pass"]
+    HYDE --> RR
+    CRAG -->|"Still Low after Pass 2"| AB["Hard Abstention /<br/>Ask Clarification"]
+    CRAG -->|"Pass"| CAP["Wiki cap<br/>(scope=all)"]
+    RT -->|"CAG <100K"| SBX["Wrap in &lt;source_data&gt;<br/>tool_result spans"]
+    CAP --> MG["Optional sibling merge /<br/>expand_parent / expand_graph"]
+    MG --> SBX
+    SBX --> RES["top_k results, each with<br/>citation + citable flag"]
 ```
 
 What each stage guarantees:
 
 - **Snapshot isolation.** Every branch filters on `project_id`, `snapshot_id = active_snapshot_id` and `valid_until IS NULL`.
+- **Tiered CAG + CRAG routing (`context_router.py`).** Single-module scopes `< 100K` tokens can preload raw units as citable `tool_result` spans via `use_cag=True` (eval-gated, never dumped in system prompts); larger or multi-repo scopes run full hybrid search with **v3.0 CRAG**: log cross-encoder reranker scores, run a HyDE second-pass retrieval if top-3 relevance falls below threshold, and abstain/clarify if confidence remains weak.
+- **Read-only `<source_data>` sandboxing (v3.0 target).** All returned code comments, file contents, and PDF spans are wrapped in untrusted `<source_data>` delimiters so prompt injection inside repository or document text cannot override system instructions.
 - **Hinglish rewrite.** A query is treated as Hinglish when it contains one clearly Hindi word (`kya`, `kaise`, `hai`, `batao`, ...) or two ambiguous ones (`kare`, `hua`, ...). Plain English such as "show me the login code" no longer triggers a rewrite call. Both the original and the rewritten query run through every branch; the reranker scores against the rewritten one. The rewrite is returned as `rewritten_query` so it can be audited.
 - **Wiki cap.** With `scope="all"`, generated wiki chunks may take at most `top_k // 4` slots (minimum 1). They are navigation aids and must not crowd out raw spans. If raw results run out, wiki chunks fill the gap.
 - **Sibling merge** is off by default. Turn it on for dense BRD questions whose answer spans one section; it replaces two or more hits under the same outline node with the whole section.
@@ -272,7 +288,8 @@ flowchart TD
 | Only `list_projects` / `query_facts` / `graph` used, no invalid citation | `grounded` (structured rows need no span) |
 | At least one valid citation and none invalid | `grounded` |
 
-- **Programmatic abstention.** After one retry a `rejected` answer is replaced by `No evidence found in the knowledge base.` plus the queries that were searched and the citations that failed. The withheld text is kept in `rejected_draft` for debugging. `STRICT_GROUNDING=false` returns the draft with `grounded: false` instead.
+- **Programmatic abstention & Abstention Lock.** After one retry a `rejected` answer is replaced by `No evidence found in the knowledge base.` plus the queries that were searched and the citations that failed. The withheld text is kept in `rejected_draft` for debugging. `STRICT_GROUNDING=false` returns the draft with `grounded: false` instead. Under **v3.0 Hardening (Phase 5)**, `temperature=0.0` is enforced for factual Q&A, code analysis, and verification calls (`providers/llm.py`, `support_check.py`, `tools.py`), and when core claim spans or `support_check.py` thresholds fail, the system triggers a hard **Programmatic Abstention Lock** (`"No verified evidence found"` / `ABSTAIN_TEXT`) rather than permitting ungrounded rewrites.
+- **Fresh-Context Critic Gate (`support_check.py`).** Today `check_support` verifies each `(claim, cited span)` pair via lexical overlap, embedding window similarity, and an optional LLM judge (`temperature=0.0`, report-only by default). Under **v3.0 Hardening**, the generator agent's reasoning trace is hidden completely and only `(Claim + Exact Source Span)` is sent to an independent critic call at `temperature=0.0` (`STRICT_SUPPORT=true` default in production) to eliminate self-confirmation bias.
 - **Fallback mode.** If evidence tools ran but the ledger stayed empty (the ledger did not reach the tool calls), verification falls back to file and line bounds checks and reports `verification_mode: "bounds_only"` instead of rejecting every answer.
 
 Every `ask` result carries `verdict`, `verdict_reason`, `verification_mode`, `attempts`, `searched`, `evidence` counts, and the valid and invalid citations.
@@ -329,3 +346,15 @@ Use it to decide, not to decorate: run the same golden file before and after any
 | Verifier throws away paraphrases | In the first live run 58 of 110 quotes were summaries, not verbatim text, and were dropped; 5 of 20 rules could not be approved | Stricter researcher prompts (done); re-run with `--force` and compare |
 | Link fingerprints cover whole files and symbols | A comment-only edit in a linked test file makes its link suspect (safe, but noisy) | Hash only the lines around the marker |
 | Live LLM path not covered by tests | The suite runs offline (offline embeddings, no reranker, scripted ADK model). Retrieval quality with the real providers is measured only by `qa_kb.py eval` on a golden file | Run `eval` against a real project |
+| **v3.0 Temperature & Hard Abstention Lock** | `support_check.llm_judge` and Hinglish rewrite use `temperature=0.0`, but `BaseLLMClient` / `OpenAICompatibleLLMClient` / `GeminiLLMClient` default to `0.1`, `STRICT_SUPPORT` defaults to report-only, and failing core spans trigger 1 rewrite retry before abstention | **Phase 5 (v3.0):** Lock `temperature=0.0` for factual Q&A, code analysis, and verification calls (`support_check.py`, `tools.py`, `llm.py`); enforce hard `"No verified evidence found"` abstention lock on core-span or threshold failure; verify 10/10 abstention on unanswerable golden items |
+| **v3.0 Fresh-Context Critic & Sub-Agent Isolation** | `support_check.llm_judge` checks `(claim, span)` independently, and specialists pass text briefs (`{ba_findings?}`, etc.) to the synthesizer | **Phase 5 (v3.0):** Enforce blind Fresh-Context Critic Gate (`temperature=0.0`, zero generator reasoning trace) as a mandatory hard gate and isolate parallel specialists so only structured **Evidence Ledger JSON** (no raw chat history) reaches the synthesizer |
+| **v3.0 CRAG Low-Confidence Loop & Score Logging** | `hybrid_search.py` runs cross-encoder reranking and has `use_hyde=False`, but does not log reranker scores or trigger a second-pass HyDE search automatically on low top-3 scores | **Phase 5 (v3.0):** Log cross-encoder reranker scores; trigger automatic HyDE query expansion + second retrieval pass when top-3 score < threshold; abstain/clarify if still weak; verify recall improvement on Hinglish/vague queries |
+| **v3.0 2-Confirmation Lesson Rule & Quarantine** | `lesson_gate.py` admits on 1 verified fail→pass run (`triage_loop.admit_verified_fix`); `lessons` table has `confirmations` & `contradictions` columns, and `status` allows `candidate/admitted/retired` | **Phase 5 (v3.0):** Require `confirmations >= 2` independent runs before promoting `candidate` → active `lessons/<module>.md`, add `quarantined` auto-demotion on contradiction, and enforce `confidence_score` / `trust_tier` / `contradiction_count` on units & facts |
+| **v3.0 `<source_data>` Sandboxing & Persistent Checkpointing** | Prompts warn agents to treat repo text as untrusted data and `snapshot_archive.py` archives ingestion snapshots, but retrieved spans lack `<source_data>` XML delimiters and multi-turn QA sessions lack PostgreSQL checkpoints | **Phase 5 (v3.0):** Wrap all retrieved repo/PDF/MCP text in `<source_data>` delimiters, persist multi-turn QA session checkpoints in PostgreSQL (`src/db/connection.py`), and pass adversarial/poisoned-source `tests/test_hardening.py` + `harness.py` (`>=95%` citation accuracy, `0%` fabricated citation pass rate) |
+| **v3.0 Hard Abstention Lock & `temperature=0.0` enforcement** | `providers/llm.py` defaults to `temperature=0.1`; `STRICT_SUPPORT` is report-only by default; failed answers allow a rewrite retry before abstention | **Phase 5 Hardening:** Lock `temperature=0.0` for factual Q&A, code analysis, and verification calls; enforce hard abstention fallback in `support_check.py` + `grounding.py`; add 10 unanswerable questions in `docs/eval/golden_questions.example.jsonl` (target: 10/10 `"No evidence found"`) |
+| **v3.0 Fresh-Context Critic Gate** | `support_check.llm_judge` inspects `(claim, span)` at `temperature=0.0`, but only inside the dispute band when `USE_LLM_SUPPORT_JUDGE=true` | **Phase 5 Hardening:** Route all core claims through an independent Fresh-Context Critic (`temperature=0.0`, blind to generator reasoning trace) |
+| **v3.0 CRAG Low-Confidence Loop** | `hybrid_search.py` runs reranking and supports `use_hyde=True` manually, but does not log top-3 reranker confidence scores or auto-trigger a HyDE second pass | **Phase 5 Hardening:** Log cross-encoder reranker scores; trigger HyDE query rewrite + second-pass retrieval when top-3 score < threshold; abstain/clarify if still weak; measure recall gain on Hinglish/vague queries |
+| **v3.0 Strict Sub-Agent Context Isolation** | `qa_agent/team/specialists.py` passes `{ba_findings?}`, `{tech_lead_findings?}`, `{qa_findings?}` text briefs to the synthesizer | **Phase 5 Hardening:** Enforce structured **Evidence Ledger JSON** handoffs (no raw chat history) from isolated specialist windows |
+| **v3.0 2-Confirmation Lesson Promotion & Trust Columns** | `lesson_gate.py` admits on 1 verified fail→pass run (`confirmations=1`); `facts`/`knowledge_units` lack `confidence_score` & `contradiction_count` | **Phase 5 Hardening:** Require `confirmations >= 2` before promoting PostgreSQL `candidate` lessons to `lessons/<module>.md`; auto-quarantine on contradiction; enforce `confidence_score`, `trust_tier`, and `contradiction_count` |
+| **v3.0 Read-Only `<source_data>` Sandboxing & Poisoned-Source Eval** | Prompts instruct agents to treat content as untrusted data and `tool_result` isolates CAG/MCP, but spans are not wrapped in `<source_data>` XML tags | **Phase 5 Hardening:** Wrap all retrieved file/comment/PDF spans in `<source_data>` delimiters; run `tests/test_hardening.py` + `src/eval/harness.py` with fake injected rules & broken line citations (target: `>=95%` citation accuracy, `0%` fabricated citation pass rate) |
+| **v3.0 Persistent PostgreSQL Checkpointing** | `snapshot_archive.py` archives ingestion snapshots, but multi-turn QA triage sessions have no LangGraph/ADK PostgreSQL checkpoint table | **Phase 5 Hardening:** Add persistent PostgreSQL checkpointing (`src/db/connection.py`) and verify mid-run interrupt/resume without state corruption |
