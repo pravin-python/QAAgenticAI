@@ -1,6 +1,6 @@
 # QAAgenticAI — Framework Detection & Framework Knowledge Acquisition
 
-> **Status:** Built in `src/frameworks/` and `qa_agent/framework_team/` (covered by automated tests + Magento 2.4 live run: 109 pages, 15/20 rules verified; see section 12). Phase 4 adds Shopify & Shopware 6 detection/seeds, multi-framework wiring extractors, and e-commerce QA `playbooks/`.
+> **Status:** Built in `src/frameworks/` and `qa_agent/framework_team/` (18 detected frameworks including Shopify & Shopware 6, Magento 2.4 live run: 109 pages, 15/20 rules verified; see section 12; multi-framework wiring extractors + e-commerce QA playbooks in `src/frameworks/playbooks.py` built in Phase 4). Phase 5 adds multi-framework golden eval suites (`>=95%`), SQL area composite indexing + `area_ambiguity` enforcement, and live client pilots.
 > **Why it exists:** A repository only makes sense against its framework. Whether a customization is "proper", where wiring lives, and which files matter are all defined by the framework, not by the project's own code. This flow identifies the framework of an ingested repository, gathers that framework's official knowledge with parallel research agents, verifies it, and stores it as a reusable **framework pack** that project analysis and agents can cite.
 > **Worked example:** Magento 2 — see [05_MAGENTO2_WIRING_EXTRACTOR.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/05_MAGENTO2_WIRING_EXTRACTOR.md).
 
@@ -58,7 +58,7 @@ Rules:
 - **Every fact carries evidence**: `composer.lock:1412@<commit>`, confidence tag `EXTRACTED`. A module repo with no lock file gets the framework from `require` and the version from the constraint, tagged `INFERRED`.
 - Output goes to `facts` (`fact_type = 'framework'`) and to `sources/` in the wiki.
 
-**Current state of the code:** [src/frameworks/detector.py](file:///e:/Django_project/internal/QAAgenticAI/src/frameworks/detector.py) is built and detects 16 frameworks (`magento2`, `laravel`, `symfony`, `drupal`, `wordpress`, `django`, `flask`, `fastapi`, `nextjs`, `react`, `vue`, `angular`, `nestjs`, `express`, `spring-boot`, `rails`) from `composer.json`/`composer.lock`, `package.json`/`package-lock.json`, Python manifests, `pom.xml`/`build.gradle`, `Gemfile`/`Gemfile.lock`, and marker files (`wp-config.php`, `registration.php` + `etc/module.xml`). **Phase 4A planned:** add **Shopify** (Liquid themes, `config/settings_schema.json`, `shopify.app.toml`, Hydrogen/Remix) and **Shopware 6** (`shopware/core`, `shopware/platform`, `Resources/config/services.xml`) to `detector.py` and `registry.py`.
+**Current state of the code:** [src/frameworks/detector.py](file:///e:/Django_project/internal/QAAgenticAI/src/frameworks/detector.py) is built and detects **18 frameworks** (`magento2`, `shopify`, `shopware6`, `laravel`, `symfony`, `drupal`, `wordpress`, `django`, `flask`, `fastapi`, `nextjs`, `react`, `vue`, `angular`, `nestjs`, `express`, `spring-boot`, `rails`) from `composer.json`/`composer.lock`, `package.json`/`package-lock.json`, Python manifests, `pom.xml`/`build.gradle`, `Gemfile`/`Gemfile.lock`, and marker files (`wp-config.php`, `shopify.app.toml`, `config/settings_schema.json` + Liquid, `registration.php` + `etc/module.xml`). All 18 have official doc seeds in [src/frameworks/registry.py](file:///e:/Django_project/internal/QAAgenticAI/src/frameworks/registry.py).
 
 ---
 
@@ -76,7 +76,7 @@ Framework knowledge does not belong to one project. It is stored once and linked
 ├── wiring/                 # every declarative file that links code, with exact syntax
 ├── customization/          # the sanctioned extension mechanisms and when each is correct
 ├── testing/  security/  upgrade/
-├── playbooks/              # Pre-built Storefront E2E & Admin/API QA playbooks (Phase 4C planned)
+├── playbooks/              # Pre-built Storefront E2E & Admin/API QA playbooks (`src/frameworks/playbooks.py`, Built in Phase 4C)
 ├── rules.yaml              # machine-checkable rules (section 6)
 ├── wiring_spec.yaml        # input for deterministic extractors (section 6)
 ├── glossary.yaml           # business and framework terms -> components

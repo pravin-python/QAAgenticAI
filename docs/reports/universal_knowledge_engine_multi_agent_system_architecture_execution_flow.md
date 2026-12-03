@@ -22,9 +22,9 @@
                         ▼                                                 ▼
 +-----------------------------------------------+ +-------------------------------------------------+
 |             2A. DOCUMENT ANALYZER             | |                2B. CODE ANALYZER                |
-|  BRD, chapters, requirements, tables          | |  Python AST, Tree-sitter PHP, Louvain graph,  |
-|  (split-table stitch), diagrams, outline tree | |  Multi-Framework Wiring (Magento 2 built;     |
-|                                               | |  Shopify/Shopware/Laravel/WP/Django/JS Plan)  |
+|  BRD, chapters, requirements, atomic tables   | |  Python AST, Tree-sitter PHP, Louvain graph,  |
+|  (brd_table), diagrams, outline tree          | |  Multi-Framework Wiring (Magento 2, Shopify,  |
+|                                               | |  Shopware 6, Laravel/WP, Django/FastAPI, JS)  |
 +-----------------------------------------------+ +-------------------------------------------------+
                         │                                                 │
                         └────────────────────────┬────────────────────────┘
@@ -84,13 +84,14 @@ universal-knowledge-engine/
 │   └── <project_id>/
 │       ├── raw_docs/                         # Original BRDs (v1, v2), SRS, 1000p Books
 │       ├── git_mirror/                       # Git mirror; read_source uses `git show <active commit>:<path>`, never the working tree
-│       └── test_runs/<run_id>/               # Live QA execution artifacts: junit.xml, console, 4xx/5xx, DOM, screenshots (Phase 4 planned)
+│       └── test_runs/<run_id>/               # Live QA execution artifacts: junit.xml, console_logs.json, network_errors.json, dom_snapshot.html, failure.png (Built, Phase 4C)
 │   └── _frameworks/<framework>/<version>/pages/   # Official-doc snapshots (URL, fetch time, SHA-256) - built
 │
 ├── database/                                 # PostgreSQL + Vector Store (Plane 2), one partition per project
 │   ├── sources & units                       # Page-level doc units & AST symbol units (parser name/version, page range); XML/phtml/less files too
 │   ├── kg_nodes & kg_edges                   # AST + framework wiring edges: scope (area), properties, provenance (EXTRACTED/INFERRED/AMBIGUOUS/HUMAN_VERIFIED/LSP_CONFIRMED/ORACLE_CONFIRMED)
-│   ├── cross_repo_edges                      # Frontend fetch('/api/...') <-> Backend controller <-> BRD REQ-* (`api_contract_link`) (Phase 4 planned)
+│   ├── cross_repo_edges                      # Frontend fetch('/api/...') <-> Backend controller <-> BRD REQ-* (`api_contract_link`) (Built, Phase 4B)
+│   ├── test_runs                             # Live Playwright/Pytest execution records & artifact paths (Built, Phase 4C)
 │   ├── facts                                 # key (project_id, fact_id): endpoints, models, framework (name, version, evidence span)
 │   ├── trace_links                           # REQ <-> task <-> commit <-> test, with source of link + end hashes
 │   ├── bi_temporal_facts                     # Time-stamped facts (valid_from, valid_until, scope)
@@ -118,40 +119,38 @@ universal-knowledge-engine/
 
 knowledge/_frameworks/<framework>/<version>/  # Framework pack, us version ke sab projects me shared (built on demand)
     ├── PACK.md · sources/ · standards/ · wiring/ · testing/ · security/
-    ├── playbooks/                            # Storefront E2E & Admin/API QA playbooks (Phase 4 planned)
+    ├── playbooks/                            # Storefront E2E & Admin/API QA playbooks (`src/frameworks/playbooks.py`, Built Phase 4C)
     └── rules.yaml (human-reviewed) · wiring_spec.yaml · glossary.yaml
 ```
 
 ### Framework knowledge flow
 
-1. **Detect:** `src/frameworks/detector.py` manifests/lock files padhta hai (koi LLM nahi) aur `framework` facts likhta hai. *(Built)*
+1. **Detect:** `src/frameworks/detector.py` **18 frameworks** (Magento 2, Shopify, Shopware 6, Laravel, Symfony, Drupal, WordPress, Django, Flask, FastAPI, Next.js, React, Vue, Angular, NestJS, Express, Spring Boot, Rails) manifests/lock files se padhta hai (koi LLM nahi) aur `framework` facts likhta hai. *(Built)*
 2. **Pack check:** `_frameworks/<framework>/<version>/` hai to dobara research nahi. *(Built)*
 3. **Research fan-out:** Google ADK `ParallelAgent` me 10 topic researchers (`deep-research` skill ke instructions) official docs aur coding standards laate hain; har URL ka snapshot SHA-256 ke saath; phir report writer (`deep-research/references/report-writer.md`) aur pack synthesizer (`framework-pack-synthesizer/SKILL.md`). *(Built; Magento 2.4 ka pehla live run done — 109 pages, 15/20 rules verified)*
 4. **Verify:** har rule ka text stored official page me verbatim ho; `rules.yaml` human approval ke bina active nahi (`framework-approve`). *(Built)*
-5. **Wiring extract:** repo ka framework wiring deterministic extractors se `kg_edges` aur `customizations/` pages me. *(Built: Magento 2 — di.xml, events, routes, layout, RequireJS, Knockout, MFTF. Planned Phase 4: Shopify, Shopware 6, Laravel/WordPress, Django/FastAPI, React/Next/Node/Angular + cross-repo `api_contract_link`)*
-6. **Query:** `graph(plugins_for | preference_for | observers_for | route_trace | template_chain | mixins_for | wiring)`, phir `read_source` se declaring lines padh kar cite.
+5. **Wiring extract:** repo ka framework wiring deterministic extractors se `kg_edges` aur `customizations/` pages me. *(Built: Magento 2 + Shopify + Shopware 6 + WordPress/WooCommerce + Laravel/Symfony + Django/FastAPI + React/Next/Express/NestJS/Angular + cross-repo `api_contract_link`)*
+6. **Query:** `graph(plugins_for | preference_for | observers_for | route_trace | template_chain | mixins_for | wiring)` ya `search(..., expand_graph=True)`, phir `read_source` se declaring lines padh kar cite.
 
-### Abhi kya bana hai vs Phase 4 mein kya add hoga
+### Abhi kya bana hai vs Phase 5 (Hardening & Eval)
 
 | Hissa | Status |
 |---|---|
 | Evidence ledger, grounding gate, snapshot-pinned `read_source`, eval harness | Built |
-| Framework detector (16 stacks), PHP tree-sitter, Magento 2 wiring (`db_schema`, `mview`, `indexer`, `widget`, MFTF), `customizations/` pages | Built, end-to-end test PostgreSQL par pass |
-| `kg_edges` scope/properties, `facts` per-project key, `events/tasks/trace_links/lessons` tables | Built |
+| Framework detector (18 stacks incl. Shopify & Shopware 6), PHP tree-sitter, Magento 2 wiring (`db_schema`, `mview`, `indexer`, `widget`, MFTF), `customizations/` pages | Built, end-to-end test PostgreSQL par pass |
+| `kg_edges` scope/properties, `cross_repo_edges`, `test_runs`, `facts` per-project key, `events/tasks/trace_links/lessons` tables | Built |
 | Pack registry, snapshot store, brief generator, verifier, ADK agent, CLI, `scope="framework"` search, MCP server | Built |
-| Dedicated ADK Agent Skills (`src/skill_loader.py` + 10 skills under `src/skill/`) | Built (160 tests pass) |
-| Lesson admission gate (test-confirmed fix hi `lessons/` me jata hai) | Built |
+| Dedicated ADK Agent Skills (`src/skill_loader.py` + 10 skills under `src/skill/`) | Built (18/18 skill tests pass) |
+| Lesson admission gate + semantic dedup (`cosine >= 0.85`, deterministic code) | Built |
 | Suspect links (dono ends ka hash), "tested" sirf requirement-marked test se, `events/tasks/trace_links/lessons` tables fill | Built |
 | Conformance Runner (regex + graph + allowlisted linters, sirf approved rules) | Built |
 | Per-claim support check, fusion tuning, `push-wiki`, production `pg_textsearch` gate, overview facts-only | Built |
 | `ingest-book` + Teacher mode (`ask --mode teach`), webhook listener | Built |
 | Phase 3: `generate-tests`, `record-test-run`, `review-pr`, `tracker-sync` (Jira/Linear) | Built (live services par abhi nahi chala) |
-| Hardening: rule checks, Django/Laravel/Symfony wiring, snapshot archive (as-of + rollback), opt-in HNSW, embedding support signal, comment-insensitive fingerprints, test runner, vendor MFTF, ADK Workflow option, golden draft + smoke gate | Built (177 tests); pehla offline baseline: 26/30 hit rate, real providers par nahi |
-| Magento: `config.php` load order, preference chains, MFTF (`testCaseId` traceability) | Built. Asli Magento install se milana baaki |
-| Magento 2.4 ka pehla live run (109 official pages, 15/20 rules verified) | Done; rules ka human approval baaki |
-| **Phase 4A:** Shopify & Shopware 6 detector/seeds + 5 wiring extractors (`shopify`, `shopware`, `laravel_wp`, `python_web`, `js_ts`) | **Planned** |
-| **Phase 4B:** Storage & Retrieval upgrades — split-table stitching, single-hit parent expansion, semantic dedup (`cosine > 0.85`), CAG `<100K` tiered router (as `tool_result` spans), cross-repo `api_contract_link`, `source_ids`/`frameworks` filters, HyDE (eval-gated), auto 1-hop graph bundle inside `search()` | **Planned** |
-| **Phase 4C:** Live QA Execution Bridge — `src/execution/playwright_runner.py` (sandbox staging only), pre-built e-commerce QA `playbooks/`, closed-loop failure artifact capture → `qa_troubleshooter` + `graph()` triage → verified fix → `lesson_gate.py` | **Planned** |
+| **Phase 4A:** Shopify & Shopware 6 detector/seeds + 5 wiring extractors (`shopify`, `shopware`, `wordpress` + Blade, `python_web`, `js_ts`) | **Built & Tested** (`test_phase4_upgrades.py`) |
+| **Phase 4B:** Atomic `brd_table` units, single-hit `expand_parent`, semantic dedup (`cosine >= 0.85`), CAG `<100K` `tool_result` router, cross-repo `api_contract_link` (`link-repos`), `search()` flags (`source_ids`, `frameworks`, `use_hyde`, `expand_graph`, `use_cag`) | **Built & Tested** |
+| **Phase 4C:** Live QA Bridge (`run-qa`, `playwright_runner.py`, e-commerce `playbooks.py`, read-only `triage_loop.py` + `admit_verified_fix()`) | **Built & Tested** (185 offline tests pass) |
+| **Phase 5 (Next):** Multi-framework golden eval suites (`>=95%`), Playwright **Vision** screenshot triage (`failure.png`), SQL area composite index + `area_ambiguity` flag, scanned PDF OCR/VLM fallback + Gate #6, JS/TS Tree-sitter pass, live production smoke test & Magento client pilot | **Planned (Phase 5)** |
 
 Har markdown file ke upar metadata: `id`, `type`, `status` (`draft | verified | stale`), `derived_from` (source path/page + **content hash** + commit), `valid_from`, `superseded_by`. Source ka koi hash badle to file apne aap `stale` ho jati hai.
 
@@ -263,7 +262,7 @@ Pehle ye farq: jo kaam code kar sakta hai (parse, hash, diff, existence check), 
 
 Koi agent direct database ya raw folder dump nahi padhta. Sab ek **Knowledge Retrieval Engine (4 read-only tools)** se data lete hain. Tools ki sankhya 4 hi rahe: routing `search` ke andar hoti hai, kyunki agents alag semantic tool ko bahut kam use karte hain.
 
-1. **`search(query, scope)`:** Vector + BM25 (OR semantics) + symbol trigram parallel, reciprocal rank fusion, fir cross-encoder reranking (top 50). Per-project partition ke andar. Results `search_result` blocks. *(Phase 4 planned extensions **inside `search()`**, tool count 4 hi rakh kar: `source_ids`/`frameworks` filters, single-hit parent expansion, optional eval-gated HyDE query vector, CAG `<100K` token `tool_result` preload, aur optional auto 1-hop graph bundle.)*
+1. **`search(query, scope)`:** Vector + BM25 (OR semantics) + symbol trigram parallel, reciprocal rank fusion, fir cross-encoder reranking (top 50). Per-project partition ke andar. Results `search_result` blocks. *(Phase 4B Built inside `search()`, tool count 4 hi rakh kar: `source_ids`/`frameworks` filters, single-hit `expand_parent`, optional eval-gated `use_hyde` vector query, `use_cag` `<100K` `tool_result` preload, aur optional `expand_graph` auto 1-hop graph + cross-repo + lessons bundle.)*
 2. **`read_source(source_id, start, end)`:** Raw store se exact lines (`commit:path:line`) ya exact pages (`page_start–page_end`).
 3. **`graph(symbol, relation_type, depth)`:** Callers, callees, impacted files aur `REQ-*` trace links, har edge pe tag (`EXTRACTED / INFERRED / HUMAN_VERIFIED`).
 4. **`query_facts(structured_filter)`:** Counting aur listing wale sawaal ("kitne tasks pending", "kaunsi requirements failed") seedha SQL se.
@@ -399,11 +398,21 @@ Language-server se AST `INFERRED` edges ki batch confirmation baad ka option hai
 
 ---
 
-## 16. Phase 4 Planned Upgrades — Safety & Guardrail Contract
+## 16. Phase 4 Built Guardrails & Phase 5 Hardening Roadmap
 
-In upgrades ko build karte waqt upar ke sections (6, 7, 8, 11, 12) ke rules strictly preserve rahenge:
+Phase 4A/4B/4C code mein implement ho chuke hain aur sections 6, 7, 8, 11, 12 ke saare safety rules strictly enforced hain:
 
-1. **4-Tool Interface intact (Sec 7):** HyDE, `source_ids`/`frameworks` toggles, CAG `<100K` routing, aur Auto 1-Hop graph bundling sab `search()` ke andar internal flags/routing honge — naye retrieval tools nahi banenge.
-2. **CAG & HyDE anti-hallucination (Sec 6 & 12):** CAG preload kabhi system prompt mein dump nahi hoga — sirf `tool_result` blocks (`path:line@commit`) ke roop mein jayega. HyDE hypothetical snippet sirf internal vector search query hoga, citable evidence nahi.
-3. **Live Playwright Runner "Rule of Two" (Sec 8 & 12):** `src/execution/playwright_runner.py` sirf allowlisted staging/sandbox `QA_BASE_URL` aur sandbox test credentials chalayega. `qa_troubleshooter` ko wiki/DB write access nahi milega; failure sirf `candidate` event banayega, aur `lesson_gate.py` + deterministic cosine dedup (`> 0.85`) sirf fix ke baad **passing re-run** par hi `lessons/` admit karega (flaky tests alag mark honge).
-4. **Eval Gate (Sec 11):** HyDE, CAG `<100K`, aur Auto 1-Hop default-off rahenge jab tak `qa_kb.py eval` par measurable hit-rate / abstention gain prove na ho.
+1. **4-Tool Interface intact (Sec 7):** `source_ids`, `frameworks`, `expand_parent`, `use_hyde`, `use_cag`, aur `expand_graph` sab `search()` ke andar hain — naye retrieval tools nahi banaye gaye.
+2. **CAG & HyDE anti-hallucination (Sec 6 & 12):** `context_router.py` CAG preload kabhi system prompt mein dump nahi karta — sirf citable `tool_result` blocks (`path:line@commit`) deta hai aur Evidence Ledger mein register karta hai. HyDE snippet sirf vector branch mein chalta hai, kabhi citable evidence nahi banta.
+3. **Live Playwright Runner "Rule of Two" (Sec 8 & 12):** `playwright_runner.py` sirf allowlisted staging/localhost `QA_BASE_URL` chalata hai (`ExecutionSafetyError` on non-allowlisted hosts). `triage_loop.py` strictly read-only hai; failure sirf `candidate` event banata hai, aur `admit_verified_fix()` flaky runs ko reject karke sirf **failed-before → passed-after** re-run par hi `lesson_gate.py` + deterministic cosine dedup (`>= 0.85`) ke through `lessons/` mein admit karta hai.
+4. **Eval Gate (Sec 11):** `use_hyde`, `use_cag`, aur `expand_graph` default `False` hain jab tak Phase 5 ke golden suites (`>= 95%`) par measurable gain prove na ho.
+
+---
+
+## 17. Complete Problem → Solution Playbook (Zero Hallucination, Agentic QA Data & Safe Self-Updating KB)
+
+| Goal / Problem | Exact Built Solution (Codebase) | Phase 5 Final Hardening |
+|---|---|---|
+| **1. Agent kabhi hallucinate na kare** (fake file/line/page ya unsupported claim) | • Per-question **Evidence Ledger** (`evidence.py`) + **Citation Verifier** (`citation_verifier.py`) + 1 retry → automatic abstention (`grounding.py`)<br>• **Per-Claim Support Check** (`support_check.py`) har claim ko cited span se match karta hai<br>• `read_source` pinned `git show <commit>:<path>` padhta hai (zero version mixing)<br>• `PROJECT_OVERVIEW.md` facts-only (`safe_inline`); CAG sirf `tool_result` spans mein; HyDE non-citable | Har framework ke liye 20–30 golden questions + CI `>= 95%` accuracy gate |
+| **2. Agentic QA testing ke waqt agent ko proper data milta rahe** | • **18 frameworks detected** + deep wiring extractors (Magento 2, Shopify, Shopware 6, WordPress/WooCommerce, Laravel/Symfony, Django/FastAPI, React/Next/Express/Nest/Angular)<br>• **Cross-Repo `api_contract_link`** (`cross_repo.py`, `link-repos`) Frontend `fetch()` ko Backend endpoint se jodta hai<br>• **Atomic `brd_table` units** + `expand_parent` + `source_ids`/`frameworks` toggles + `expand_graph=True` (1-hop wiring + cross-repo + lessons ek hi call mein)<br>• Pre-built E-Commerce QA Playbooks (`playbooks.py`: `storefront_e2e`, `admin_api`) + `playwright_runner.py` failure bundle (`junit`, `console`, `4xx/5xx`, `DOM`, `failure.png`) | • **Playwright Vision triage** (`failure.png` UI defects jab HTTP 500 na ho)<br>• SQL area composite index + explicit `area_ambiguity: true` flag (`frontend` vs `adminhtml`)<br>• Scanned PDF OCR/VLM fallback + Gate #6 (bookmarks check)<br>• JS/TS Tree-sitter pass |
+| **3. KB hamesha accurately aur safely update hoti rahe** | • **GitHub Webhook + Sync Engine** (`sync_engine.py`, `serve-webhook`): `body_sha256` & `callers_sha256` diff se sirf impacted `modules/*.md` rebuild hote hain; Doorstop suspect links flag hote hain (`lifecycle.py`)<br>• **Atomic Snapshot Cut-Over:** `active_snapshot_id` tabhi flip hota hai jab validation gates pass hon (zero broken live state)<br>• **Closed-Loop QA Upgrade:** `run-qa` → `test_runs` + `test_feedback.py` (`REQ` failed/verified, `task` blocked/verified) → `triage_loop.py` → fix ke baad passing re-run par hi `admit_verified_fix()` + `lesson_gate.py` + **cosine `>= 0.85` dedup** se `lessons/<module>.md` update hota hai (`PROJECT_OVERVIEW.md` kabhi bloat nahi hota) | Production PostgreSQL 17 (`pg_textsearch` + `pgvector >= 0.8.4` HNSW) smoke test + Magento 2.4 `framework-approve` + real client pilot |

@@ -6,7 +6,16 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.config import AppSettings, get_settings
-from src.ingestion.lesson_gate import ADMITTED, CANDIDATE, REJECTED, evaluate_lesson, store_candidate
+from src.ingestion.lesson_gate import (
+    ADMITTED,
+    CANDIDATE,
+    DEFAULT_DEDUP_COSINE,
+    REJECTED,
+    evaluate_lesson,
+    extract_recorded_root_causes,
+    find_semantic_duplicate,
+    store_candidate,
+)
 from src.ingestion.wiki_compiler import WikiCompiler, _git_commit_wiki
 
 
@@ -167,9 +176,16 @@ def record_lesson(
 
     if full_path.exists():
         existing = full_path.read_text(encoding="utf-8", errors="replace")
-        # If same root_cause already recorded, increment confirmation_count instead of duplicating
+        # If same or semantically duplicate root_cause (cosine >= 0.85) already recorded,
+        # increment confirmation_count instead of duplicating (deterministic gate, no LLM rewrite).
         norm_rc = root_cause.strip().lower()
-        if norm_rc and norm_rc in existing.lower():
+        exact_hit = bool(norm_rc and norm_rc in existing.lower())
+        sem_hit = None if exact_hit else find_semantic_duplicate(
+            root_cause.strip(),
+            extract_recorded_root_causes(existing),
+            threshold=DEFAULT_DEDUP_COSINE,
+        )
+        if exact_hit or sem_hit is not None:
             m = re.search(r"confirmation_count:\s*(\d+)", existing)
             new_count = (int(m.group(1)) + 1) if m else 2
             updated = (
@@ -177,14 +193,17 @@ def record_lesson(
                 if m
                 else existing
             )
-            updated += f"\n- Confirmed again on `{now}` (evidence: `{evidence_span or 'n/a'}`).\n"
+            sim_note = f", semantic_similarity: {sem_hit[1]}" if sem_hit else ""
+            updated += f"\n- Confirmed again on `{now}` (evidence: `{evidence_span or 'n/a'}`{sim_note}).\n"
             compiler._write_file(rel_path, updated)
-            compiler.append_log(f"Confirmed lesson in `{rel_path}` (count={new_count})")
+            compiler.append_log(f"Confirmed lesson in `{rel_path}` (count={new_count}{sim_note})")
             wiki_commit = _git_commit_wiki(wiki_dir, f"Confirm lesson for {safe_mod} (count={new_count})")
             return {
                 "project_id": project_id,
                 "module": safe_mod,
                 "status": ADMITTED,
+                "deduplicated": True,
+                "semantic_similarity": sem_hit[1] if sem_hit else 1.0,
                 "database": _db_sync(settings, project_id, _mirror_lesson("admitted", "fix_confirmed")),
                 "wiki_file": rel_path,
                 "confirmation_count": new_count,

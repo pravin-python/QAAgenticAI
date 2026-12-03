@@ -273,6 +273,41 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
     received_at         TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_time ON webhook_deliveries (received_at);
+
+-- 14. Cross-Repo Links (Frontend API calls <-> Backend endpoints <-> BRD REQ-*)
+CREATE TABLE IF NOT EXISTS cross_repo_edges (
+    edge_id             TEXT PRIMARY KEY,
+    workspace_id        TEXT NOT NULL DEFAULT 'default',
+    src_project_id      TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    src_node_id         TEXT NOT NULL,
+    dst_project_id      TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    dst_node_id         TEXT NOT NULL,
+    edge_kind           TEXT NOT NULL DEFAULT 'api_contract_link',
+    api_path            TEXT,
+    method              TEXT,
+    evidence_span       TEXT,
+    provenance_tag      TEXT NOT NULL DEFAULT 'EXTRACTED',
+    properties          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_cross_repo_src ON cross_repo_edges (src_project_id, edge_kind);
+CREATE INDEX IF NOT EXISTS idx_cross_repo_dst ON cross_repo_edges (dst_project_id, edge_kind);
+
+-- 15. Live QA Test Runs (Playwright / Pytest execution tracking & failure artifacts)
+CREATE TABLE IF NOT EXISTS test_runs (
+    run_id              TEXT PRIMARY KEY,
+    project_id          TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    base_url            TEXT NOT NULL,
+    runner_kind         TEXT NOT NULL CHECK (runner_kind IN ('playwright','pytest','mixed')),
+    status              TEXT NOT NULL CHECK (status IN ('passed','failed','error','skipped')),
+    passed_count        INT NOT NULL DEFAULT 0,
+    failed_count        INT NOT NULL DEFAULT 0,
+    skipped_count       INT NOT NULL DEFAULT 0,
+    artifacts_dir       TEXT,
+    summary_json        JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_test_runs_proj ON test_runs (project_id, created_at DESC);
 """
 
 # Brings a database created by an earlier version up to date. Safe to run on every init.

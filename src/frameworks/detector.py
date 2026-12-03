@@ -217,6 +217,9 @@ def _detect_composer(root: Path, manifest: Path) -> List[FrameworkFact]:
         facts.append(fact)
 
     for pkg_name, key, display in (
+        ("shopware/core", "shopware6", "Shopware 6"),
+        ("shopware/platform", "shopware6", "Shopware 6"),
+        ("shopware/storefront", "shopware6", "Shopware 6"),
         ("symfony/framework-bundle", "symfony", "Symfony"),
         ("drupal/core", "drupal", "Drupal"),
         ("johnpbloch/wordpress", "wordpress", "WordPress"),
@@ -279,6 +282,9 @@ def hyva_theme_dirs(repo_dir: Path) -> List[str]:
 # Node / JavaScript
 # ----------------------------------------------------------------------
 NODE_FRAMEWORKS = (
+    ("@shopify/hydrogen", "shopify", "Shopify (Hydrogen)", "typescript"),
+    ("@shopify/shopify-app-remix", "shopify", "Shopify App (Remix)", "typescript"),
+    ("@shopify/shopify-api", "shopify", "Shopify App", "typescript"),
     ("next", "nextjs", "Next.js", "javascript"),
     ("@angular/core", "angular", "Angular", "typescript"),
     ("@nestjs/core", "nestjs", "NestJS", "typescript"),
@@ -419,6 +425,36 @@ def _detect_wordpress(root: Path) -> List[FrameworkFact]:
     return facts
 
 
+def _detect_shopify_markers(root: Path) -> List[FrameworkFact]:
+    """Detect Shopify Liquid themes (`config/settings_schema.json` + Liquid) and Shopify apps (`shopify.app.toml`)."""
+    facts: List[FrameworkFact] = []
+    for toml in walk_manifests(root, ["shopify.app.toml"]):
+        sub_root = _sub_root_of(root, toml)
+        text = _read(toml) or ""
+        fact = FrameworkFact("shopify", "Shopify App", sub_root, "project", language="javascript")
+        fact.evidence.append(_rel(root, toml) + ":1")
+        m = re.search(r'api_version\s*=\s*"([^"]+)"', text)
+        if m:
+            fact.version, fact.version_source = m.group(1), "marker"
+        fact.secondary["kind"] = "app"
+        facts.append(fact)
+    for schema in walk_manifests(root, ["settings_schema.json"]):
+        if schema.parent.name != "config":
+            continue
+        theme_root = schema.parent.parent
+        has_liquid = (theme_root / "layout" / "theme.liquid").exists() or any(theme_root.glob("sections/*.liquid"))
+        if not has_liquid:
+            continue
+        sub_root = theme_root.relative_to(root).as_posix() or "."
+        fact = FrameworkFact("shopify", "Shopify Theme (Liquid)", sub_root, "theme", language="liquid")
+        fact.evidence.append(_rel(root, schema) + ":1")
+        if (theme_root / "layout" / "theme.liquid").exists():
+            fact.evidence.append(_rel(root, theme_root / "layout" / "theme.liquid") + ":1")
+        fact.secondary["kind"] = "theme"
+        facts.append(fact)
+    return facts
+
+
 # ----------------------------------------------------------------------
 # Entry points
 # ----------------------------------------------------------------------
@@ -438,6 +474,7 @@ def detect_frameworks(repo_dir: Path) -> List[FrameworkFact]:
     for manifest in walk_manifests(root, ["Gemfile"]):
         found.extend(_detect_ruby(root, manifest))
     found.extend(_detect_wordpress(root))
+    found.extend(_detect_shopify_markers(root))
 
     # A Magento module with no composer.json: marker files only
     if not any(f.framework == "magento2" for f in found):

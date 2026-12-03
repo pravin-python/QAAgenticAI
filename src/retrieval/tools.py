@@ -43,6 +43,12 @@ def search(
     scope: str = "all",
     top_k: int = 8,
     merge_siblings: bool = False,
+    source_ids: Optional[List[str]] = None,
+    frameworks: Optional[List[str]] = None,
+    expand_parent: bool = False,
+    use_hyde: bool = False,
+    expand_graph: bool = False,
+    use_cag: bool = False,
 ) -> Dict[str, Any]:
     """
     Unified hybrid search over the project's active knowledge snapshot.
@@ -52,25 +58,39 @@ def search(
     Args:
         project_id: Project slug (e.g. 'demo-project').
         query: Natural language, Hinglish, requirement ID, or code symbol query.
-        scope: Filter results to 'all', 'code', 'brd', 'wiki', or 'framework'. 'framework' searches the stored
-               official documentation of the project's detected framework(s): cite those results as framework
-               knowledge, never as project code.
+        scope: Filter results to 'all', 'code', 'brd', 'book', 'wiki', or 'framework'.
         top_k: Number of top passages to return (1-20).
-        merge_siblings: Set True for dense multi-paragraph BRD questions to merge sibling chunks under the same section.
+        merge_siblings: Set True for dense multi-paragraph BRD questions to merge sibling chunks (>=2 hits).
+        source_ids: Optional list of source_ids to restrict search (NotebookLM-style source checkboxes).
+        frameworks: Optional list of framework names (e.g. ['magento2']) when `scope='framework'`.
+        expand_parent: Set True to expand even a single child hit to its parent outline section.
+        use_hyde: Optional HyDE query expansion inside the vector branch only (never citable).
+        expand_graph: Set True to attach 1-hop graph wiring, cross-repo links, and admitted module lessons.
+        use_cag: Optional CAG preload for small repos/modules (<100K tokens) returned as citable tool_result spans.
     """
     bounded_k = max(1, min(int(top_k), 20))
     if (scope or "").lower().strip() == "framework":
-        return framework_search(project_id, query, top_k=bounded_k)
+        return framework_search(project_id, query, top_k=bounded_k, frameworks=frameworks)
     return hybrid_search(
         project_id=project_id,
         query=query,
         scope=scope,
         top_k=bounded_k,
         merge_siblings=bool(merge_siblings),
+        source_ids=source_ids,
+        expand_parent=bool(expand_parent),
+        use_hyde=bool(use_hyde),
+        expand_graph=bool(expand_graph),
+        use_cag=bool(use_cag),
     )
 
 
-def framework_search(project_id: str, query: str, top_k: int = 6) -> Dict[str, Any]:
+def framework_search(
+    project_id: str,
+    query: str,
+    top_k: int = 6,
+    frameworks: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     """
     Search the stored official documentation (framework pack) of the framework(s) this project uses.
     A statement about how the framework works must cite one of these results; a statement about what
@@ -80,6 +100,9 @@ def framework_search(project_id: str, query: str, top_k: int = 6) -> Dict[str, A
     from src.frameworks.pack_index import packs_for_project
 
     packs = packs_for_project(project_id)
+    if frameworks:
+        wanted_fw = {f.strip().lower() for f in frameworks if f and f.strip()}
+        packs = [p for p in packs if (p.get("framework") or "").lower() in wanted_fw]
     indexed = [p for p in packs if p["indexed"]]
     if not indexed:
         return {

@@ -613,6 +613,53 @@ def cmd_record_test_run(
     console.print(Panel(JSON.from_data(out), title="Test run recorded"))
 
 
+@app.command("link-repos")
+def cmd_link_repos(
+    frontend: str = typer.Option(..., "--frontend", help="Frontend project slug (React/Next/Angular/Hydrogen)"),
+    backend: str = typer.Option(..., "--backend", help="Backend project slug (Node/Laravel/Django/FastAPI/Magento)"),
+    workspace: str = typer.Option("default", "--workspace", help="Logical workspace name"),
+) -> None:
+    """Link frontend `calls_api` edges to backend `endpoint` facts via `cross_repo_edges` (`api_contract_link`)."""
+    from src.ingestion.cross_repo import link_cross_repo_contracts
+
+    out = link_cross_repo_contracts(frontend, backend, workspace_id=workspace)
+    console.print(Panel(JSON.from_data(out), title="Cross-repo API contract links"))
+
+
+@app.command("run-qa")
+def cmd_run_qa(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    base_url: str = typer.Option(..., "--base-url", help="Allowlisted staging/localhost URL"),
+    kind: str = typer.Option("playwright", "--kind", help="playwright | pytest"),
+    playbook: str = typer.Option("", "--playbook", help="Optional e-commerce playbook: storefront_e2e | admin_api"),
+    framework: str = typer.Option("", "--framework", help="Optional framework route profile (magento2, shopify, shopware6, wordpress)"),
+    headed: bool = typer.Option(False, "--headed", help="Run Playwright headed"),
+    allow_host: str = typer.Option("", "--allow-host", help="Comma-separated extra staging hostnames beyond localhost"),
+    triage: bool = typer.Option(True, "--triage/--no-triage", help="Correlate failures against kg_edges & cross_repo_edges"),
+) -> None:
+    """Run sandboxed Playwright/Pytest suite, capture failure artifacts, feed JUnit feedback, and optionally triage failures."""
+    from src.execution.playwright_runner import ExecutionSafetyError, run_live_qa_suite
+    from src.execution.triage_loop import triage_failed_run
+
+    hosts = [h.strip() for h in allow_host.split(",") if h.strip()]
+    try:
+        summary = run_live_qa_suite(
+            project,
+            base_url,
+            runner_kind=kind,
+            playbook_id=playbook or None,
+            framework=framework or None,
+            headed=headed,
+            allow_hosts=hosts,
+        )
+    except (ExecutionSafetyError, ValueError, KeyError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+    if triage and summary.get("status") == "failed":
+        summary["triage"] = triage_failed_run(project, summary)
+    console.print(Panel(JSON.from_data(summary), title="Live QA Execution"))
+
+
 @app.command("ann-status")
 def cmd_ann_status() -> None:
     """pgvector version, embedding models and whether each has an HNSW index."""

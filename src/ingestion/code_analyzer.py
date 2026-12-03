@@ -569,11 +569,11 @@ def analyze_repository(
         result.facts.extend({**f, "project_id": project_id, "snapshot_id": snapshot_id} for f in wiring.facts)
         result.wiring_notes = list(wiring.notes)
 
-    # Django, Laravel and Symfony wiring (routes, models and relations, listeners, bindings, services)
-    other_frameworks = [f for f in result.frameworks if f.framework in {"django", "laravel", "symfony"}]
-    if other_frameworks and not magento:
-        from src.ingestion.framework_wiring import extract_framework_wiring
+    # Multi-framework wiring (Django, FastAPI, Laravel, Symfony, WordPress, Shopify, Shopware 6, JS/TS)
+    from src.ingestion.framework_wiring import SUPPORTED_WIRING_FRAMEWORKS, extract_framework_wiring
 
+    other_frameworks = [f for f in result.frameworks if f.framework in SUPPORTED_WIRING_FRAMEWORKS]
+    if other_frameworks:
         fw = extract_framework_wiring(repo_dir, commit_sha, other_frameworks, php_classes, php_files, set(node_map))
         names = ",".join(sorted({f.framework for f in other_frameworks}))
         for nid, wn in fw.nodes.items():

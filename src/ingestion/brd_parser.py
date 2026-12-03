@@ -415,8 +415,32 @@ def parse_brd_document(
             }
         )
 
-        # Split long sections cleanly by sentence boundaries (~2,400 chars max, 1-sentence overlap)
-        sentences = re.split(r"(?<=[.!?])\s+", sec_text) if sec_text else []
+        # Separate atomic tables (including cross-page stitched tables) from prose lines
+        def _is_table_line(ln: str) -> bool:
+            s = ln.strip()
+            return ("|" in s and s.count("|") >= 2) or ("\t" in s and len(s.split("\t")) >= 2)
+
+        prose_lines: List[str] = []
+        table_blocks: List[str] = []
+        cur_table: List[str] = []
+        for ln in sec["lines"]:
+            if _is_table_line(ln):
+                cur_table.append(ln)
+            else:
+                if len(cur_table) >= 2:
+                    table_blocks.append("\n".join(cur_table))
+                elif cur_table:
+                    prose_lines.extend(cur_table)
+                cur_table = []
+                prose_lines.append(ln)
+        if len(cur_table) >= 2:
+            table_blocks.append("\n".join(cur_table))
+        elif cur_table:
+            prose_lines.extend(cur_table)
+
+        prose_text = "\n".join(prose_lines).strip()
+        # Split long prose sections cleanly by sentence boundaries (~2,400 chars max, 1-sentence overlap)
+        sentences = re.split(r"(?<=[.!?])\s+", prose_text) if prose_text else []
         chunks: List[str] = []
         buf: List[str] = []
         buf_len = 0
@@ -432,16 +456,16 @@ def parse_brd_document(
             chunks.append(" ".join(buf))
 
         first_unit_id: Optional[str] = None
+        page_span = (
+            f"p.{sec['page_start']}"
+            if sec["page_start"] == sec["page_end"]
+            else f"pp.{sec['page_start']}-{sec['page_end']}"
+        )
+        prefix = f"BRD {version_label} ({input_file.name}) | Section {heading_path} | {page_span}"
         for c_idx, chunk_text in enumerate(chunks, start=1):
             uid = f"u_{_sha256(f'{source_id}:{outline_id}:{c_idx}')[:20]}"
             if first_unit_id is None:
                 first_unit_id = uid
-            page_span = (
-                f"p.{sec['page_start']}"
-                if sec["page_start"] == sec["page_end"]
-                else f"pp.{sec['page_start']}-{sec['page_end']}"
-            )
-            prefix = f"BRD {version_label} ({input_file.name}) | Section {heading_path} | {page_span}"
             result.units.append(
                 {
                     "unit_id": uid,
@@ -464,6 +488,42 @@ def parse_brd_document(
                     "is_generated": False,
                     "trust_tier": "raw_authoritative",
                     "metadata": {"brd_version": version_label, "file_name": input_file.name},
+                }
+            )
+
+        # Store each table atomically as `brd_table` (never split mid-row; stitched across page breaks)
+        for t_idx, tbl_text in enumerate(table_blocks, start=1):
+            t_uid = f"u_{_sha256(f'{source_id}:{outline_id}:tbl:{t_idx}')[:20]}"
+            if first_unit_id is None:
+                first_unit_id = t_uid
+            tbl_prefix = f"{prefix} | Table {t_idx}"
+            result.units.append(
+                {
+                    "unit_id": t_uid,
+                    "project_id": project_id,
+                    "snapshot_id": snapshot_id,
+                    "source_id": source_id,
+                    "unit_type": "brd_table",
+                    "parent_unit_id": outline_id,
+                    "outline_node_id": outline_id,
+                    "symbol_or_path": f"{input_file.name}:{page_span}#table-{t_idx}",
+                    "heading_path": heading_path,
+                    "content": tbl_text,
+                    "context_prefix": tbl_prefix,
+                    "indexed_text": f"{tbl_prefix}\n{tbl_text}",
+                    "content_sha256": _sha256(tbl_text),
+                    "pdf_page_start": sec["page_start"],
+                    "pdf_page_end": sec["page_end"],
+                    "printed_page_label": str(sec["page_start"]),
+                    "parser_version": parser_version,
+                    "is_generated": False,
+                    "trust_tier": "raw_authoritative",
+                    "metadata": {
+                        "brd_version": version_label,
+                        "file_name": input_file.name,
+                        "atomic_table": True,
+                        "stitched_pages": sec["page_start"] != sec["page_end"],
+                    },
                 }
             )
 

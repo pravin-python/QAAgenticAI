@@ -87,6 +87,6 @@ Each item below was listed as a known weakness; each now has code and tests (`te
 
 - The support checker scores words, then embeddings, then (optionally) a judge; thresholds are untuned defaults.
 - Concept extraction is pattern-based (Definition / Theorem / Example …); books with other conventions need extra markers.
-- Generated tests are scaffolds: smoke tests plus honest skips, not full behavioural suites. *(Phase 4C plans a sandboxed `src/execution/playwright_runner.py`, pre-built e-commerce QA `playbooks/`, and closed-loop failure artifact triage → `qa_troubleshooter` → `lesson_gate.py`; see [03_IMPLEMENTATION_ROADMAP.md](03_IMPLEMENTATION_ROADMAP.md).)*
+- Generated tests are scaffolds: smoke tests plus honest skips, not full behavioural suites. *(Phase 4C built the sandboxed [playwright_runner.py](../../src/execution/playwright_runner.py), e-commerce QA [playbooks.py](../../src/frameworks/playbooks.py) (`storefront_e2e`, `admin_api`), closed-loop failure [triage_loop.py](../../src/execution/triage_loop.py), and CLI `qa_kb.py run-qa` / `link-repos`. Phase 5 adds multimodal Vision screenshot triage for UI-only defects; see [03_IMPLEMENTATION_ROADMAP.md](03_IMPLEMENTATION_ROADMAP.md).)*
 - The review bot sees the snapshot as of the last ingest; files added after it are listed as unknown.
 - Nothing here has been run against live GitHub, Jira or Linear servers: HTTP calls are tested with fakes.

@@ -125,6 +125,18 @@ _builtin("nestjs", "NestJS", ["https://docs.nestjs.com/"], ["docs.nestjs.com"])
 _builtin("express", "Express", ["https://expressjs.com/en/guide/routing.html"], ["expressjs.com"])
 _builtin("spring-boot", "Spring Boot", ["https://docs.spring.io/spring-boot/"], ["docs.spring.io"])
 _builtin("rails", "Ruby on Rails", ["https://guides.rubyonrails.org/"], ["guides.rubyonrails.org"])
+_builtin(
+    "shopify", "Shopify (Liquid / Hydrogen / Apps)",
+    ["https://shopify.dev/docs/storefronts/themes", "https://shopify.dev/docs/apps", "https://shopify.dev/docs/api/liquid"],
+    ["shopify.dev"],
+    ["https://shopify.dev/docs/storefronts/themes/best-practices"],
+)
+_builtin(
+    "shopware6", "Shopware 6",
+    ["https://developer.shopware.com/docs/guides/", "https://developer.shopware.com/docs/concepts/"],
+    ["developer.shopware.com"],
+    ["https://developer.shopware.com/docs/guides/plugins/plugins/plugin-fundamentals/"],
+)
 
 
 def _merge_yaml_seeds(settings: AppSettings) -> None:

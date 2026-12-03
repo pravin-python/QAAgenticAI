@@ -105,6 +105,34 @@ def _scope_unit_types(scope: str) -> Optional[List[str]]:
     return None
 
 
+def maybe_generate_hyde_snippet(
+    query: str,
+    registry: ProviderRegistry,
+) -> Optional[str]:
+    """
+    Eval-gated HyDE helper: generate a short hypothetical technical code/BRD passage to bridge
+    business terms and framework-specific symbols ONLY inside the dense vector branch.
+    Never returned to agents as citable evidence.
+    """
+    try:
+        llm = registry.get_llm_client()
+        snippet = llm.complete(
+            prompt=(
+                "Write a concise 3-4 line technical code or specification excerpt that would directly answer "
+                "this engineering/QA query. Include likely class names, hook/route patterns, or rule terms. "
+                "Output ONLY the hypothetical excerpt.\n\n"
+                f"Query: {query}"
+            ),
+            temperature=0.0,
+            max_tokens=160,
+        )
+        cleaned = (snippet or "").strip()
+        return cleaned[:800] if cleaned else None
+    except Exception as exc:
+        logger.warning("HyDE generation failed, continuing with original query vectors: %s", exc)
+        return None
+
+
 def _lexical_search(
     conn: Any,
     caps: PostgresCapabilities,
@@ -113,12 +141,14 @@ def _lexical_search(
     query: str,
     unit_types: Optional[List[str]],
     limit: int = 40,
+    source_ids: Optional[List[str]] = None,
 ) -> Tuple[List[Tuple[str, float]], str]:
     """Returns (hits, engine) where engine is 'bm25' or 'fts_or' (built-in ranking, weaker)."""
     or_q = _build_or_tsquery(query)
     if not or_q:
         return [], "none"
     type_clause = "AND unit_type = ANY(%s)" if unit_types else ""
+    source_clause = "AND source_id = ANY(%s)" if source_ids else ""
     with conn.cursor() as cur:
         if caps.has_pg_textsearch:
             try:
@@ -130,11 +160,13 @@ def _lexical_search(
                       AND snapshot_id = %s
                       AND valid_until IS NULL
                       {type_clause}
+                      {source_clause}
                     ORDER BY indexed_text <@> %s
                     LIMIT %s
                     """,
                     [query, project_id, snapshot_id]
                     + ([unit_types] if unit_types else [])
+                    + ([source_ids] if source_ids else [])
                     + [query, limit],
                 )
                 return [(r["unit_id"], float(r["score"])) for r in cur.fetchall()], "bm25"
@@ -146,6 +178,8 @@ def _lexical_search(
         params = [or_q, project_id, snapshot_id]
         if unit_types:
             params.append(unit_types)
+        if source_ids:
+            params.append(source_ids)
         params.append(or_q)
         params.append(limit)
         cur.execute(
@@ -157,6 +191,7 @@ def _lexical_search(
               AND snapshot_id = %s
               AND valid_until IS NULL
               {type_clause}
+              {source_clause}
               AND to_tsvector('english', indexed_text) @@ to_tsquery('english', %s)
             ORDER BY score DESC
             LIMIT %s
@@ -174,11 +209,13 @@ def _symbol_search(
     query: str,
     unit_types: Optional[List[str]],
     limit: int = 25,
+    source_ids: Optional[List[str]] = None,
 ) -> List[Tuple[str, float]]:
     tokens = [t for t in re.findall(r"[A-Za-z0-9_./:-]{3,}", query) if t.lower() not in HINGLISH_HINTS]
     if not tokens:
         return []
     type_clause = "AND unit_type = ANY(%s)" if unit_types else ""
+    source_clause = "AND source_id = ANY(%s)" if source_ids else ""
     best_scores: Dict[str, float] = {}
     with conn.cursor() as cur:
         for tok in tokens[:5]:
@@ -187,6 +224,8 @@ def _symbol_search(
                 params: List[Any] = [tok, project_id, snapshot_id]
                 if unit_types:
                     params.append(unit_types)
+                if source_ids:
+                    params.append(source_ids)
                 params.extend([like_pat, tok, limit])
                 cur.execute(
                     f"""
@@ -197,6 +236,7 @@ def _symbol_search(
                       AND valid_until IS NULL
                       AND symbol_or_path IS NOT NULL
                       {type_clause}
+                      {source_clause}
                       AND (symbol_or_path ILIKE %s OR symbol_or_path %% %s)
                     ORDER BY score DESC
                     LIMIT %s
@@ -207,6 +247,8 @@ def _symbol_search(
                 params = [project_id, snapshot_id]
                 if unit_types:
                     params.append(unit_types)
+                if source_ids:
+                    params.append(source_ids)
                 params.extend([like_pat, limit])
                 cur.execute(
                     f"""
@@ -217,6 +259,7 @@ def _symbol_search(
                       AND valid_until IS NULL
                       AND symbol_or_path IS NOT NULL
                       {type_clause}
+                      {source_clause}
                       AND symbol_or_path ILIKE %s
                     LIMIT %s
                     """,
@@ -239,14 +282,14 @@ def _vector_search(
     query_vec: List[float],
     unit_types: Optional[List[str]],
     limit: int = 40,
+    source_ids: Optional[List[str]] = None,
 ) -> Tuple[List[Tuple[str, float]], str]:
     """Returns (hits, engine) where engine is 'pgvector' or 'numpy_scan' (dev fallback)."""
     type_clause = "AND ku.unit_type = ANY(%s)" if unit_types else ""
+    source_clause = "AND ku.source_id = ANY(%s)" if source_ids else ""
     with conn.cursor() as cur:
         if caps.has_pgvector:
             vec_literal = "[" + ",".join(f"{x:.6f}" for x in query_vec) + "]"
-            # HNSW first, when `create-ann-index` built one for this model: take the nearest candidates from the index, then
-            # keep those that belong to this snapshot and scope. Too few survivors, or any error: use the exact scan below.
             try:
                 from src.db.ann import ann_dims
 
@@ -256,6 +299,8 @@ def _vector_search(
                     params = [vec_literal, project_id, model_id, vec_literal, over, snapshot_id]
                     if unit_types:
                         params.append(unit_types)
+                    if source_ids:
+                        params.append(source_ids)
                     cur.execute(
                         f"""
                         WITH cand AS (
@@ -267,7 +312,7 @@ def _vector_search(
                         )
                         SELECT cand.unit_id, cand.score FROM cand
                         JOIN knowledge_units ku ON ku.project_id = cand.project_id AND ku.unit_id = cand.unit_id
-                        WHERE ku.snapshot_id = %s AND ku.valid_until IS NULL {type_clause}
+                        WHERE ku.snapshot_id = %s AND ku.valid_until IS NULL {type_clause} {source_clause}
                         ORDER BY cand.score DESC
                         LIMIT {int(limit)}
                         """,
@@ -284,6 +329,8 @@ def _vector_search(
                 params: List[Any] = [vec_literal, project_id, snapshot_id, model_id]
                 if unit_types:
                     params.append(unit_types)
+                if source_ids:
+                    params.append(source_ids)
                 params.extend([vec_literal, limit])
                 cur.execute(
                     f"""
@@ -298,6 +345,7 @@ def _vector_search(
                       AND ue.embed_status = 'ready'
                       AND ue.embedding_halfvec IS NOT NULL
                       {type_clause}
+                      {source_clause}
                     ORDER BY ue.embedding_halfvec <=> %s::halfvec
                     LIMIT %s
                     """,
@@ -312,6 +360,8 @@ def _vector_search(
         params = [project_id, snapshot_id, model_id]
         if unit_types:
             params.append(unit_types)
+        if source_ids:
+            params.append(source_ids)
         cur.execute(
             f"""
             SELECT ku.unit_id, ue.embedding_arr
@@ -325,6 +375,7 @@ def _vector_search(
               AND ue.embed_status = 'ready'
               AND ue.embedding_arr IS NOT NULL
               {type_clause}
+              {source_clause}
             """,
             params,
         )
@@ -380,6 +431,87 @@ def _select_with_wiki_cap(
     return chosen
 
 
+def _one_hop_graph_context(
+    conn: Any,
+    project_id: str,
+    snapshot_id: int,
+    results: List[Dict[str, Any]],
+    limit: int = 20,
+) -> Dict[str, Any]:
+    """
+    Auto 1-hop graph context bundle for top code search hits:
+    pulls directly connected wiring/call edges (`kg_edges`), cross-repo `api_contract_link` edges,
+    and admitted module `lessons` in a single read-only query.
+    """
+    paths = []
+    for r in results[:4]:
+        if r.get("unit_type") in {"code_symbol", "code_file"} and r.get("symbol_or_path"):
+            p = r["symbol_or_path"].split("::")[0]
+            if p and p not in paths:
+                paths.append(p)
+    if not paths:
+        return {"edges": [], "cross_repo": [], "lessons": []}
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT node_id, community_id FROM kg_nodes
+            WHERE project_id = %s AND snapshot_id = %s AND source_path = ANY(%s)
+            LIMIT 30
+            """,
+            (project_id, snapshot_id, paths),
+        )
+        hit_nodes = cur.fetchall()
+        node_ids = [n["node_id"] for n in hit_nodes]
+        communities = sorted({n["community_id"] for n in hit_nodes if n.get("community_id")})
+        edges_out: List[Dict[str, Any]] = []
+        if node_ids:
+            cur.execute(
+                """
+                SELECT src_node_id, dst_node_id, edge_kind, scope, provenance_tag, evidence_span, properties
+                FROM kg_edges
+                WHERE project_id = %s AND snapshot_id = %s
+                  AND (src_node_id = ANY(%s) OR dst_node_id = ANY(%s))
+                LIMIT %s
+                """,
+                (project_id, snapshot_id, node_ids, node_ids, limit),
+            )
+            edges_out = [dict(r) for r in cur.fetchall()]
+        cross_out: List[Dict[str, Any]] = []
+        if node_ids:
+            try:
+                cur.execute(
+                    """
+                    SELECT src_project_id, src_node_id, dst_project_id, dst_node_id, edge_kind, api_path, method, evidence_span
+                    FROM cross_repo_edges
+                    WHERE (src_project_id = %s AND src_node_id = ANY(%s))
+                       OR (dst_project_id = %s AND dst_node_id = ANY(%s))
+                    LIMIT 10
+                    """,
+                    (project_id, node_ids, project_id, node_ids),
+                )
+                cross_out = [dict(r) for r in cur.fetchall()]
+            except Exception:
+                conn.rollback()
+        lessons_out: List[Dict[str, Any]] = []
+        if communities:
+            try:
+                cur.execute(
+                    """
+                    SELECT lesson_id, module, symptom, root_cause, fix, confirmations, evidence
+                    FROM lessons
+                    WHERE project_id = %s AND status = 'admitted' AND module = ANY(%s)
+                    ORDER BY confirmations DESC
+                    LIMIT 10
+                    """,
+                    (project_id, communities),
+                )
+                lessons_out = [dict(r) for r in cur.fetchall()]
+            except Exception:
+                conn.rollback()
+    return {"edges": edges_out, "cross_repo": cross_out, "lessons": lessons_out}
+
+
 def _hybrid_search_core(
     project_id: str,
     query: str,
@@ -388,18 +520,31 @@ def _hybrid_search_core(
     merge_siblings: bool = False,
     settings: Optional[AppSettings] = None,
     registry: Optional[ProviderRegistry] = None,
+    source_ids: Optional[List[str]] = None,
+    expand_parent: bool = False,
+    use_hyde: bool = False,
+    expand_graph: bool = False,
+    use_cag: bool = False,
 ) -> Dict[str, Any]:
     """
     Unified Hybrid Search Router:
-    1. Optional Hinglish -> English dual-branch rewrite
-    2. BM25/FTS (OR semantics) + pg_trgm Symbol Search + Vector Cosine Search
-    3. Reciprocal Rank Fusion (RRF)
-    4. Cross-Encoder Reranking (NVIDIA NIM default / NoOp fallback)
-    5. Optional HiChunk sibling auto-merge
+    1. Optional CAG (<100K tokens) preload as citable `tool_result` spans (eval-gated)
+    2. Optional Hinglish -> English dual-branch rewrite + optional HyDE vector query
+    3. BM25/FTS (OR semantics) + pg_trgm Symbol Search + Vector Cosine Search (filtered by `source_ids`)
+    4. Reciprocal Rank Fusion (RRF)
+    5. Cross-Encoder Reranking (NVIDIA NIM default / NoOp fallback)
+    6. Optional HiChunk sibling auto-merge / single-hit parent expansion & auto 1-hop graph context bundle
     """
     settings = settings or get_settings()
     registry = registry or get_provider_registry()
     unit_types = _scope_unit_types(scope)
+
+    if use_cag:
+        from src.retrieval.context_router import build_cag_tool_results
+
+        cag_res = build_cag_tool_results(project_id, scope=scope, source_ids=source_ids, settings=settings)
+        if cag_res.get("mode") == "cag" and cag_res.get("results"):
+            return cag_res
 
     with get_connection(settings.database_url) as conn:
         caps = detect_capabilities(conn)
@@ -427,17 +572,20 @@ def _hybrid_search_core(
 
         rewritten = maybe_rewrite_hinglish_query(query, settings, registry)
         queries = [query] + ([rewritten] if rewritten else [])
+        hyde_snippet = maybe_generate_hyde_snippet(rewritten or query, registry) if use_hyde else None
 
         rrf_scores: Dict[str, float] = defaultdict(float)
         branch_ranks: Dict[str, Dict[str, int]] = defaultdict(dict)
         symbol_weight, rrf_k = fusion_params(settings)
         engines: Dict[str, str] = {"lexical": "none", "vector": "off", "reranker": "none"}
+        if hyde_snippet:
+            engines["hyde"] = "active"
         degraded: List[str] = []
 
         # Lexical & Symbol branches
         for q_idx, qtext in enumerate(queries):
             lex_hits, lex_engine = _lexical_search(
-                conn, caps, project_id, snapshot_id, qtext, unit_types, limit=40
+                conn, caps, project_id, snapshot_id, qtext, unit_types, limit=40, source_ids=source_ids
             )
             if lex_engine != "none":
                 engines["lexical"] = lex_engine
@@ -445,7 +593,9 @@ def _hybrid_search_core(
                 rrf_scores[uid] += 1.0 / (rrf_k + rank)
                 branch_ranks[uid][f"lexical_q{q_idx}"] = rank
 
-            sym_hits = _symbol_search(conn, caps, project_id, snapshot_id, qtext, unit_types, limit=25)
+            sym_hits = _symbol_search(
+                conn, caps, project_id, snapshot_id, qtext, unit_types, limit=25, source_ids=source_ids
+            )
             for rank, (uid, _score) in enumerate(sym_hits, start=1):
                 rrf_scores[uid] += symbol_weight / (rrf_k + rank)
                 branch_ranks[uid][f"symbol_q{q_idx}"] = rank
@@ -458,10 +608,11 @@ def _hybrid_search_core(
                     provider_name=embed_provider,
                     allow_offline_fallback=True,
                 )
-                for q_idx, qtext in enumerate(queries):
+                vec_queries = list(queries) + ([hyde_snippet] if hyde_snippet else [])
+                for q_idx, qtext in enumerate(vec_queries):
                     qvec = embedder.embed_query(qtext)
                     vec_hits, vec_engine = _vector_search(
-                        conn, caps, project_id, snapshot_id, active_model_id, qvec, unit_types, limit=40
+                        conn, caps, project_id, snapshot_id, active_model_id, qvec, unit_types, limit=40, source_ids=source_ids
                     )
                     engines["vector"] = vec_engine
                     for rank, (uid, _score) in enumerate(vec_hits, start=1):
@@ -532,14 +683,15 @@ def _hybrid_search_core(
         engines["reranker"] = rerank_used
         final_pairs = _select_with_wiki_cap(ranked_pairs, top_k, cap_wiki)
 
-        # Optional HiChunk Auto-Merge for dense BRD sections when multiple siblings hit
+        # Optional HiChunk Auto-Merge (merge_siblings: >=2 hits under same outline; expand_parent: >=1 hit)
         merged_outline_content: Dict[str, str] = {}
-        if merge_siblings:
+        if merge_siblings or expand_parent:
+            min_hits = 1 if expand_parent else 2
             outline_counts: Dict[str, int] = defaultdict(int)
             for u, _ in final_pairs:
                 if u.get("outline_node_id"):
                     outline_counts[u["outline_node_id"]] += 1
-            dense_outlines = [oid for oid, cnt in outline_counts.items() if cnt >= 2]
+            dense_outlines = [oid for oid, cnt in outline_counts.items() if cnt >= min_hits]
             if dense_outlines:
                 with conn.cursor() as cur:
                     cur.execute(
@@ -607,7 +759,7 @@ def _hybrid_search_core(
                 }
             )
 
-        return {
+        out: Dict[str, Any] = {
             "project_id": project_id,
             "snapshot_id": snapshot_id,
             "rewritten_query": rewritten,
@@ -617,6 +769,9 @@ def _hybrid_search_core(
             "citation_rule": "Copy a result's `citation` string verbatim inside [ ]. Only results with citable=true are evidence.",
             "results": results,
         }
+        if expand_graph:
+            out["graph_context"] = _one_hop_graph_context(conn, project_id, snapshot_id, results)
+        return out
 
 
 _DOC_SOURCE = re.compile(r"doc:([A-Za-z0-9_.\-]+)\s")
@@ -637,6 +792,11 @@ def hybrid_search(
     merge_siblings: bool = False,
     settings: Optional[AppSettings] = None,
     registry: Optional[ProviderRegistry] = None,
+    source_ids: Optional[List[str]] = None,
+    expand_parent: bool = False,
+    use_hyde: bool = False,
+    expand_graph: bool = False,
+    use_cag: bool = False,
 ) -> Dict[str, Any]:
     """
     Hybrid search (see `_hybrid_search_core`). Scope `book` returns only reference-book pages and scope `brd` only BRD
@@ -645,12 +805,20 @@ def hybrid_search(
     settings = settings or get_settings()
     wanted = (scope or "all").lower().strip()
     if wanted not in {"book", "brd"}:
-        return _hybrid_search_core(project_id, query, scope, top_k, merge_siblings, settings, registry)
+        return _hybrid_search_core(
+            project_id, query, scope, top_k, merge_siblings, settings, registry,
+            source_ids=source_ids, expand_parent=expand_parent, use_hyde=use_hyde,
+            expand_graph=expand_graph, use_cag=use_cag,
+        )
     books = _book_source_ids(project_id, settings)
     if wanted == "book" and not books:
         return {"project_id": project_id, "results": [], "engines": {}, "degraded": ["no_book_ingested"],
                 "message": "No reference book is ingested for this project. Say so instead of teaching from memory."}
-    res = _hybrid_search_core(project_id, query, "brd", min(20, max(top_k * 3, top_k)), merge_siblings, settings, registry)
+    res = _hybrid_search_core(
+        project_id, query, "brd", min(20, max(top_k * 3, top_k)), merge_siblings, settings, registry,
+        source_ids=source_ids, expand_parent=expand_parent, use_hyde=use_hyde,
+        expand_graph=expand_graph, use_cag=use_cag,
+    )
     kept = []
     for r in res.get("results", []):
         m = _DOC_SOURCE.search(r.get("citation") or "")

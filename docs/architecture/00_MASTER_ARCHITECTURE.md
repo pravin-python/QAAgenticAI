@@ -1,6 +1,6 @@
 # QAAgenticAI — Master Tri-Store Knowledge Base Architecture
 
-> **Status:** Authoritative Engineering Specification (Aligned with Phases 1–3 Built + Phase 4 Multi-Framework, Retrieval & Live QA Roadmap)  
+> **Status:** Authoritative Engineering Specification (Phases 1–4 Built & Tested · Phase 5 Production Hardening & Golden Eval Planned)  
 > **Runtime Stack:** Python 3.10+ · Google ADK · PostgreSQL 17 (`pgvector`, `pg_trgm`, `pgcrypto`) · Dynamic Multi-Provider Registry (NVIDIA NIM default, Gemini, OpenAI, Ollama) · Git-Versioned Markdown Wiki
 
 ---
@@ -59,7 +59,7 @@ Never edited by any LLM or agent. Every ingested artifact is stored with its SHA
 ├── git_mirror/                  # Full checked-out Git mirror (preserves .git commit history AND allows direct AST/Tree-sitter/wiring parsing)
 ├── brd/                         # Original immutable BRD files (e.g., <sha12>_BRD_v1.pdf, converted PDF if DOCX)
 ├── books/                       # Large reference books, RFCs, compliance manuals (Built, Phase 2)
-└── test_runs/<run_id>/          # Live Playwright/API execution artifacts: junit.xml, console, 4xx/5xx, DOM, screenshots (Planned, Phase 4)
+└── test_runs/<run_id>/          # Live Playwright/Pytest artifacts: junit.xml, console_logs.json, network_errors.json, dom_snapshot.html, failure.png, run_summary.json (Built, Phase 4C)
 ```
 
 > **Engineering Note (Checked-out Mirror vs Bare Repo):** Using a checked-out mirror (`git_mirror/`) instead of a bare repo (`git_mirror.git/`) lets Tree-sitter, deterministic Python AST parsers, and framework wiring extractors read files directly on disk while retaining full `.git` history and exact `commit_sha` provenance. `read_source` still reads pinned commits via `git show <commit>:<path>`, never the working tree.
@@ -95,7 +95,7 @@ A standalone local Git repository per project (never polluting the application's
 ├── customizations/       # Framework wiring found in the repo (overrides, plugins, observers, routes, frontend, problems), every row cited file:line@commit
 └── lessons/              # Scoped root-cause & fix learnings from QA failures (with confirmation count)
 
-<DATA_DIR>/knowledge/_frameworks/<framework>/<version>/   # Framework pack shared by all projects on that version (Built, on demand; optional playbooks/ planned in Phase 4)
+<DATA_DIR>/knowledge/_frameworks/<framework>/<version>/   # Framework pack shared by all projects on that version (Built, on demand; e-commerce QA playbooks in src/frameworks/playbooks.py)
 <DATA_DIR>/raw_store/_frameworks/<framework>/<version>/pages/   # Fetched official-doc snapshots (URL, fetch time, SHA-256)
 ```
 
@@ -130,8 +130,8 @@ derived_from:
 | `requirements/` | Document Analyst + Compiler | Phase 1 (Built) | BRD ingest / QA verification status update |
 | `architecture/` | Code Analyst + Compiler | Phase 1.5 | Repo ingest (APIs, manifests, DB models) |
 | `workflows/` | Code Analyst + Compiler | Phase 1.5 | Repo + BRD cross-link compilation |
-| `customizations/` | Framework wiring extractor + `customizations.py` | Phase 1.6 (Built for Magento 2) | Repo ingest / incremental sync; generated from graph edges only, never hand-edited |
-| `_frameworks/<fw>/<ver>/` | Framework research fan-out (deep-research skill) + human review of `rules.yaml` | Phase 1.6 (Built, on demand) | Framework version change or pack refresh |
+| `customizations/` | Framework wiring extractors + `customizations.py` | Phase 1.6 & 4A (Built: Magento 2 + Shopify, Shopware 6, Laravel/WP, Django/FastAPI, JS/TS) | Repo ingest / incremental sync; generated from graph edges only, never hand-edited |
+| `_frameworks/<fw>/<ver>/` | Framework research fan-out (`deep-research` + `framework-pack-synthesizer` skills) + human review of `rules.yaml` + QA playbooks (`playbooks.py`) | Phase 1.6 & 4C (Built) | Framework version change or pack refresh |
 | `concepts/` | Document Analyst + Compiler | Phase 2 | Reference book / glossary ingest |
 | `tasks/` | PM / Coordinator Agent | Phase 2 | Task creation, PR merge, QA run |
 | `decisions/` | Solutions Architect / Humans | Phase 2 | Architecture Decision Record creation |
@@ -164,7 +164,18 @@ All LLM, embedding, and reranker integrations are decoupled behind a dynamic con
 4. **Bi-Temporal History (No Silent Deletes):** Historical requirements, code facts, and snapshots remain auditable via `valid_from` / `valid_until` timestamps and Git wiki commits.
 5. **Programmatic Abstention:** Enforced in code, not only in the prompt. An answer is retried once and then replaced by `"No evidence found in the knowledge base."` (with the queries searched and the citations that failed) when it cites a span no tool returned, cites nothing after using `search`/`read_source`, or was produced without calling any tool. See 02, section 3.4.
 6. **No Silent Degradation:** If a search branch or the reranker fails, or the lexical branch runs on the weak fallback, the result says so in `engines` and `degraded`. Retrieval never quietly returns worse results.
-7. **Measure Before Changing:** Retrieval changes and any move from one agent to several are judged with `qa_kb.py eval` on a golden question set, not by inspection.
+7. **Measure Before Changing:** Retrieval changes (HyDE, CAG `<100K`, auto 1-hop graph bundling, fusion weights) and any move from one agent to several are judged with `qa_kb.py eval` on a golden question set, not by inspection.
+8. **Zero-Hallucination & Safe KB Update Problem-Solution Matrix:**
+
+| Problem / Failure Mode | Built Defense in QAAgenticAI | Remaining Phase 5 Hardening |
+|---|---|---|
+| Agent fabricates file path, line range, or BRD page | Per-question **Evidence Ledger** (`evidence.py`) + **Citation Verifier** (`citation_verifier.py`) + 1 retry → programmatic abstention (`grounding.py`) | Multi-framework golden eval (`>=95%` accuracy) |
+| Cited span exists but does not support the claim | **Per-claim Support Check** (`support_check.py`: lexical overlap + optional LLM judge for dispute band) | Tune overlap threshold on golden set |
+| Prompt injection inside repo README, code comments, or web pages | `PROJECT_OVERVIEW.md` generated from sanitized facts only (`safe_inline`); CAG `<100K` (`context_router.py`) returned strictly as `tool_result` spans, never dumped into system prompt; Playwright runner uses allowlisted staging URLs only | Add hostile-README golden test |
+| Agent misses framework XML/hook/route/template wiring | Deterministic extractors for **Magento 2, Shopify, Shopware 6, Laravel/WordPress, Django/FastAPI, React/Next/Express/Nest/Angular** + **Cross-Repo `api_contract_link`** (`cross_repo.py`) | Add JS/TS Tree-sitter grammar & SQL area composite index + `area_ambiguity` flag |
+| Tables or multi-step BRD rules cut in half | Atomic `brd_table` extraction (`brd_parser.py`) + `merge_siblings=True` & single-hit `expand_parent=True` inside `search()` | Add scanned-PDF OCR/VLM fallback + Gate #6 (PDF bookmarks check) |
+| Flaky tests or duplicate failures pollute agent memory | **Lesson Admission Gate** (`lesson_gate.py`): failure alone stays hidden `.candidates/lessons.jsonl`; only **failed-before → passed-after** re-runs (`triage_loop.admit_verified_fix`) admit to `lessons/<module>.md` with deterministic **cosine `>= 0.85` semantic dedup** | Wire Playwright **Vision screenshot triage** for UI-only failures (no HTTP 500) |
+| KB drifts stale or breaks during rebuild | Atomic `active_snapshot_id` cut-over, carry-forward inside publish transaction, `body_sha256` + `callers_sha256` diff (`sync_engine.py`), and Doorstop suspect-link flagging (`lifecycle.py`) | Live production PostgreSQL 17 (`pg_textsearch` + HNSW) smoke test |
 
 ---
 
@@ -191,8 +202,8 @@ QAAgenticAI/
 │   ├── seeds/                                # Initial domain seeds & schema definitions
 │   └── queries/                              # Optimized SQL routines (fast graph walk, suspect link check)
 │   # Logical tables managed in PostgreSQL 17+:
-│   #   sources & knowledge_units · kg_nodes & kg_edges · trace_links ·
-│   #   facts (bi-temporal) · events (append-only) · unit_embeddings · eval_questions & eval_runs
+│   #   sources & knowledge_units · kg_nodes & kg_edges · cross_repo_edges · trace_links ·
+│   #   facts (bi-temporal) · events (append-only) · tasks · lessons · test_runs · unit_embeddings · eval_questions & eval_runs
 │
 ├── config/                                   # Central configuration & environments
 │   ├── base.yaml                             # Global settings (chunk size, rate limits)
@@ -243,7 +254,7 @@ QAAgenticAI/
 │   ├── code_intelligence/
 │   │   ├── SKILL.md
 │   │   ├── ast_tree_sitter.py                # Python AST + Tree-sitter symbol & caller-graph generator
-│   │   └── wiring_extractors.py              # Multi-framework wiring extractors (Magento 2 built; Shopify/Shopware/Laravel/WP/Django/JS Phase 4)
+│   │   └── wiring_extractors.py              # Multi-framework wiring extractors (Built: Magento 2, Shopify, Shopware 6, Laravel/WP, Django/FastAPI, JS/TS)
 │   ├── qa_verification/                      # QA Agent Specific Skills
 │   │   ├── SKILL.md                          # QA verification rules (citation ledger, source check)
 │   │   ├── verify_citation_spans.py          # Page/line & evidence ledger span verifier

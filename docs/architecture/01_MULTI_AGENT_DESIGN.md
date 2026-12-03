@@ -16,7 +16,7 @@ The system is organized into two distinct groups:
 |---|---|---|---|---|---|
 | **1** | **Ingestion & Security Agent** | Deterministic Python | Receives Git repos, BRDs, and reference books; computes SHA-256 fingerprints; quarantines `.env`, private keys, and secrets before parsing. | Clean raw files in `raw_store/<project>/` + `sources/*.md` metadata cards. | [git_ingestor.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/git_ingestor.py), [secrets_gate.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/secrets_gate.py) |
 | **2** | **Document & Book Analyst Agent** | Deterministic Python (Docling / pypdf + 5 Gates) | Converts DOCX→PDF (LibreOffice), parses PDFs/DOCX/MD, runs 5 per-page quality gates against PDF text layer, builds PageIndex ToC tree, extracts atomic `REQ-*` items. | `outline/*.md`, `outline_nodes`, `requirements/REQ-*.md`, page-grounded `brd_chunk` units. | [brd_parser.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/brd_parser.py) |
-| **3** | **Code & Graph Analyst Agent** | Deterministic Python (AST + Tree-sitter + NetworkX + Wiring Extractors) | Runs zero-LLM Python AST, Tree-sitter PHP, multi-framework wiring extractors (Magento 2 built; Shopify/Shopware/Laravel/WP/Django/JS planned in Phase 4) + Louvain clustering; computes `body_sha256` & `callers_sha256`; extracts API endpoints & manifests. *(Graphify CLI is not used.)* | `kg_nodes`, `kg_edges`, logical module communities, endpoint/manifest `facts`. | [code_analyzer.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/code_analyzer.py) |
+| **3** | **Code & Graph Analyst Agent** | Deterministic Python (AST + Tree-sitter + NetworkX + Multi-Framework Wiring Extractors) | Runs zero-LLM Python AST, Tree-sitter PHP, and deterministic wiring extractors for **Magento 2, Shopify, Shopware 6, Laravel/WordPress, Django/FastAPI, and React/Next/Express/NestJS/Angular** + Louvain clustering + cross-repo `api_contract_link`; computes `body_sha256` & `callers_sha256`; extracts API endpoints & manifests. *(Graphify CLI is not used.)* | `kg_nodes`, `kg_edges`, `cross_repo_edges`, logical module communities, endpoint/manifest `facts`. | [code_analyzer.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/code_analyzer.py), [framework_wiring.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/framework_wiring.py) |
 | **4** | **Knowledge Compiler Agent** | Deterministic + Optional LLM (NVIDIA NIM default) | Compiles structured Markdown wiki articles (`PROJECT_OVERVIEW.md`, `INDEX.md`, `architecture/`, `modules/`, `workflows/`, `requirements/`, `concepts/`) with `derived_from` hashes and contextual search chunks. | Draft wiki articles + `wiki_chunk` units for hybrid search. | [wiki_compiler.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/wiki_compiler.py) |
 | **5** | **Citation & Fact Verifier Agent** | Deterministic Gatekeeper | Validates every compiled article (ETF entity-existence check against the code graph) and every agent answer: each citation must match a span the tools returned during that question (the evidence ledger). Answers that fail are retried once and then replaced by an abstention. | Promotes articles to `status: verified` OR rejects with exact error list (max 2 compiler retries before `status: draft` quarantine). For answers: `grounded`, `abstained` or `rejected`. | [wiki_compiler.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/wiki_compiler.py), [citation_verifier.py](file:///e:/Django_project/internal/QAAgenticAI/src/retrieval/citation_verifier.py) |
 | **6** | **Sync & Impact Agent** | Deterministic Hash-Diff Engine | Triggered on Git commit/webhook, BRD v2 upload, or QA test result; diffs `body_sha256` & `callers_sha256` and traverses reverse dependencies to mark only affected modules/requirements `stale` and rebuild incrementally. | Incremental `snapshots` publish + updated `INDEX.md` & `log.md`. | [pipeline.py](file:///e:/Django_project/internal/QAAgenticAI/src/ingestion/pipeline.py) *(Phase 1.5 incremental diff)* |
@@ -53,7 +53,7 @@ The system is organized into two distinct groups:
 >
 > **Framework knowledge (Phase 1.6):** a second pipeline identifies the framework of a repository and builds a reusable framework pack with a parallel research fan-out (Framework Detector, Research Coordinator, parallel Researchers, Report Writer, Pack Synthesizer, Pack Verifier, Conformance Runner). Together these form one logical **Framework Knowledge Agent**: it researches a framework in depth (coding structure, how it works, how customization is done, testing, security, upgrades) and stores the result once, so the QA agent can answer "how does this framework behave" from stored official pages instead of memory. Status: built in `src/frameworks/` and `qa_agent/framework_team/` (including the Conformance Runner) and run with `qa_kb.py framework-research` / `framework-check`; first live run documented in doc 04, section 12. The research step runs the repository's `deep-research` skill and `framework-pack-synthesizer` skill. See [04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md); the Magento 2 wiring extractor is specified in [05_MAGENTO2_WIRING_EXTRACTOR.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/05_MAGENTO2_WIRING_EXTRACTOR.md).
 >
-> **Live QA Execution Bridge (Phase 4 Planned):** Agent 10 (`qa_troubleshooter_agent`) will pair with a sandboxed `src/execution/playwright_runner.py` and e-commerce QA `playbooks/` under the Rule of Two (staging URL + sandbox credentials only, zero direct wiki writes; failures emit candidate events, and `lesson_gate.py` admits a lesson only after a fix passes re-run). See [03_IMPLEMENTATION_ROADMAP.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/03_IMPLEMENTATION_ROADMAP.md) Phase 4.
+> **Live QA Execution Bridge (Phase 4C Built):** Agent 10 (`qa_troubleshooter_agent`) pairs with the sandboxed `src/execution/playwright_runner.py`, e-commerce QA `src/frameworks/playbooks.py` (`storefront_e2e`, `admin_api`), and `src/execution/triage_loop.py` under the Rule of Two (allowlisted staging/localhost URLs only, zero direct wiki writes; failures capture `junit.xml`, `console_logs.json`, `network_errors.json`, `dom_snapshot.html`, `failure.png` and emit candidate events; `admit_verified_fix()` promotes a lesson through `lesson_gate.py` + cosine `>= 0.85` dedup ONLY after a fix passes re-run). Phase 5 adds multimodal Vision screenshot analysis for UI-only defects. See [03_IMPLEMENTATION_ROADMAP.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/03_IMPLEMENTATION_ROADMAP.md).
 
 ---
 
@@ -124,6 +124,26 @@ sequenceDiagram
     Dev->>QA: Event 3B: QA Test FAIL & Root-Cause Fix
     QA->>KB: Append structured root cause + fix to lessons/<module>.md (confirmation_count++)
 ```
+
+---
+
+### Workflow 4: Agentic Live QA Testing, Failure Triage & Self-Updating KB Loop (Phase 4C Built)
+
+```mermaid
+flowchart TD
+    KB["Verified Tri-Store KB<br/>(Requirements + Multi-Framework Wiring + Cross-Repo Links + Lessons)"] --> GEN["Playbooks (storefront_e2e / admin_api)<br/>+ test_generator.py"]
+    GEN --> RUN["playwright_runner.py (`qa_kb.py run-qa`)<br/>Allowlisted Staging URL Only (Rule of Two)"]
+    RUN -->|"PASS (marker-linked)"| VER["test_feedback.py<br/>REQ -> verified · Task -> verified · test_runs logged"]
+    RUN -->|"FAIL"| ART["Capture Artifacts in raw/<proj>/test_runs/<run_id>/<br/>junit.xml · console_logs · 4xx/5xx · dom_snapshot · failure.png"]
+    ART --> FB["test_feedback.py<br/>REQ -> failed · Task -> blocked · Hidden Candidate Lesson"]
+    ART --> TRI["triage_loop.py (Read-Only)<br/>Correlate failing URLs -> facts / kg_edges / cross_repo_edges"]
+    TRI --> FIX["Developer / Agent Fix + Re-Run"]
+    FIX -->|"PASS (0 failures, not flaky)"| GATE["admit_verified_fix() -> lesson_gate.py<br/>Cosine >= 0.85 Dedup -> lessons/<module>.md"]
+```
+
+**How this guarantees zero hallucination & fresh KB data during QA:**
+1. **Rich Grounded QA Data:** Agents query one unified `search()` tool supporting `source_ids`/`frameworks` toggles, atomic `brd_table` units, `expand_parent`, optional HyDE (vector-only, never citable), optional CAG `<100K` (`tool_result` spans in ledger), and `expand_graph=True` (1-hop wiring + cross-repo links + admitted module lessons).
+2. **Zero Silent Memory Poisoning:** Failing tests NEVER write straight into `lessons/` or `PROJECT_OVERVIEW.md`; flaky runs are rejected by `admit_verified_fix()`, and semantically duplicate root causes (`cosine >= 0.85`) increment `confirmation_count` deterministically.
 
 ---
 

@@ -647,27 +647,43 @@ def extract_django(ctx: WiringContext, node_ids: Set[str]) -> None:
 
 
 # ======================================================================
-# entry point
+# entry point (unified multi-framework wiring dispatcher)
 # ======================================================================
+SUPPORTED_WIRING_FRAMEWORKS = frozenset({
+    "django", "fastapi", "laravel", "symfony", "wordpress",
+    "shopify", "shopware6",
+    "nextjs", "react", "express", "nestjs", "angular", "vue",
+})
+
+
 def extract_framework_wiring(
     repo_dir: Path, commit_sha: str, frameworks: Iterable[FrameworkFact], php_model: Dict[str, PhpClass], php_files: Dict[str, PhpFile], node_ids: Set[str],
 ) -> WiringContext:
+    from src.ingestion.js_ts_framework_extractor import extract_js_ts_frameworks
+    from src.ingestion.python_web_extractor import extract_django_extras, extract_fastapi
+    from src.ingestion.shopify_extractor import extract_shopify
+    from src.ingestion.shopware_extractor import extract_shopware
+    from src.ingestion.wordpress_extractor import extract_laravel_blade, extract_wordpress
+
     names = {f.framework for f in frameworks}
     ctx = WiringContext(repo_dir, commit_sha, php_model, php_files, [])
     ctx.scan_files()
-    try:
-        if "django" in names:
-            extract_django(ctx, node_ids)
-    except Exception as exc:  # one extractor must never stop the ingest
-        ctx.note("extractor_error", None, None, f"Django wiring failed: {type(exc).__name__}: {exc}")
-    try:
-        if "laravel" in names:
-            extract_laravel(ctx, php_model, php_files)
-    except Exception as exc:
-        ctx.note("extractor_error", None, None, f"Laravel wiring failed: {type(exc).__name__}: {exc}")
-    try:
-        if "symfony" in names:
-            extract_symfony(ctx, php_model, php_files)
-    except Exception as exc:
-        ctx.note("extractor_error", None, None, f"Symfony wiring failed: {type(exc).__name__}: {exc}")
+
+    runners = [
+        ("Django", "django" in names, lambda: (extract_django(ctx, node_ids), extract_django_extras(ctx, node_ids))),
+        ("FastAPI", "fastapi" in names, lambda: extract_fastapi(ctx, node_ids)),
+        ("Laravel", "laravel" in names, lambda: (extract_laravel(ctx, php_model, php_files), extract_laravel_blade(ctx))),
+        ("Symfony", "symfony" in names, lambda: extract_symfony(ctx, php_model, php_files)),
+        ("WordPress", "wordpress" in names, lambda: extract_wordpress(ctx)),
+        ("Shopify", "shopify" in names, lambda: extract_shopify(ctx)),
+        ("Shopware 6", "shopware6" in names, lambda: extract_shopware(ctx, php_model)),
+        ("JS/TS", bool(names & {"nextjs", "react", "express", "nestjs", "angular", "vue"}), lambda: extract_js_ts_frameworks(ctx)),
+    ]
+    for label, enabled, fn in runners:
+        if not enabled:
+            continue
+        try:
+            fn()
+        except Exception as exc:  # one extractor must never stop the ingest
+            ctx.note("extractor_error", None, None, f"{label} wiring failed: {type(exc).__name__}: {exc}")
     return ctx
