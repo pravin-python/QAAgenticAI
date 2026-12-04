@@ -259,7 +259,7 @@ def test_build_pack_end_to_end_then_search_it(kb_env, tmp_path, monkeypatch):
         topics=["customization", "wiring"], settings=kb_env,
     )
     assert result["status"] == "verified", result
-    assert result["pack_project_id"] == "_fw_magento2_2_4" and result["pages_stored"] == 1
+    assert result["pack_project_id"] == "_fwtest_magento2_2_4" and result["pages_stored"] == 1
     assert {"researcher_customization", "researcher_wiring", "report_writer", "pack_synthesizer"} <= set(result["agents_run"])
     pdir = Path(result["pack_dir"])
     assert active_rules(pdir) == []
@@ -276,7 +276,7 @@ def test_build_pack_end_to_end_then_search_it(kb_env, tmp_path, monkeypatch):
         found = search(project, "plugins final methods static methods", scope="framework", top_k=4)
         assert found["results"], found
         top = next(r for r in found["results"] if r["citable"])
-        assert top["citation"].startswith("doc:src_fw_") and top["framework_pack"] == "_fw_magento2_2_4"
+        assert top["citation"].startswith("doc:src_fw_") and top["framework_pack"] == "_fwtest_magento2_2_4"
         page = read_source(top["framework_pack"], top["citation"].split(" ")[0] + " p.1", 1, 120)
         sections = page["sections"]
         assert any("final methods" in s["content"] and s["citable"] for s in sections), page

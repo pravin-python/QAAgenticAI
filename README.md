@@ -169,6 +169,9 @@ QAAgenticAI/
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+# Known-good versions (Python 3.10, tested 2026-12-04): pip install -r requirements.lock.txt
+# Tests need PostgreSQL 17 reachable with the DATABASE_URL in .env; they create and drop their own
+# throwaway databases (qa_test_*), or set TEST_DATABASE_URL.
 
 # Optional (recommended for full layout/table PDF parsing):
 pip install docling

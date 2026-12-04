@@ -186,9 +186,13 @@ def major_minor(version: Optional[str]) -> str:
 
 
 def pack_id(framework: str, version: Optional[str]) -> str:
-    """Pseudo-project id of a pack in PostgreSQL."""
+    """Pseudo-project id of a pack in PostgreSQL. `FRAMEWORK_PACK_PREFIX` (default `_fw_`) lets the tests use a different
+    prefix, so running them inside the real database can never overwrite a real pack's index."""
+    import os
+
     ver = major_minor(version).replace(".", "_")
-    return f"_fw_{re.sub(r'[^a-z0-9]+', '_', framework.lower()).strip('_')}_{ver}"
+    prefix = os.environ.get("FRAMEWORK_PACK_PREFIX") or "_fw_"
+    return f"{prefix}{re.sub(r'[^a-z0-9]+', '_', framework.lower()).strip('_')}_{ver}"
 
 
 def pack_dir(framework: str, version: Optional[str], settings: Optional[AppSettings] = None) -> Path:

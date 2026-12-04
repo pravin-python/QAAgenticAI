@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -8,6 +9,8 @@ import psycopg
 
 from src.db.connection import PostgresCapabilities, detect_capabilities, get_connection
 from src.db.schema import ensure_project_partitions
+
+logger = logging.getLogger(__name__)
 
 
 class KnowledgeRepository:
@@ -213,8 +216,8 @@ class KnowledgeRepository:
             return
         try:
             conn.rollback()
-        except Exception:
-            pass
+        except Exception as exc:  # the statements below then fail loudly with the real cause; keep a trace of this one
+            logger.warning("rollback before restoring carried rows failed: %s", exc)
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT source_id FROM sources WHERE project_id = %s AND (source_type <> %s OR (%s::text IS NOT NULL AND source_id <> %s))",
@@ -351,8 +354,8 @@ class KnowledgeRepository:
         # A failed statement leaves the transaction aborted; clear it or this UPDATE fails too.
         try:
             conn.rollback()
-        except Exception:
-            pass
+        except Exception as exc:  # the UPDATE below then fails loudly with the real cause; keep a trace of this one
+            logger.warning("rollback before marking snapshot %s failed: %s", snapshot_id, exc)
         with conn.cursor() as cur:
             cur.execute(
                 """

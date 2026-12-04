@@ -271,7 +271,9 @@ def test_generated_tests_run_record_and_promote(kb_env, tmp_path):
 # ---------------------------------------------------------------------------
 # HNSW
 # ---------------------------------------------------------------------------
-def test_hnsw_index_is_refused_on_old_pgvector_and_used_by_search(kb_env, tmp_path, monkeypatch):
+def test_hnsw_index_is_refused_on_old_pgvector_and_used_by_search(kb_env, tmp_path, monkeypatch, pg_isolated):
+    if not pg_isolated:
+        pytest.skip("builds a database-wide index with force=True: only in a throwaway database")
     from src.db import ann
     from src.ingestion.pipeline import ingest_repository
     from src.providers.registry import get_provider_registry
