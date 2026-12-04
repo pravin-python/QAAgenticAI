@@ -890,6 +890,110 @@ def cmd_export_graph(
     console.print(Panel(JSON.from_data(out), title=f"Interactive Graph Exported: {project}"))
 
 
+@app.command("chat")
+def cmd_chat(
+    project: Optional[str] = typer.Option(
+        None, "--project", "-p", help="Project slug (defaults to DEFAULT_PROJECT_SLUG from .env)"
+    ),
+    mode: str = typer.Option(
+        "auto",
+        "--mode",
+        help="Agent execution mode: auto | single | team | teach",
+    ),
+    provider: Optional[str] = typer.Option(
+        None, "--provider", help="Override LLM provider dynamically (nvidia | gemini | openai | ollama)"
+    ),
+    model: Optional[str] = typer.Option(None, "--model", help="Override LLM model name"),
+) -> None:
+    """Interactive multi-turn terminal Q&A chat over your Knowledge Base (with live slash commands)."""
+    from rich.markdown import Markdown
+    from qa_agent.chat_session import KnowledgeChatSession
+
+    settings = get_settings()
+    active_project = project or settings.default_project_slug
+    session = KnowledgeChatSession(
+        project_id=active_project,
+        mode=mode,
+        provider_name=provider,
+        model_name=model,
+    )
+
+    console.print(
+        Panel(
+            f"[bold green]QAAgenticAI Interactive Q&A Chat[/bold green]\n"
+            f"Project: [cyan]{session.project_id}[/cyan] · Mode: [cyan]{session.mode}[/cyan] · "
+            f"Provider: [cyan]{session.provider_name or 'default (.env)'}[/cyan]\n"
+            f"[dim]Commands: /mode <auto|single|team|teach>  /provider <name>  /project <slug>  /projects  /status  /clear  /exit[/dim]",
+            title="Live Grounded Knowledge Base",
+        )
+    )
+
+    while True:
+        try:
+            user_input = console.input(f"\n[bold cyan]{session.project_id}[/bold cyan] [dim]({session.mode})[/dim] > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            console.print("\n[dim]Bye![/dim]")
+            break
+
+        if not user_input:
+            continue
+        low = user_input.lower()
+        if low in {"/exit", "/quit", "exit", "quit"}:
+            console.print("[dim]Chat session ended.[/dim]")
+            break
+        if low == "/clear":
+            session.reset()
+            console.print("[yellow]Started fresh conversation session.[/yellow]")
+            continue
+        if low == "/projects":
+            console.print(Panel(JSON.from_data(tool_list_projects()), title="Ingested Projects"))
+            continue
+        if low == "/status":
+            summary = tool_query_facts(project_id=session.project_id, query_type="summary")
+            console.print(Panel(JSON.from_data(summary), title=f"Status: {session.project_id}"))
+            continue
+        if low.startswith("/mode "):
+            new_mode = user_input.split(None, 1)[1].strip().lower()
+            if new_mode not in {"auto", "single", "team", "teach"}:
+                console.print("[red]Invalid mode. Use: auto | single | team | teach[/red]")
+            else:
+                session.mode = new_mode
+                console.print(f"[green]Switched mode to `{new_mode}`.[/green]")
+            continue
+        if low.startswith("/provider "):
+            new_prov = user_input.split(None, 1)[1].strip().lower()
+            session.provider_name = None if new_prov == "default" else new_prov
+            console.print(f"[green]Switched provider to `{session.provider_name or 'default'}`.[/green]")
+            continue
+        if low.startswith("/project "):
+            new_proj = user_input.split(None, 1)[1].strip()
+            session.reset(project_id=new_proj)
+            console.print(f"[green]Switched active project to `{new_proj}` (fresh session).[/green]")
+            continue
+
+        with console.status(f"[bold cyan]Searching `{session.project_id}` KB & verifying citations...[/bold cyan]"):
+            try:
+                res = session.ask(user_input)
+            except Exception as exc:
+                console.print(f"[red]Error:[/red] {type(exc).__name__}: {exc}")
+                continue
+
+        verdict = res["verdict"]
+        border = "green" if res["grounded"] else ("yellow" if verdict == "abstained" else "red")
+        console.print(
+            Panel(
+                Markdown(res["answer"]),
+                title=f"{verdict.upper()} · mode={res['agent_mode']} · tools={len(res['tool_calls'])}",
+                border_style=border,
+            )
+        )
+        cites = res.get("valid_citations") or []
+        if cites:
+            console.print("[dim]Verified Citations:[/dim] " + ", ".join(f"[cyan]{c}[/cyan]" for c in cites))
+        if res.get("invalid_citations"):
+            console.print("[red]Rejected Citations:[/red] " + str(res["invalid_citations"]))
+
+
 def main() -> None:
     app()
 
