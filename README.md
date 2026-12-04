@@ -203,9 +203,31 @@ python qa_kb.py sync-repo --project ecommerce
 
 # Check Knowledge Base status
 python qa_kb.py status --project ecommerce
+
+# Interactive Visual Knowledge Graph (auto-generated as data/wiki/<project>/graph.html on every ingest/sync)
+python qa_kb.py export-graph --project ecommerce
+Start-Process data\wiki\ecommerce\graph.html
 ```
 
-### 5. Ask Questions (Single Fast Agent, Parallel Multi-Agent Team, or ADK Web UI)
+### 5. Interactive Q&A Loop (Script-Based Multi-Turn Chat)
+Run the standalone loop script (defaults to `DEFAULT_PROJECT_SLUG` in `.env`, remembers conversation history across turns, and enforces Evidence Ledger citation verification on every answer):
+```powershell
+# Standalone Q&A loop script (recommended)
+.\.venv\Scripts\python.exe ask_loop.py
+.\.venv\Scripts\python.exe ask_loop.py --project student-skill-swap --mode auto
+
+# Equivalent CLI command
+.\.venv\Scripts\python.exe qa_kb.py chat --project student-skill-swap --mode auto
+```
+**Available commands inside the Q&A loop:**
+- `/project <slug>` — Switch active Knowledge Base (e.g. `student-skill-swap`, `_fw_magento2_2_4`)
+- `/mode <auto|single|team|teach>` — Switch between fast single agent, parallel BA+TechLead+QA team, or Teacher mode
+- `/provider <nvidia|gemini|openai|ollama|default>` — Hot-swap LLM provider mid-session
+- `/status` — Show active project snapshot & unit counts
+- `/clear` — Start a fresh conversation session
+- `exit` / `quit` — Exit the loop
+
+### 6. One-Shot Ask, Living Memory, Framework Packs & ADK Web UI
 ```powershell
 # Auto intent routing (simple -> fast single agent; design/audit/QA -> parallel BA+TechLead+QA team)
 python qa_kb.py ask --project ecommerce --mode auto "Compare payment code against BRD requirements and highlight contradictions or risks"
@@ -221,10 +243,8 @@ python qa_kb.py record-task --project ecommerce --id TASK-101 --title "Align ref
 python qa_kb.py record-lesson --project ecommerce --module payments --symptom "14-day rejection" --root-cause "Hardcoded 14d limit in refund handler" --fix "Read 30d from config" --evidence "src/refund.py:42@abc1234" --test "tests/test_refund.py::test_30d" --verified
 
 # Framework knowledge (Framework Knowledge Agent, Google ADK)
-python qa_kb.py framework-detect --repo E:\path	o
-epo
-python qa_kb.py framework-research --framework magento2 --repo E:\path	o
-epo --researcher-model <cheaper-model>
+python qa_kb.py framework-detect --repo E:\path\to\repo
+python qa_kb.py framework-research --framework magento2 --repo E:\path\to\repo --researcher-model <cheaper-model>
 python qa_kb.py framework-status --framework magento2 --version 2.4
 python qa_kb.py framework-approve magento2 2.4 <rule_id> --by "Your Name"
 python qa_kb.py framework-verify --framework magento2 --version 2.4      # re-check the whole pack against the stored pages
