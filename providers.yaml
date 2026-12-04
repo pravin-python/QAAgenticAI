@@ -30,6 +30,13 @@ providers:
       dimensions: 2048
       input_type_supported: true
       truncate: END
+      batch_size: 64
+      concurrency: 4
+      batch_mode: batch_api
+      batch_min_texts: 2
+      batch_poll_interval: 5.0
+      batch_timeout_seconds: 1800.0
+      batch_fallback_to_sync: true
     reranker:
       default_model: nvidia/nemotron-3.5-rerank-1b
       endpoint: https://ai.api.nvidia.com/v1/retrieval/nvidia/nemotron-3.5-rerank-1b/reranking
@@ -49,6 +56,13 @@ providers:
     embeddings:
       default_model: gemini-embedding-001
       dimensions: 1024
+      batch_size: 100
+      concurrency: 4
+      batch_mode: batch_api
+      batch_min_texts: 2
+      batch_poll_interval: 5.0
+      batch_timeout_seconds: 1800.0
+      batch_fallback_to_sync: true
     reranker:
       default_model: null
 
@@ -69,6 +83,13 @@ providers:
     embeddings:
       default_model: text-embedding-3-small
       dimensions: 1024
+      batch_size: 100
+      concurrency: 4
+      batch_mode: batch_api
+      batch_min_texts: 2
+      batch_poll_interval: 5.0
+      batch_timeout_seconds: 1800.0
+      batch_fallback_to_sync: true
     reranker:
       default_model: null
 
@@ -88,5 +109,7 @@ providers:
     embeddings:
       default_model: nomic-embed-text
       dimensions: 768
+      batch_size: 32
+      concurrency: 2
     reranker:
       default_model: null

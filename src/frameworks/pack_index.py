@@ -125,24 +125,39 @@ def index_pack(
             model_id = None
             embedding_error = None
             skipped = 0
+            skip_rep: Dict[str, Any] = {}
             if not skip_embeddings and units:
-                # The provider may reject a chunk (for example a content-safety filter). Embed in small batches,
-                # retry a rejected batch one unit at a time, and leave only the rejected units without a vector:
-                # they stay searchable by text.
-                for i in range(0, len(units), 24):
-                    batch = units[i : i + 24]
-                    try:
-                        model_id, _n, _h = _embed_units_with_cache(repo, conn, pid, batch, registry, allow_offline_fallback=True)
-                        continue
-                    except Exception as exc:
-                        conn.rollback()
-                        embedding_error = embedding_error or f"{type(exc).__name__}: {str(exc)[:160]}"
-                    for u in batch:
+                # Single bulk pass through `_embed_units_with_cache`: uses the provider's parallel bulk batches,
+                # content-hash cache, 400/422 binary bisection, and reduced-text retry ladder (instead of slow
+                # 24-unit synchronous micro-loops). Falls back per-slice only on unexpected transport errors.
+                try:
+                    model_id, _n, _h = _embed_units_with_cache(
+                        repo, conn, pid, units, registry, allow_offline_fallback=True, skip_report=skip_rep
+                    )
+                    skipped = int(skip_rep.get("missing", 0))
+                except Exception as exc:
+                    conn.rollback()
+                    embedding_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+                    for i in range(0, len(units), 64):
+                        batch = units[i : i + 64]
                         try:
-                            model_id, _n, _h = _embed_units_with_cache(repo, conn, pid, [u], registry, allow_offline_fallback=True)
+                            b_rep: Dict[str, Any] = {}
+                            model_id, _n, _h = _embed_units_with_cache(
+                                repo, conn, pid, batch, registry, allow_offline_fallback=True, skip_report=b_rep
+                            )
+                            skipped += int(b_rep.get("missing", 0))
                         except Exception:
                             conn.rollback()
-                            skipped += 1
+                            for u in batch:
+                                try:
+                                    u_rep: Dict[str, Any] = {}
+                                    model_id, _n, _h = _embed_units_with_cache(
+                                        repo, conn, pid, [u], registry, allow_offline_fallback=True, skip_report=u_rep
+                                    )
+                                    skipped += int(u_rep.get("missing", 0))
+                                except Exception:
+                                    conn.rollback()
+                                    skipped += 1
             stats = {"framework": framework, "version": ver, "pages": len(store.snapshots()), "units": len(units), "pack_status": meta.get("status"),
                      "embeddings": "none" if model_id is None else ("partial" if skipped else "ready"), "units_without_vector": skipped}
             if embedding_error:

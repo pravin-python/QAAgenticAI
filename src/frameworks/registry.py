@@ -191,7 +191,7 @@ def pack_id(framework: str, version: Optional[str]) -> str:
     import os
 
     ver = major_minor(version).replace(".", "_")
-    prefix = os.environ.get("FRAMEWORK_PACK_PREFIX") or "_fw_"
+    prefix = os.environ.get("FRAMEWORK_PACK_PREFIX") or getattr(get_settings(), "framework_pack_prefix", None) or "_fw_"
     return f"{prefix}{re.sub(r'[^a-z0-9]+', '_', framework.lower()).strip('_')}_{ver}"
 
 

@@ -1,106 +1,174 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
+import os
 import re
+import tempfile
+import time
 from abc import ABC, abstractmethod
-from typing import List, Literal, Optional
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Dict, List, Literal, Optional
+
 
 logger = logging.getLogger(__name__)
 
-
 InputType = Literal["passage", "query"]
+
+_GEMINI_TERMINAL_STATES = {
+    "JOB_STATE_SUCCEEDED",
+    "JOB_STATE_PARTIALLY_SUCCEEDED",
+    "JOB_STATE_FAILED",
+    "JOB_STATE_CANCELLED",
+    "JOB_STATE_EXPIRED",
+}
+_GEMINI_SUCCESS_STATES = {"JOB_STATE_SUCCEEDED", "JOB_STATE_PARTIALLY_SUCCEEDED"}
+_OPENAI_TERMINAL_STATES = {"completed", "failed", "expired", "cancelled"}
+_OPENAI_SUCCESS_STATES = {"completed"}
+
+
+def _dedup_texts_for_embed(
+    texts: List[str],
+    runner: Callable[[List[str]], List[Optional[List[float]]]],
+) -> List[Optional[List[float]]]:
+    """Deduplicate normalized strings once before hitting any embedding API."""
+    if not texts:
+        return []
+    unique_texts: List[str] = []
+    index_by_text: Dict[str, int] = {}
+    positions: List[int] = []
+    for raw in texts:
+        norm = raw[:16000] if raw else " "
+        idx = index_by_text.get(norm)
+        if idx is None:
+            idx = len(unique_texts)
+            index_by_text[norm] = idx
+            unique_texts.append(norm)
+        positions.append(idx)
+
+    unique_vecs = runner(unique_texts)
+    if len(unique_vecs) != len(unique_texts):
+        raise RuntimeError(f"Embedder runner returned {len(unique_vecs)} vectors for {len(unique_texts)} unique inputs")
+    return [unique_vecs[pos] for pos in positions]
+
+
+def _embed_batches_parallel(
+    texts: List[str],
+    batch_size: int,
+    concurrency: int,
+    worker: Callable[[List[str]], List[Optional[List[float]]]],
+) -> List[Optional[List[float]]]:
+    """Split `texts` into `batch_size` waves and execute up to `concurrency` waves in parallel."""
+    if not texts:
+        return []
+    bsize = max(1, int(batch_size))
+    batches = [[t[:16000] if t else " " for t in texts[i : i + bsize]] for i in range(0, len(texts), bsize)]
+    workers = max(1, min(int(concurrency), len(batches)))
+    if workers == 1 or len(batches) == 1:
+        out: List[Optional[List[float]]] = []
+        for batch in batches:
+            out.extend(worker(batch))
+        return out
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(worker, batches))
+    out = []
+    for vecs in results:
+        out.extend(vecs)
+    return out
+
+
+def _poll_batch_until_done(
+    initial_job: Any,
+    fetch_fn: Callable[[], Any],
+    state_fn: Callable[[Any], str],
+    terminal_states: set[str],
+    poll_interval: float,
+    timeout_seconds: float,
+    job_label: str,
+) -> tuple[Any, str]:
+    """Bounded polling loop shared by Gemini and OpenAI-compatible Batch API jobs."""
+    job = initial_job
+    deadline = time.monotonic() + max(1.0, float(timeout_seconds))
+    while True:
+        state_name = state_fn(job)
+        if getattr(job, "done", False) or state_name in terminal_states:
+            return job, state_name
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"{job_label} did not complete within {timeout_seconds}s (state={state_name})")
+        time.sleep(max(0.01, float(poll_interval)))
+        job = fetch_fn()
 
 
 class BaseEmbedder(ABC):
-    """Unified interface for all embedding providers (NVIDIA NIM, Gemini, OpenAI, Ollama)."""
+    """Unified base class for all embedding providers (batching, dedup, bisection, JSONL polling)."""
 
     provider_name: str
     model_name: str
     dimensions: int
+    batch_size: int = 64
+    concurrency: int = 4
+    batch_mode: str = "sync"
+    batch_min_texts: int = 2
+    batch_poll_interval: float = 5.0
+    batch_timeout_seconds: float = 1800.0
+    batch_fallback_to_sync: bool = True
+    _batch_api_unsupported: bool = False
+
+    def _configure_batching(
+        self,
+        *,
+        batch_size: int,
+        concurrency: int,
+        max_batch_size: Optional[int] = None,
+        batch_mode: str = "sync",
+        batch_min_texts: int = 2,
+        batch_poll_interval: float = 5.0,
+        batch_timeout_seconds: float = 1800.0,
+        batch_fallback_to_sync: bool = True,
+    ) -> None:
+        capped = max(1, int(batch_size))
+        self.batch_size = min(capped, max_batch_size) if max_batch_size else capped
+        self.concurrency = max(1, int(concurrency))
+        mode = (batch_mode or "sync").strip().lower()
+        self.batch_mode = mode if mode in {"batch_api", "sync"} else "sync"
+        self.batch_min_texts = max(1, int(batch_min_texts))
+        self.batch_poll_interval = max(0.01, float(batch_poll_interval))
+        self.batch_timeout_seconds = max(1.0, float(batch_timeout_seconds))
+        self.batch_fallback_to_sync = bool(batch_fallback_to_sync)
+        self._batch_api_unsupported = False
 
     @property
     def model_id(self) -> str:
         return f"{self.provider_name}:{self.model_name}:{self.dimensions}"
 
-    @abstractmethod
-    def embed_texts(self, texts: List[str], input_type: InputType = "passage") -> List[List[float]]:
-        """Embed a batch of texts and return normalized float vectors."""
+    @property
+    def uses_async_batch_api(self) -> bool:
+        return self.batch_mode == "batch_api" and not self._batch_api_unsupported
 
-    def embed_query(self, query: str) -> List[float]:
-        return self.embed_texts([query], input_type="query")[0]
+    def _normalize_vector(self, values: Any) -> Optional[List[float]]:
+        if not values:
+            return None
+        vec = [float(v) for v in values]
+        if len(vec) != self.dimensions:
+            self.dimensions = len(vec)
+        return vec
 
-
-class OpenAICompatibleEmbedder(BaseEmbedder):
-    """Works with NVIDIA NIM (/v1/embeddings), OpenAI, Ollama, and custom OpenAI-compatible servers."""
-
-    def __init__(
+    def _call_with_bisection(
         self,
-        provider_name: str,
-        model_name: str,
-        dimensions: int,
-        api_base: str,
-        api_key: str,
-        input_type_supported: bool = False,
-        truncate: Optional[str] = None,
-        batch_size: int = 32,
-    ) -> None:
-        self.provider_name = provider_name
-        self.model_name = model_name
-        self.dimensions = dimensions
-        self.api_base = api_base
-        self.api_key = api_key or "not-needed"
-        self.input_type_supported = input_type_supported
-        self.truncate = truncate
-        self.batch_size = batch_size
-
-    def _call_batch(
-        self,
-        client,
         batch: List[str],
-        extra_body: dict,
+        send_fn: Callable[[List[str]], List[Optional[List[float]]]],
     ) -> List[Optional[List[float]]]:
-        """
-        Call OpenAI-compatible embeddings endpoint with automatic binary bisection on
-        HTTP 400/422 content-safety or malformed-input errors so 1 rejected chunk never
-        aborts an entire batch of valid code chunks.
-        """
-        kwargs = {
-            "model": self.model_name,
-            "input": batch,
-            "encoding_format": "float",
-        }
-        if extra_body:
-            kwargs["extra_body"] = extra_body
-        elif self.provider_name == "openai" and self.dimensions:
-            kwargs["dimensions"] = self.dimensions
-
+        """Binary-bisect batches on HTTP 400/422 so one rejected chunk never aborts valid neighbors."""
         try:
-            resp = client.embeddings.create(**kwargs)
-            # Map every vector to its input by the item's own index, so a reply that drops or reorders an item can never
-            # shift the surviving vectors onto the wrong texts; a gap is a None (the caller retries and reports it).
-            vecs: List[Optional[List[float]]] = [None] * len(batch)
-            for item in resp.data:
-                vec = list(item.embedding)
-                if len(vec) != self.dimensions:
-                    self.dimensions = len(vec)
-                idx = int(item.index)
-                if 0 <= idx < len(batch):
-                    vecs[idx] = vec
-            if any(v is None for v in vecs):
-                logger.warning(
-                    "Embedding provider %s returned %d vector(s) for %d input(s); the missing ones are retried and reported.",
-                    self.provider_name, len(resp.data), len(batch),
-                )
-            return vecs
+            return send_fn(batch)
         except Exception as exc:
-            status = getattr(exc, "status_code", None)
+            status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
             if status not in (400, 422):
                 raise
             if len(batch) == 1:
-                # indexed_text opens with a "File: <path> (lang: ..., lines ...)" header,
-                # so the first line identifies the offending chunk without extra plumbing.
                 origin = (batch[0] or "").split("\n", 1)[0][:160].strip() or "<unknown>"
                 logger.warning(
                     "Embedding provider %s rejected chunk [%s] (HTTP %s: %s); skipping vector for this chunk.",
@@ -111,33 +179,262 @@ class OpenAICompatibleEmbedder(BaseEmbedder):
                 )
                 return [None]
             mid = len(batch) // 2
-            return self._call_batch(client, batch[:mid], extra_body) + self._call_batch(
-                client, batch[mid:], extra_body
-            )
+            return self._call_with_bisection(batch[:mid], send_fn) + self._call_with_bisection(batch[mid:], send_fn)
 
-    def embed_texts(self, texts: List[str], input_type: InputType = "passage") -> List[Optional[List[float]]]:
+    def _parse_keyed_jsonl(
+        self,
+        raw_text: str,
+        count: int,
+        *,
+        id_field: str,
+        extract_values_fn: Callable[[dict, str], Any],
+    ) -> List[Optional[List[float]]]:
+        vecs: List[Optional[List[float]]] = [None] * count
+        for line in raw_text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            item = json.loads(stripped)
+            key = str(item.get(id_field) or "")
+            if not key.startswith("request_"):
+                continue
+            try:
+                idx = int(key.split("_", 1)[1])
+            except ValueError:
+                continue
+            if not (0 <= idx < count):
+                continue
+            if item.get("error"):
+                logger.warning(
+                    "%s Batch API rejected chunk key=%s (%s); skipping vector for this chunk.",
+                    self.provider_name,
+                    key,
+                    str(item.get("error"))[:160],
+                )
+                continue
+            vecs[idx] = self._normalize_vector(extract_values_fn(item, key))
+        return vecs
+
+    def _with_temp_jsonl(
+        self,
+        lines: List[str],
+        prefix: str,
+        fn: Callable[[str], List[Optional[List[float]]]],
+    ) -> List[Optional[List[float]]]:
+        jsonl_path: Optional[str] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                suffix=".jsonl",
+                prefix=prefix,
+                encoding="utf-8",
+                delete=False,
+            ) as tmp:
+                jsonl_path = tmp.name
+                for line in lines:
+                    tmp.write(line + "\n")
+            return fn(jsonl_path)
+        finally:
+            if jsonl_path and os.path.exists(jsonl_path):
+                try:
+                    os.unlink(jsonl_path)
+                except OSError:
+                    pass
+
+    def _embed_with_batch_or_sync(
+        self,
+        texts: List[str],
+        input_type: InputType,
+        *,
+        sync_worker: Callable[[List[str]], List[Optional[List[float]]]],
+        batch_job_fn: Callable[[List[str]], List[Optional[List[float]]]],
+    ) -> List[Optional[List[float]]]:
+        """Unified router: dedup -> Batch API for bulk passages (with 404/fallback) -> parallel sync waves."""
         if not texts:
             return []
+
+        def _run_unique(unique: List[str]) -> List[Optional[List[float]]]:
+            if (
+                input_type == "passage"
+                and self.uses_async_batch_api
+                and len(unique) >= self.batch_min_texts
+            ):
+                try:
+                    return batch_job_fn(unique)
+                except Exception as exc:
+                    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+                    if status in (404, 405, 501):
+                        self._batch_api_unsupported = True
+                    if not self.batch_fallback_to_sync:
+                        raise
+                    logger.warning(
+                        "%s JSONL Batch API unavailable/failed (%s); falling back to parallel sync (%d×%d).",
+                        self.provider_name,
+                        exc,
+                        self.batch_size,
+                        self.concurrency,
+                    )
+            return _embed_batches_parallel(unique, self.batch_size, self.concurrency, sync_worker)
+
+        return _dedup_texts_for_embed(texts, _run_unique)
+
+    @abstractmethod
+    def embed_texts(self, texts: List[str], input_type: InputType = "passage") -> List[Optional[List[float]]]:
+        """Embed a batch of texts and return normalized float vectors."""
+
+    def embed_query(self, query: str) -> List[float]:
+        return self.embed_texts([query], input_type="query")[0]
+
+
+class OpenAICompatibleEmbedder(BaseEmbedder):
+    """NVIDIA NIM, OpenAI, Ollama, and custom OpenAI-compatible servers."""
+
+    def __init__(
+        self,
+        provider_name: str,
+        model_name: str,
+        dimensions: int,
+        api_base: str,
+        api_key: str,
+        input_type_supported: bool = False,
+        truncate: Optional[str] = None,
+        batch_size: int = 64,
+        concurrency: int = 4,
+        batch_mode: str = "sync",
+        batch_min_texts: int = 2,
+        batch_poll_interval: float = 5.0,
+        batch_timeout_seconds: float = 1800.0,
+        batch_fallback_to_sync: bool = True,
+    ) -> None:
+        self.provider_name = provider_name
+        self.model_name = model_name
+        self.dimensions = dimensions
+        self.api_base = api_base
+        self.api_key = api_key or "not-needed"
+        self.input_type_supported = input_type_supported
+        self.truncate = truncate
+        self._configure_batching(
+            batch_size=batch_size,
+            concurrency=concurrency,
+            batch_mode=batch_mode,
+            batch_min_texts=batch_min_texts,
+            batch_poll_interval=batch_poll_interval,
+            batch_timeout_seconds=batch_timeout_seconds,
+            batch_fallback_to_sync=batch_fallback_to_sync,
+        )
+
+    def _call_batch(self, client: Any, batch: List[str], extra_body: dict) -> List[Optional[List[float]]]:
+        def _send(chunk: List[str]) -> List[Optional[List[float]]]:
+            kwargs: Dict[str, Any] = {
+                "model": self.model_name,
+                "input": chunk,
+                "encoding_format": "float",
+            }
+            if extra_body:
+                kwargs["extra_body"] = extra_body
+            elif self.provider_name == "openai" and self.dimensions:
+                kwargs["dimensions"] = self.dimensions
+            resp = client.embeddings.create(**kwargs)
+            vecs: List[Optional[List[float]]] = [None] * len(chunk)
+            for item in resp.data:
+                vec = self._normalize_vector(item.embedding)
+                idx = int(item.index)
+                if 0 <= idx < len(chunk):
+                    vecs[idx] = vec
+            if any(v is None for v in vecs):
+                logger.warning(
+                    "Embedding provider %s returned %d vector(s) for %d input(s); the missing ones are retried and reported.",
+                    self.provider_name,
+                    len(resp.data),
+                    len(chunk),
+                )
+            return vecs
+
+        return self._call_with_bisection(batch, _send)
+
+    def _run_batch_job(self, client: Any, texts: List[str], extra_body: dict) -> List[Optional[List[float]]]:
+        def _build_line(idx: int, txt: str) -> str:
+            body: Dict[str, Any] = {"model": self.model_name, "input": txt, "encoding_format": "float"}
+            if extra_body:
+                body.update(extra_body)
+            elif self.provider_name == "openai" and self.dimensions:
+                body["dimensions"] = self.dimensions
+            return json.dumps(
+                {"custom_id": f"request_{idx}", "method": "POST", "url": "/v1/embeddings", "body": body},
+                ensure_ascii=False,
+            )
+
+        def _extract_values(item: dict, key: str) -> Any:
+            resp = item.get("response") or {}
+            status_code = resp.get("status_code")
+            if status_code is not None and int(status_code) >= 400:
+                logger.warning("%s Batch API HTTP %s on key=%s; skipping vector.", self.provider_name, status_code, key)
+                return None
+            data = (resp.get("body") or {}).get("data") or []
+            return data[0].get("embedding") if (data and isinstance(data[0], dict)) else None
+
+        def _submit_and_read(jsonl_path: str) -> List[Optional[List[float]]]:
+            batch_input_file = None
+            try:
+                with open(jsonl_path, "rb") as fh:
+                    batch_input_file = client.files.create(file=fh, purpose="batch")
+                job = client.batches.create(
+                    input_file_id=batch_input_file.id,
+                    endpoint="/v1/embeddings",
+                    completion_window="24h",
+                )
+                job_id = getattr(job, "id", None)
+                logger.info("Submitted %s JSONL batch job %s for %d passage(s).", self.provider_name, job_id, len(texts))
+                job, status_name = _poll_batch_until_done(
+                    job,
+                    fetch_fn=lambda: client.batches.retrieve(job_id),
+                    state_fn=lambda j: str(getattr(j, "status", "") or "").lower(),
+                    terminal_states=_OPENAI_TERMINAL_STATES,
+                    poll_interval=self.batch_poll_interval,
+                    timeout_seconds=self.batch_timeout_seconds,
+                    job_label=f"{self.provider_name} batch job {job_id}",
+                )
+                if status_name not in _OPENAI_SUCCESS_STATES:
+                    raise RuntimeError(f"{self.provider_name} batch job {job_id} ended with status={status_name}")
+                output_file_id = getattr(job, "output_file_id", None)
+                if not output_file_id:
+                    raise RuntimeError(f"{self.provider_name} batch job {job_id} completed without output_file_id.")
+                resp = client.files.content(output_file_id)
+                raw_text = getattr(resp, "text", None)
+                if raw_text is None:
+                    content = getattr(resp, "content", resp)
+                    raw_text = content.decode("utf-8") if isinstance(content, (bytes, bytearray)) else str(content or "")
+                return self._parse_keyed_jsonl(raw_text, len(texts), id_field="custom_id", extract_values_fn=_extract_values)
+            finally:
+                if batch_input_file is not None and getattr(batch_input_file, "id", None):
+                    try:
+                        client.files.delete(batch_input_file.id)
+                    except Exception:
+                        pass
+
+        lines = [_build_line(i, txt) for i, txt in enumerate(texts)]
+        return self._with_temp_jsonl(lines, f"{self.provider_name}_embed_", _submit_and_read)
+
+    def embed_texts(self, texts: List[str], input_type: InputType = "passage") -> List[Optional[List[float]]]:
         from openai import OpenAI
 
         client = OpenAI(base_url=self.api_base, api_key=self.api_key)
-        all_vectors: List[Optional[List[float]]] = []
-
-        extra_body = {}
+        extra_body: Dict[str, Any] = {}
         if self.input_type_supported:
             extra_body["input_type"] = input_type
         if self.truncate:
             extra_body["truncate"] = self.truncate
 
-        for i in range(0, len(texts), self.batch_size):
-            batch = [t[:16000] if t else " " for t in texts[i : i + self.batch_size]]
-            all_vectors.extend(self._call_batch(client, batch, extra_body))
-
-        return all_vectors
+        return self._embed_with_batch_or_sync(
+            texts,
+            input_type,
+            sync_worker=lambda batch: self._call_batch(client, batch, extra_body),
+            batch_job_fn=lambda unique: self._run_batch_job(client, unique, extra_body),
+        )
 
 
 class GeminiEmbedder(BaseEmbedder):
-    """Google Gemini embeddings via google-genai SDK."""
+    """Google Gemini bulk embeddings via google-genai SDK (JSONL Batch API + sync fallback)."""
 
     def __init__(
         self,
@@ -145,43 +442,115 @@ class GeminiEmbedder(BaseEmbedder):
         model_name: str,
         dimensions: int,
         api_key: str,
-        batch_size: int = 32,
+        batch_size: int = 100,
+        concurrency: int = 4,
+        batch_mode: str = "batch_api",
+        batch_min_texts: int = 2,
+        batch_poll_interval: float = 5.0,
+        batch_timeout_seconds: float = 1800.0,
+        batch_fallback_to_sync: bool = True,
     ) -> None:
         self.provider_name = provider_name
         self.model_name = model_name
         self.dimensions = dimensions
         self.api_key = api_key
-        self.batch_size = batch_size
+        self._configure_batching(
+            batch_size=batch_size,
+            concurrency=concurrency,
+            max_batch_size=100,
+            batch_mode=batch_mode,
+            batch_min_texts=batch_min_texts,
+            batch_poll_interval=batch_poll_interval,
+            batch_timeout_seconds=batch_timeout_seconds,
+            batch_fallback_to_sync=batch_fallback_to_sync,
+        )
 
-    def embed_texts(self, texts: List[str], input_type: InputType = "passage") -> List[List[float]]:
-        if not texts:
-            return []
-        from google import genai
+    def _call_batch(self, client: Any, batch: List[str], task_type: str) -> List[Optional[List[float]]]:
         from google.genai import types
+
+        def _send(chunk: List[str]) -> List[Optional[List[float]]]:
+            resp = client.models.embed_content(
+                model=self.model_name,
+                contents=chunk,
+                config=types.EmbedContentConfig(task_type=task_type, output_dimensionality=self.dimensions),
+            )
+            if len(resp.embeddings) != len(chunk):
+                raise RuntimeError(f"Gemini returned {len(resp.embeddings)} embeddings for {len(chunk)} inputs")
+            return [self._normalize_vector(emb.values) for emb in resp.embeddings]
+
+        return self._call_with_bisection(batch, _send)
+
+    def _run_batch_job(self, client: Any, texts: List[str], task_type: str) -> List[Optional[List[float]]]:
+        from google.genai import types
+
+        def _build_line(idx: int, txt: str) -> str:
+            req: Dict[str, Any] = {"content": {"parts": [{"text": txt}]}}
+            if self.dimensions:
+                req["output_dimensionality"] = int(self.dimensions)
+            if task_type and "embedding-2" not in (self.model_name or "").lower():
+                req["task_type"] = task_type
+            return json.dumps({"key": f"request_{idx}", "request": req}, ensure_ascii=False)
+
+        def _submit_and_read(jsonl_path: str) -> List[Optional[List[float]]]:
+            uploaded = None
+            try:
+                uploaded = client.files.upload(
+                    file=jsonl_path,
+                    config=types.UploadFileConfig(display_name="qa_kb_embeddings", mime_type="jsonl"),
+                )
+                job = client.batches.create_embeddings(model=self.model_name, src={"file_name": uploaded.name})
+                job_name = getattr(job, "name", None)
+                logger.info("Submitted Gemini JSONL batch job %s for %d passage(s).", job_name, len(texts))
+                job, state_name = _poll_batch_until_done(
+                    job,
+                    fetch_fn=lambda: client.batches.get(name=job_name),
+                    state_fn=lambda j: getattr(getattr(j, "state", None), "name", None) or str(getattr(j, "state", "") or ""),
+                    terminal_states=_GEMINI_TERMINAL_STATES,
+                    poll_interval=self.batch_poll_interval,
+                    timeout_seconds=self.batch_timeout_seconds,
+                    job_label=f"Gemini batch job {job_name}",
+                )
+                if state_name not in _GEMINI_SUCCESS_STATES:
+                    raise RuntimeError(f"Gemini batch job {job_name} ended with state={state_name}: {getattr(job, 'error', None)}")
+                dest = getattr(job, "dest", None)
+                result_file = getattr(dest, "file_name", None) if dest is not None else None
+                if result_file:
+                    raw = client.files.download(file=result_file)
+                    text_body = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
+                    return self._parse_keyed_jsonl(
+                        text_body,
+                        len(texts),
+                        id_field="key",
+                        extract_values_fn=lambda item, _k: ((item.get("response") or {}).get("embedding") or {}).get("values"),
+                    )
+                inlined = getattr(dest, "inlined_embed_content_responses", None) if dest is not None else None
+                if inlined is not None and len(inlined) == len(texts):
+                    return [
+                        self._normalize_vector(getattr(getattr(getattr(e, "response", None), "embedding", None), "values", None))
+                        for e in inlined
+                    ]
+                raise RuntimeError(f"Gemini batch job {job_name} returned no destination file or responses.")
+            finally:
+                if uploaded is not None and getattr(uploaded, "name", None):
+                    try:
+                        client.files.delete(name=uploaded.name)
+                    except Exception:
+                        pass
+
+        lines = [_build_line(i, txt) for i, txt in enumerate(texts)]
+        return self._with_temp_jsonl(lines, "gemini_embed_", _submit_and_read)
+
+    def embed_texts(self, texts: List[str], input_type: InputType = "passage") -> List[Optional[List[float]]]:
+        from google import genai
 
         client = genai.Client(api_key=self.api_key)
         task_type = "RETRIEVAL_QUERY" if input_type == "query" else "RETRIEVAL_DOCUMENT"
-        all_vectors: List[List[float]] = []
-
-        for i in range(0, len(texts), self.batch_size):
-            batch = [t[:16000] if t else " " for t in texts[i : i + self.batch_size]]
-            resp = client.models.embed_content(
-                model=self.model_name,
-                contents=batch,
-                config=types.EmbedContentConfig(
-                    task_type=task_type,
-                    output_dimensionality=self.dimensions,
-                ),
-            )
-            if len(resp.embeddings) != len(batch):  # never let a short reply shift vectors onto the wrong texts
-                raise RuntimeError(f"Gemini returned {len(resp.embeddings)} embeddings for {len(batch)} inputs")
-            for emb in resp.embeddings:
-                vec = list(emb.values)
-                if len(vec) != self.dimensions:
-                    self.dimensions = len(vec)
-                all_vectors.append(vec)
-
-        return all_vectors
+        return self._embed_with_batch_or_sync(
+            texts,
+            input_type,
+            sync_worker=lambda batch: self._call_batch(client, batch, task_type),
+            batch_job_fn=lambda unique: self._run_batch_job(client, unique, task_type),
+        )
 
 
 class DeterministicHashEmbedder(BaseEmbedder):

@@ -21,6 +21,13 @@ class EmbeddingConfig(BaseModel):
     dimensions: int = 1024
     input_type_supported: bool = False
     truncate: Optional[str] = None
+    batch_size: Optional[int] = None
+    concurrency: Optional[int] = None
+    batch_mode: Optional[Literal["batch_api", "sync"]] = None
+    batch_min_texts: Optional[int] = None
+    batch_poll_interval: Optional[float] = None
+    batch_timeout_seconds: Optional[float] = None
+    batch_fallback_to_sync: Optional[bool] = None
 
 
 class RerankerConfig(BaseModel):

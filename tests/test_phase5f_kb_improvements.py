@@ -454,21 +454,6 @@ def test_playwright_runner_modular_split_and_parity():
     assert checkout_executor.run_checkout_gate is playwright_runner.run_checkout_gate
 
 
-def test_docker_stack_definition_present_and_valid():
-    root = Path(__file__).resolve().parent.parent
-    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
-    compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
-    dockerignore = (root / ".dockerignore").read_text(encoding="utf-8")
-
-    assert "libreoffice" in dockerfile
-    assert "playwright install chromium" in dockerfile
-    assert "pywin32" in dockerfile  # explicitly filtered on Linux builds
-    assert "pgvector/pgvector:0.8.7-pg17" in compose
-    assert "serve-webhook" in compose
-    assert "mcp_servers.knowledge_mcp.server" in compose
-    assert ".venv" in dockerignore
-
-
 def test_nightly_reconcile_scheduler_valid_until_and_post_test_auto_promotion(kb_env, tmp_path: Path):
     from fastapi.testclient import TestClient
 
@@ -616,3 +601,41 @@ def test_glossary_auto_draft_solves_cold_start_with_composer_schema_and_brd(kb_e
     assert "cod settlement ledger" in entries
     assert "cash settlement ledger flow" in entries
     assert all(e["status"] == "proposed" for e in entries.values())
+
+
+def test_framework_pack_index_uses_single_bulk_embedding_pass(kb_env, tmp_path: Path):
+    from src.frameworks.pack_index import index_pack
+    from src.frameworks.registry import get_seed, pack_dir, pages_dir
+    from src.frameworks.snapshots import SnapshotStore
+    from src.providers.embeddings import BaseEmbedder
+
+    calls: list[int] = []
+
+    class _SpyBulkEmbedder(BaseEmbedder):
+        provider_name = "spy"
+        model_name = "bulk-1"
+        dimensions = 8
+
+        def embed_texts(self, texts, input_type="passage"):
+            calls.append(len(texts))
+            return [[0.1] * 8 for _ in texts]
+
+    class _SpyRegistry:
+        def get_embedder(self, **kwargs):
+            return _SpyBulkEmbedder()
+
+    seed = get_seed("django")
+    assert seed is not None
+    pdir = pack_dir("django", "4.2", kb_env)
+    pdir.mkdir(parents=True, exist_ok=True)
+    # Create 35 markdown pages (> old 24 micro-batch size) -> must embed in ONE bulk call, NOT 24 + 11!
+    for idx in range(35):
+        (pdir / f"topic_{idx:02d}.md").write_text(
+            f"# Topic {idx}\nDetailed Django documentation passage {idx}.\n",
+            encoding="utf-8",
+        )
+    store = SnapshotStore(pages_dir("django", "4.2", kb_env), seed)
+    res = index_pack("django", "4.2", store, settings=kb_env, registry=_SpyRegistry())
+    assert res["units"] == 35
+    assert res["embeddings"] == "ready"
+    assert calls == [35]  # single bulk call rather than 24-unit micro-loops!

@@ -66,7 +66,7 @@ def load_vision_config(settings: Optional[AppSettings] = None) -> Dict[str, Any]
     candidates = [n for n, p in providers.items() if (p.get("llm") or {}).get("vision_model")]
     if not candidates:
         return {"configured": False, "reason": "no provider in providers.yaml has llm.vision_model"}
-    explicit = os.environ.get("VISION_PROVIDER")
+    explicit = os.environ.get("VISION_PROVIDER") or getattr(settings, "vision_provider", None)
     wanted = explicit or (raw.get("defaults") or {}).get("llm_provider")
     ordered = ([wanted] if wanted in candidates else []) + [c for c in candidates if c != wanted]
     if explicit in candidates:  # an explicit choice is honoured even without a key (the result then says which key is missing)
@@ -76,7 +76,7 @@ def load_vision_config(settings: Optional[AppSettings] = None) -> Dict[str, Any]
         p = providers[name]
         env = p.get("api_key_env", "")
         cfg = {"configured": True, "provider": name, "kind": p.get("kind"), "api_base": p.get("api_base"), "api_key_env": env,
-               "model": os.environ.get("VISION_MODEL") or p["llm"]["vision_model"], "key_present": bool(os.environ.get(env, "").strip()) or bool(p.get("api_key_optional"))}
+               "model": os.environ.get("VISION_MODEL") or getattr(settings, "vision_model", None) or p["llm"]["vision_model"], "key_present": bool(os.environ.get(env, "").strip()) or bool(p.get("api_key_optional"))}
         first = first or cfg
         if cfg["key_present"]:
             return cfg

@@ -72,9 +72,25 @@ class AppSettings(BaseSettings):
     # Wrap retrieved code / PDF text / MCP output in <source_data> delimiters (security control: leave on)
     source_data_sandbox: bool = Field(default=True, alias="SOURCE_DATA_SANDBOX")
 
-    # Fusion weights (tuned by `qa_kb.py tune-fusion`; a fusion_weights.json in DATA_DIR overrides these)
+    # Fusion weights. Unset = the built-in defaults (trigram symbol weight 1.2, RRF k = 60, from the retrieval research). Order of
+    # precedence: `fusion_weights.json` in DATA_DIR (written by `qa_kb.py tune-fusion --apply`), then these, then the defaults.
     fusion_symbol_weight: Optional[float] = Field(default=None, alias="FUSION_SYMBOL_WEIGHT")
     fusion_rrf_k: Optional[float] = Field(default=None, alias="FUSION_RRF_K")
+
+    # Knobs that used to be read straight from the OS environment (so a value in `.env` was silently ignored). They now live
+    # here with their defaults; a real environment variable still wins over `.env`, and `.env` wins over the default.
+    # Lesson promotion: two_confirmations (default, doc 03 Phase 5A) | single_run (the older, weaker rule)
+    lesson_promotion_mode: str = Field(default="two_confirmations", alias="LESSON_PROMOTION_MODE")
+    lesson_required_confirmations: int = Field(default=2, alias="LESSON_REQUIRED_CONFIRMATIONS")
+    # Vision triage of failure screenshots: unset = the first provider in providers.yaml that has `llm.vision_model` and a key
+    vision_provider: Optional[str] = Field(default=None, alias="VISION_PROVIDER")
+    vision_model: Optional[str] = Field(default=None, alias="VISION_MODEL")
+    # Knowledge MCP server: stdio for a local agent; http-style transports listen on host:port
+    mcp_transport: str = Field(default="stdio", alias="MCP_TRANSPORT")
+    mcp_host: str = Field(default="127.0.0.1", alias="MCP_HOST")
+    mcp_port: int = Field(default=8000, alias="MCP_PORT")
+    # Pseudo-project prefix of framework packs. Only the tests change it (so they can never touch a real pack).
+    framework_pack_prefix: str = Field(default="_fw_", alias="FRAMEWORK_PACK_PREFIX")
 
     # Webhooks and integrations (all off until configured)
     webhook_secret: Optional[str] = Field(default=None, alias="WEBHOOK_SECRET")
@@ -130,7 +146,14 @@ class AppSettings(BaseSettings):
     # A `building` snapshot with no live owner for this many minutes is stale (may be cleared, never the active one).
     ingest_stale_building_minutes: int = Field(default=120, alias="INGEST_STALE_BUILDING_MINUTES")
     ingest_auto_resume: bool = Field(default=True, alias="INGEST_AUTO_RESUME")
-    ingest_embed_batch_size: int = Field(default=128, alias="INGEST_EMBED_BATCH_SIZE")
+    ingest_embed_batch_size: int = Field(default=256, alias="INGEST_EMBED_BATCH_SIZE")
+    embed_batch_size: Optional[int] = Field(default=None, alias="EMBED_BATCH_SIZE")
+    embed_concurrency: Optional[int] = Field(default=None, alias="EMBED_CONCURRENCY")
+    embed_batch_mode: Optional[str] = Field(default=None, alias="EMBED_BATCH_MODE")
+    embed_batch_min_texts: Optional[int] = Field(default=None, alias="EMBED_BATCH_MIN_TEXTS")
+    embed_batch_poll_seconds: Optional[float] = Field(default=None, alias="EMBED_BATCH_POLL_SECONDS")
+    embed_batch_timeout_seconds: Optional[float] = Field(default=None, alias="EMBED_BATCH_TIMEOUT_SECONDS")
+    embed_batch_fallback_to_sync: Optional[bool] = Field(default=None, alias="EMBED_BATCH_FALLBACK_TO_SYNC")
     # Units embedded and flushed per slice (memory bound only; every unit is always covered). None = module default of 5000.
     ingest_embed_flush_size: Optional[int] = Field(default=None, alias="INGEST_EMBED_FLUSH_SIZE")
     # Vector branch of hybrid search. Turn off only to measure what the vectors add (`eval --vector-compare` does it for you).

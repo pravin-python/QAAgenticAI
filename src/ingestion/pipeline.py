@@ -84,6 +84,11 @@ def _embed_units_with_cache(
         except Exception:
             flush_size = None
     flush = max(1, int(flush_size or EMBED_FLUSH_SIZE))
+    if batch_size is None:  # the batch is also the unit of progress that survives a crash: never one giant call
+        try:
+            batch_size = get_settings().ingest_embed_batch_size
+        except Exception:
+            batch_size = None
 
     new_count = 0
     cache_hits = 0
@@ -127,9 +132,11 @@ def _embed_units_with_cache(
             if k not in vec_by_key:
                 text_by_key.setdefault(k, pl.text)
 
-        # ---- main pass: every uncached text once, batched (and committed per batch in resumable mode)
+        # ---- main pass: every uncached text once, in batches; every batch is written and committed before the next one
+        # starts (all callers, not only the resumable ingest), so a crash loses at most the batch that was in flight
         pending = list(text_by_key.keys())
-        step = max(1, int(batch_size)) if (run is not None and batch_size) else max(1, len(pending))
+        use_full_slice = bool(getattr(embedder, "uses_async_batch_api", False))
+        step = max(1, len(pending)) if (use_full_slice or not batch_size) else max(1, int(batch_size))
         for b in range(0, len(pending), step):
             chunk = pending[b : b + step]
             vecs = embedder.embed_texts([text_by_key[k] for k in chunk], input_type="passage")
@@ -139,7 +146,7 @@ def _embed_units_with_cache(
             fresh = {k: v for k, v in zip(chunk, vecs) if v}
             vec_by_key.update(fresh)
             new_count += len(fresh)
-            if run is not None and fresh:
+            if fresh:
                 if registered_id != embedder.model_id:
                     _register()
                 repo.upsert_embeddings(
@@ -147,7 +154,8 @@ def _embed_units_with_cache(
                     [(project_id, u["unit_id"], embedder.model_id, k, fresh[k]) for k in fresh for u in units_by_key[k]],
                     caps=caps,
                 )
-                run.progress("embed", {"vectors_committed": new_count, "slice_start": start})
+                if run is not None:
+                    run.progress("embed", {"vectors_committed": new_count, "slice_start": start})
 
         # ---- retry pass: texts the provider refused are retried reduced (first half, then header only)
         retried: Dict[str, Tuple[str, List[float], str]] = {}  # refused key -> (retry key, vector, reason)

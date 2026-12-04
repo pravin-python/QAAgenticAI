@@ -37,13 +37,14 @@ LEDGER_FILE = "lesson_ledger.jsonl"
 def promotion_mode(settings: Any = None) -> str:
     """`two_confirmations` (default) or the legacy `single_run`. Set `LESSON_PROMOTION_MODE=single_run` (or a
     `lesson_promotion_mode` settings attribute) to keep the old behaviour for an older workflow."""
-    raw = getattr(settings, "lesson_promotion_mode", None) or os.environ.get("LESSON_PROMOTION_MODE") or TWO_CONFIRMATIONS
+    # a real environment variable wins, then the settings object (`.env` or its default), then the built-in default
+    raw = os.environ.get("LESSON_PROMOTION_MODE") or getattr(settings, "lesson_promotion_mode", None) or TWO_CONFIRMATIONS
     raw = str(raw).strip().lower().replace("-", "_")
     return SINGLE_RUN if raw in {"single_run", "single", "legacy", "1"} else TWO_CONFIRMATIONS
 
 
 def required_confirmations(settings: Any = None) -> int:
-    raw = getattr(settings, "lesson_required_confirmations", None) or os.environ.get("LESSON_REQUIRED_CONFIRMATIONS")
+    raw = os.environ.get("LESSON_REQUIRED_CONFIRMATIONS") or getattr(settings, "lesson_required_confirmations", None)
     try:
         return max(1, int(raw)) if raw else DEFAULT_REQUIRED_CONFIRMATIONS
     except (TypeError, ValueError):

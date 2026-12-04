@@ -211,12 +211,27 @@ class ProviderRegistry:
         if not api_key and allow_offline_fallback and not spec.api_key_optional:
             return DeterministicHashEmbedder(dimensions=256)
 
+        def _pick(env_val, spec_val, default_val):
+            return env_val if env_val is not None else (spec_val if spec_val is not None else default_val)
+
+        default_sync_batch = 100 if spec.kind == "google_gemini" else 64
+        batch_kwargs = {
+            "batch_size": int(_pick(getattr(self.settings, "embed_batch_size", None), spec.embeddings.batch_size, default_sync_batch)),
+            "concurrency": int(_pick(getattr(self.settings, "embed_concurrency", None), spec.embeddings.concurrency, 4)),
+            "batch_mode": str(_pick(getattr(self.settings, "embed_batch_mode", None), spec.embeddings.batch_mode, "batch_api" if spec.kind == "google_gemini" else "sync")),
+            "batch_min_texts": int(_pick(getattr(self.settings, "embed_batch_min_texts", None), spec.embeddings.batch_min_texts, 2)),
+            "batch_poll_interval": float(_pick(getattr(self.settings, "embed_batch_poll_seconds", None), spec.embeddings.batch_poll_interval, 5.0)),
+            "batch_timeout_seconds": float(_pick(getattr(self.settings, "embed_batch_timeout_seconds", None), spec.embeddings.batch_timeout_seconds, 1800.0)),
+            "batch_fallback_to_sync": bool(_pick(getattr(self.settings, "embed_batch_fallback_to_sync", None), spec.embeddings.batch_fallback_to_sync, True)),
+        }
+
         if spec.kind == "google_gemini":
             return GeminiEmbedder(
                 provider_name=pname,
                 model_name=mname,
                 dimensions=spec.embeddings.dimensions,
                 api_key=api_key,
+                **batch_kwargs,
             )
 
         if not spec.api_base:
@@ -229,6 +244,7 @@ class ProviderRegistry:
             api_key=api_key,
             input_type_supported=spec.embeddings.input_type_supported,
             truncate=spec.embeddings.truncate,
+            **batch_kwargs,
         )
 
     # ------------------------------------------------------------------

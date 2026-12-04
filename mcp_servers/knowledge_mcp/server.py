@@ -90,12 +90,15 @@ def framework_pack_status(project_id: str) -> Dict[str, Any]:
 
 
 def main(transport: Optional[str] = None) -> None:
-    chosen = (transport or os.getenv("MCP_TRANSPORT") or "stdio").strip().lower()
+    from src.config import get_settings
+
+    cfg = get_settings()  # defaults: stdio, 127.0.0.1, 8000; a real environment variable still wins over `.env`
+    chosen = (transport or os.getenv("MCP_TRANSPORT") or cfg.mcp_transport or "stdio").strip().lower()
     if chosen == "stdio":
         server.run("stdio")
         return
-    host = os.getenv("MCP_HOST", "127.0.0.1")
-    port = int(os.getenv("MCP_PORT", "8000"))
+    host = os.getenv("MCP_HOST") or cfg.mcp_host
+    port = int(os.getenv("MCP_PORT") or cfg.mcp_port)
     server.run(chosen, host=host, port=port)
 
 

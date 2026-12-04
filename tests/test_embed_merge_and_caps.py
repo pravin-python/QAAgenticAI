@@ -711,3 +711,57 @@ def test_vector_paired_comparison_is_marked_invalid_when_the_vector_arm_never_ra
 def test_resumed_ingest_still_counts_units_whose_index_copy_was_capped():
     capped_on_a_previous_run = {"indexed_text": "x" * 10, "metadata": {"indexed_text_truncated": True}}
     assert count_capped_units([capped_on_a_previous_run, {"indexed_text": "short", "metadata": {}}]) == 1
+
+
+# =====================================================================================================================
+# If embedding stops half way, a restart continues from the last committed batch
+# =====================================================================================================================
+class _DiesOnCallRegistry:
+    """An embedder that raises on its Nth embed_texts call: a network or rate-limit error (not a content-safety 400/422)."""
+
+    def __init__(self, inner, die_on: int):
+        self._inner = inner
+        self._die_on = die_on
+        self.calls = 0
+
+    def get_embedder(self, allow_offline_fallback=True):
+        inner = self._inner.get_embedder(allow_offline_fallback=allow_offline_fallback)
+        outer = self
+
+        class _E:
+            def __getattr__(self, name):
+                return getattr(inner, name)
+
+            def embed_texts(self, texts, input_type="passage"):
+                outer.calls += 1
+                if outer.calls == outer._die_on:
+                    raise RuntimeError("simulated network outage")
+                return inner.embed_texts(texts, input_type=input_type)
+
+        return _E()
+
+
+@pytest.mark.parametrize("flush, batch, die_on, committed", [
+    (5000, 3, 3, 6),   # one slice, third batch dies: two batches of 3 are already in the database
+    (4, 3, 3, 4),      # slices of 4 and batches of 3: calls are 3, 1, then the third call (slice 2) dies, so 4 are committed
+    (5000, 3, 1, 0),   # the very first call dies: nothing is committed and nothing is half written
+])
+@pytest.mark.parametrize("resumable", [False, True])
+def test_a_crash_while_embedding_loses_at_most_the_batch_in_flight_for_every_caller(kb_env, tmp_path: Path, flush, batch, die_on, committed, resumable):
+    """`run=None` is what book ingestion and framework-pack indexing use, `run` is the resumable repository ingest. Both commit
+    every batch, and a restart finds the finished batches in the cache by the hash of their text."""
+    pid = f"proj_crash_{flush}_{die_on}_{int(resumable)}"
+    _ingest(kb_env, tmp_path, pid)
+    repo = KnowledgeRepository(kb_env.database_url)
+    units = [_unit(f"cr{i}", f"File: cr{i}\nvalue {i}") for i in range(10)]
+    dying = _DiesOnCallRegistry(get_provider_registry(), die_on)
+    with repo.connect() as conn:
+        with pytest.raises(RuntimeError, match="simulated network outage"):
+            _embed_units_with_cache(repo, conn, pid, units, dying, run=_Run() if resumable else None, batch_size=batch, flush_size=flush)
+    with repo.connect() as conn:
+        assert len(_stored(conn, pid, "cr")) == committed  # what was finished before the crash is in the database
+
+    with repo.connect() as conn:  # the restart: same units, a working embedder
+        _m, new, hits = _embed_units_with_cache(repo, conn, pid, units, get_provider_registry(), run=_Run() if resumable else None, batch_size=batch, flush_size=flush)
+        assert (new, hits) == (10 - committed, committed)  # only the missing ones are embedded, the finished ones are cache hits
+        assert _stored(conn, pid, "cr") == {u["unit_id"] for u in units}
