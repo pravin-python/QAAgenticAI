@@ -295,23 +295,27 @@ knowledge/<project_id>/
 
 ---
 
-### Phase 5F — Project Business Glossary, KB Reconciliation, Snapshot-Pinned Query Cache & Adaptive Model Routing (Next Knowledge Hygiene Sprint)
+### Phase 5F — Golden CI Gate, Business Glossary, KB Reconciliation, Caching & Staged Model Routing (Next Knowledge Hygiene Sprint)
+
+> **Design status (2026-12-04): researched and designed in [10_KNOWLEDGE_MANAGEMENT_IMPROVEMENTS.md](10_KNOWLEDGE_MANAGEMENT_IMPROVEMENTS.md); nothing below is built yet.** Research notes: `docs/research_notes/KB management improvements/`. The text below was revised after that research. Build order: (1) golden set + CI gate, (2) glossary, (3) report-only `reconcile`, (4) span timing + `fast_model` for query rewrite, (5) caches only if the measurements justify them, (6) shadow-mode answer routing, (7) session compaction only if sessions prove long.
 
 > **Already Built (Reused, Not Rebuilt):** Content-hash **Embedding Cache** (`get_cached_embeddings` in `src/db/repository.py`), **Golden Evaluation Suite** (`golden_draft.py`, `harness.py`, `smoke.py`, `tune.py`), **Auto-Generated Offline Visual Graph** (`graph_visualizer.py` -> `data/wiki/<project>/graph.html`), and **Script-Based Multi-Turn Q&A Loop** (`ask_loop.py` + `qa_agent/chat_session.py`).
 
-#### 3 High-ROI Knowledge Management Upgrades
-1. **Project Business Glossary (`business_glossary` table + `knowledge/<project>/glossary.md`):**
-   - Stores project-specific business terms, aliases, mapped modules, file paths, DB tables, and `REQ-*` links (`qa_kb.py glossary-add`, `glossary-list`, `glossary-sync`).
-   - `hybrid_search.py` deterministically detects glossary terms in incoming queries and expands them into mapped code symbols/paths alongside the original query (without modifying user citations).
-2. **Deterministic KB Reconciliation & Orphan Cleanup (`src/ingestion/reconciler.py`, `qa_kb.py reconcile`):**
-   - Verifies `git_mirror HEAD` commit SHA against active snapshot `sources.version_label`, detects missing/stale `INDEX.md` entries, and finds orphaned `unit_embeddings` / `knowledge_units` outside the active snapshot & archived history.
-   - With `--fix`, expires orphan rows (`valid_until = NOW()`), rebuilds `INDEX.md` + `graph.html`, and logs a reconciliation event.
-3. **Snapshot-Pinned Verified Query Cache (`query_cache` table) + Adaptive `fast_model` Routing (`providers.yaml`):**
-   - PostgreSQL `query_cache` keyed by `(project_id, snapshot_id, agent_mode, normalized_query_hash)` caches **strictly `verdict == 'grounded'`** answers + `valid_citations`. Any new snapshot publish automatically misses old cache keys (zero stale answers).
-   - `providers.yaml` adds `fast_model` per provider: used for Hinglish rewrite, query grading, and simple `single` factual lookups; `default_model` handles complex `team` synthesis, BRD-vs-Code audits, and architecture reasoning.
+#### Knowledge Management Upgrades (revised after research)
+0. **Golden set + CI regression gate (first; `.github/workflows/`, `eval/baseline.json`):** held-out split, human-reviewed drafted questions, deterministic retrieval-only gate against a committed baseline (absolute floor plus exact paired McNemar test); agent/LLM evals run nightly and do not gate PRs. Needs a pinned `pgvector/pgvector` PostgreSQL 17 service container. (doc 10 section 7)
+1. **Project Business Glossary (`business_glossary` table, `glossary.md` generated from approved rows):**
+   - Human-approved entries with aliases, mapped symbols/paths/tables/`REQ-*`, and `false_friends`; validated against the active snapshot; `glossary-propose / add / approve / check / sync`. A `broken` entry is skipped at query time.
+   - `hybrid_search.py` adds mapped identifiers to the lexical and symbol branches only; the original query always runs; the glossary is never citable. (doc 10 section 2)
+2. **Deterministic KB Reconciliation (`src/ingestion/reconciler.py`, `qa_kb.py reconcile`):**
+   - **Report-only by default.** Pass A detects (ancestor check of the mirror tip against the active snapshot's commit, per-partition counts, `INDEX.md`); Pass B (`--repair`) rebuilds into a new snapshot and verifies before the atomic publish; Pass C (GC) is a separate command: expire, then purge only after `purge_after`, behind a cap and a per-project lock; never touches a `building` snapshot. (doc 10 section 3)
+3. **Caching and staged model routing:**
+   - Embedding cache is built. Log span timing and repeat rate first. A retrieval-result cache and an exact-match answer cache are built only if the data justify them; the answer-cache key covers the project snapshot **and** framework-pack snapshots, glossary version, mode, scope, model, prompt version and settings; only `grounded` answers are stored; every hit re-verifies its citations; off by default. No semantic answer cache. (doc 10 section 4)
+   - `providers.yaml` adds `fast_model`, used first **only for the query rewrite**. Answer generation on `single` mode moves to it only after a shadow-mode comparison on the golden set shows no loss. No small-model relevance grader and no learned router. (doc 10 section 5)
+4. **Session compaction (deferred):** log tokens per turn; tool-result clearing first; never put evidence spans in a summary; durable sessions with our own minimal turn log only when resume is needed. (doc 10 section 6)
 
 #### Phase 5F Acceptance Criteria
-- Adding a client term (e.g., `"COD Wallet" -> apps/wallet/models.py::CodWallet`) causes a business-term query to retrieve the exact file in top-3 on `qa_kb.py eval`.
-- `qa_kb.py reconcile --project <slug>` detects an intentionally injected drift/orphan row and `--fix` restores 100% consistency.
-- Asking an identical grounded question twice on the same snapshot returns the cached verified answer in `<50ms`, and immediately invalidates after a new `ingest-repo` / `sync-repo` snapshot publish.
-- Unanswerable / abstained answers are never falsely cached as grounded.
+- A deliberately broken retriever fails the CI gate on a pull request; an unchanged branch gives an identical report.
+- Adding a client term (e.g., `"COD Wallet" -> apps/wallet/models.py::CodWallet`) is **not worse** on the business-term golden questions (paired test), and ideally retrieves the exact file in top-3. A broken glossary entry is detected and skipped.
+- `qa_kb.py reconcile --project <slug>` classifies each injected drift type (stale tip, rewritten history, deleted file, orphan embedding, missing wiki page) in report mode; `--repair` yields a new published snapshot with the old one restorable; a run that hits the deletion cap deletes nothing.
+- If the answer cache is built: an altered snapshot, pack, glossary entry, model id or prompt version **misses**; abstained/rejected answers are never stored; golden verdicts are identical with the cache on and off. **No `<50 ms` or cost-saving target is promised until measured.**
+- If `fast_model` answer routing is enabled: no meaningful loss in hit rate, citation precision or abstention correctness on the held-out set in a paired comparison, plus a measured saving.

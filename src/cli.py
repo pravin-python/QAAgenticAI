@@ -67,6 +67,11 @@ def cmd_ingest_repo(
         "--skip-embeddings",
         help="Skip dense embedding generation (lexical/graph only)",
     ),
+    auto_framework_research: Optional[bool] = typer.Option(
+        None,
+        "--auto-framework-research/--no-auto-framework-research",
+        help="Auto-run parallel Google ADK framework research when a detected framework pack is missing (defaults to AUTO_FRAMEWORK_RESEARCH in .env)",
+    ),
 ) -> None:
     """Clone/update a GitHub repo, build AST code graph, compile wiki, embed chunks, and publish snapshot."""
     console.print(f"[bold cyan]Ingesting repository[/bold cyan] `{repo}` into project `{project}`...")
@@ -76,6 +81,7 @@ def cmd_ingest_repo(
         branch=branch,
         compile_wiki_with_llm=compile_wiki,
         skip_embeddings=skip_embeddings,
+        auto_framework_research=auto_framework_research,
     )
     console.print(Panel(JSON.from_data(stats), title=f"Repo Ingested: {project}"))
 
@@ -157,6 +163,11 @@ def cmd_ingest_project(
     version: str = typer.Option("v1", "--version", "-v", help="BRD version label"),
     compile_wiki: bool = typer.Option(False, "--compile-wiki/--no-compile-wiki", help="LLM wiki enrichment"),
     skip_embeddings: bool = typer.Option(False, "--skip-embeddings", help="Skip dense embeddings"),
+    auto_framework_research: Optional[bool] = typer.Option(
+        None,
+        "--auto-framework-research/--no-auto-framework-research",
+        help="Auto-run parallel Google ADK framework research when a detected framework pack is missing (defaults to AUTO_FRAMEWORK_RESEARCH in .env)",
+    ),
 ) -> None:
     """Workflow 1: Parse GitHub repo & BRD in parallel (Agent 2 || Agent 3) and publish one atomic snapshot."""
     console.print(f"[bold cyan]Parallel Workflow 1 Ingest[/bold cyan] for `{project}`...")
@@ -168,6 +179,7 @@ def cmd_ingest_project(
         version_label=version,
         compile_wiki_with_llm=compile_wiki,
         skip_embeddings=skip_embeddings,
+        auto_framework_research=auto_framework_research,
     )
     console.print(Panel(JSON.from_data(stats), title=f"Project Ingested: {project}"))
 

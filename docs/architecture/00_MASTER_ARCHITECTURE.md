@@ -97,10 +97,10 @@ Single local PostgreSQL 17 database (`qa_agentic_ai`) acting as both relational 
   - **Chunk & Fact Trust Columns:** Enforce `confidence_score`, `trust_tier` (`raw_authoritative` vs `derived_verified`), and `contradiction_count` across `knowledge_units` and `facts` / `bi_temporal_facts`.
   - **Persistent PostgreSQL Checkpointing:** Multi-turn QA triage and debugging sessions persist step-by-step LangGraph/agent state in PostgreSQL (alongside `snapshot_archive.py` rollback) so mid-run crashes resume cleanly from the last saved node without state corruption.
   - **Tiered CAG + CRAG Retrieval Routing (`context_router.py`):** Single-module scopes `< 100K` tokens use pre-cached CAG `tool_result` spans (once eval-validated), while larger multi-repo scopes run the CRAG hybrid search + reranker confidence loop.
-  - **Project Business Glossary, Query Cache & Reconciliation (Phase 5F Targets):**
-    - `business_glossary` table (synced with `knowledge/<project_id>/glossary.md`) maps client/domain terms to exact modules, files, DB tables, and `REQ-*` IDs for automatic query-time expansion.
-    - `query_cache` table caches **only** `verdict='grounded'` answers keyed by `(project_id, active_snapshot_id, agent_mode, query_hash)` so repeated QA queries return in `<50ms` and auto-invalidate on every snapshot flip.
-    - `qa_kb.py reconcile` verifies `git_mirror HEAD` vs PostgreSQL units/embeddings/`INDEX.md` and expires orphan vectors (`valid_until = NOW()`).
+  - **Project Business Glossary, Query Cache & Reconciliation (Phase 5F Targets; design and evidence in [10](10_KNOWLEDGE_MANAGEMENT_IMPROVEMENTS.md)):**
+    - `business_glossary` table (generated into `knowledge/<project_id>/glossary.md`) maps client/domain terms to modules, files, DB tables, and `REQ-*` IDs for query-time expansion. Entries are **human-approved** and validated against the active snapshot; the glossary is expansion only and never citable.
+    - Answer cache (`query_cache`): **exact match only, off by default.** The key covers the project snapshot, framework-pack snapshots, glossary version, mode, scope, model, prompt version and settings; only `grounded` answers are stored, and every hit is re-verified against the cited spans. Speed and cost gains are **not yet measured** (doc 10 section 4).
+    - `qa_kb.py reconcile` is **report-only by default**: it compares the mirror tip (ancestor check) and per-partition counts against the active snapshot; repair builds a new snapshot; expiry and purge are later, capped runs (doc 10 section 3).
 - See [02_DATA_SCHEMA_AND_RETRIEVAL.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/02_DATA_SCHEMA_AND_RETRIEVAL.md) for the exact SQL DDL and retrieval pipeline, and [08_KB_GENERATION_RESEARCH_AND_RUNTIME_FLOW.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/08_KB_GENERATION_RESEARCH_AND_RUNTIME_FLOW.md) for the end-to-end KB generation, research, and agent runtime flow.
 
 ### Plane 3 — Git-Versioned Markdown Wiki (`<DATA_DIR>/knowledge/<project_id>/`)
@@ -178,7 +178,7 @@ All LLM, embedding, and reranker integrations are decoupled behind a dynamic con
 
 - **Default Provider:** **NVIDIA NIM**
   - LLM: `nvidia/nemotron-3.5-super-vl-120b-a12b` (or `meta/llama-3.3-70b-instruct` via Google ADK `LiteLlm` OpenAI-compatible endpoint)
-  - Adaptive Fast Tier *(Phase 5F)*: `fast_model` in `providers.yaml` handles Hinglish rewrite, glossary/query grading, and simple `single` factual lookups; `default_model` handles complex `team` synthesis, audits, and architecture reasoning.
+  - Adaptive Fast Tier *(Phase 5F, staged)*: `fast_model` in `providers.yaml` is first used only for the Hinglish/English query rewrite (never cited). Using it for `single` answers waits for the golden baseline and a shadow-mode comparison; `default_model` keeps `team` synthesis, audits and architecture reasoning (doc 10 section 5).
   - Embeddings: `nvidia/nemotron-3.5-embed-1b` (2048 dims, `passage` / `query` input types, with automatic HTTP 422 binary-bisection resilience)
   - Reranker: `nvidia/nemotron-3.5-rerank-1b`
 - **Hot-Swappable Providers (zero code change):**

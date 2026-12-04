@@ -86,6 +86,10 @@ class AppSettings(BaseSettings):
     enable_hinglish_rewrite: bool = Field(default=True, alias="ENABLE_HINGLISH_REWRITE")
     enable_context_prefixes: bool = Field(default=False, alias="ENABLE_CONTEXT_PREFIXES")
     enable_wiki_llm_compile: bool = Field(default=True, alias="ENABLE_WIKI_LLM_COMPILE")
+    # Automatically trigger Google ADK parallel framework research during ingest-repo / ingest-project
+    # when a detected framework has an allowlisted seed list but no fresh verified pack yet.
+    auto_framework_research: bool = Field(default=False, alias="AUTO_FRAMEWORK_RESEARCH")
+    framework_research_concurrency: int = Field(default=5, alias="FRAMEWORK_RESEARCH_CONCURRENCY")
     # When true, an answer that still fails citation verification after one retry is replaced
     # by an explicit abstention. When false, it is returned with grounded=false.
     strict_grounding: bool = Field(default=True, alias="STRICT_GROUNDING")

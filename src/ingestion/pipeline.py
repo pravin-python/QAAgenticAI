@@ -112,6 +112,34 @@ def _auto_conformance(project_id: str, settings: AppSettings) -> Dict[str, Any]:
         return {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _auto_framework_research(
+    detected_frameworks: List[Any],
+    repo_dir: Path,
+    settings: AppSettings,
+    enabled: Optional[bool] = None,
+    skip_embeddings: bool = False,
+) -> List[Dict[str, Any]]:
+    """
+    Safe auto-trigger for Framework Knowledge Agent during repo ingestion.
+    Reuses fresh packs with 0 LLM calls, skips unknown frameworks without seed lists,
+    runs parallel Google ADK research only for missing/stale packs, and never breaks an ingest.
+    """
+    should_run = settings.auto_framework_research if enabled is None else bool(enabled)
+    if not should_run or not detected_frameworks:
+        return []
+    try:
+        from qa_agent.framework_team.runner import ensure_framework_packs_for_repo
+
+        return ensure_framework_packs_for_repo(
+            detected_frameworks=detected_frameworks,
+            repo_dir=repo_dir,
+            settings=settings,
+            skip_embeddings=skip_embeddings,
+        )
+    except Exception as exc:
+        return [{"status": "failed", "error": f"{type(exc).__name__}: {exc}"}]
+
+
 def _fail_snapshot(
     repo_db: KnowledgeRepository,
     conn: Any,
@@ -143,6 +171,7 @@ def ingest_repository(
     compile_wiki_with_llm: Optional[bool] = None,
     skip_embeddings: bool = False,
     incremental: bool = False,
+    auto_framework_research: Optional[bool] = None,
     settings: Optional[AppSettings] = None,
     registry: Optional[ProviderRegistry] = None,
 ) -> Dict[str, Any]:
@@ -301,6 +330,15 @@ def ingest_repository(
                 replaced_source_type="github_repo",
             )
             stats["lifecycle"] = record_publish(conn, project_id, "repo", stats)
+            fw_research = _auto_framework_research(
+                analysis.frameworks,
+                mirror.repo_dir,
+                settings,
+                enabled=auto_framework_research,
+                skip_embeddings=skip_embeddings,
+            )
+            if fw_research:
+                stats["framework_research"] = fw_research
             stats["conformance"] = _auto_conformance(project_id, settings)
 
             sources, facts, req_count, mod_count = _fetch_project_overview_inputs(conn, project_id, snapshot_id)
@@ -521,6 +559,7 @@ def ingest_project(
     version_label: str = "v1",
     compile_wiki_with_llm: Optional[bool] = None,
     skip_embeddings: bool = False,
+    auto_framework_research: Optional[bool] = None,
     settings: Optional[AppSettings] = None,
     registry: Optional[ProviderRegistry] = None,
 ) -> Dict[str, Any]:
@@ -716,6 +755,15 @@ def ingest_project(
             }
             repo_db.publish_snapshot(conn, project_id, snapshot_id, model_id, wiki_commit, stats)
             stats["lifecycle"] = record_publish(conn, project_id, "project", stats)
+            fw_research = _auto_framework_research(
+                analysis.frameworks,
+                mirror.repo_dir,
+                settings,
+                enabled=auto_framework_research,
+                skip_embeddings=skip_embeddings,
+            )
+            if fw_research:
+                stats["framework_research"] = fw_research
             stats["conformance"] = _auto_conformance(project_id, settings)
             return {"project_id": project_id, "snapshot_id": snapshot_id, **stats}
         except Exception as exc:

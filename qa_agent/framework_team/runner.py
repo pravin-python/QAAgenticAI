@@ -11,9 +11,13 @@ Rules stay `proposed` until a person approves them (`qa_kb.py framework-approve`
 """
 
 import asyncio
+import logging
+import sys
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 from src.config import AppSettings, get_settings
 from src.frameworks.detector import FrameworkFact, detect_frameworks
@@ -56,6 +60,13 @@ async def _run_pipeline(pipeline: Any, brief: str) -> Dict[str, Any]:
     return {"state": dict(session.state) if session else {}, "agents": authors}
 
 
+def _run_async_clean(coro: Any) -> Any:
+    """Run coroutine cleanly on Windows without Proactor SSL shutdown errors."""
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    return asyncio.run(coro)
+
+
 def build_framework_pack(
     framework: str,
     version: Optional[str] = None,
@@ -70,8 +81,10 @@ def build_framework_pack(
     skip_embeddings: bool = False,
     settings: Optional[AppSettings] = None,
     max_age_days: int = 90,
+    max_parallel_researchers: Optional[int] = None,
 ) -> Dict[str, Any]:
     from qa_agent.framework_team.agents import build_framework_research_pipeline
+    from src.db.repository import KnowledgeRepository
 
     settings = settings or get_settings()
     seed = get_seed(framework, settings)
@@ -83,18 +96,44 @@ def build_framework_pack(
     fact = resolve_fact(framework, version, repo_dir)
     ver = major_minor(fact.version or version)
     pdir = pack_dir(framework, ver, settings)
+    pid = pack_id(framework, ver)
 
     if not force and pack_is_usable(pdir, max_age_days=max_age_days):
-        return {"status": "reused", "pack_dir": str(pdir), "pack_project_id": pack_id(framework, ver), "message": "A verified, fresh pack already exists; no research was run."}
+        # Even when pack files are fresh on disk, ensure the shared PostgreSQL index exists
+        store = SnapshotStore(pages_dir(framework, ver, settings), seed, fetcher=fetcher)
+        proj = KnowledgeRepository(settings.database_url).get_project(pid)
+        indexed_info: Optional[Dict[str, Any]] = None
+        if not proj or not proj.get("active_snapshot_id"):
+            indexed_info = index_pack(
+                framework, ver, store, skip_embeddings=skip_embeddings, settings=settings
+            )
+        return {
+            "status": "reused",
+            "pack_dir": str(pdir),
+            "pack_project_id": pid,
+            "indexed": indexed_info,
+            "message": "A verified, fresh pack already exists; no research was run.",
+        }
 
+    concurrency = (
+        max_parallel_researchers
+        if max_parallel_researchers is not None
+        else getattr(settings, "framework_research_concurrency", 5)
+    )
     store = SnapshotStore(pages_dir(framework, ver, settings), seed, fetcher=fetcher)
     pipeline = build_framework_research_pipeline(
-        fact, seed, store,
-        provider_name=provider_name, researcher_model_name=researcher_model_name,
-        writer_model_name=writer_model_name, model_override=model_override, topics=topics,
+        fact,
+        seed,
+        store,
+        provider_name=provider_name,
+        researcher_model_name=researcher_model_name,
+        writer_model_name=writer_model_name,
+        model_override=model_override,
+        topics=topics,
+        max_parallel_researchers=concurrency,
     )
     brief = f"Build the {seed.display_name} {ver} framework pack. Follow your instructions."
-    outcome = asyncio.run(_run_pipeline(pipeline, brief))
+    outcome = _run_async_clean(_run_pipeline(pipeline, brief))
     state = outcome["state"]
 
     draft, parse_errors = parse_draft(str(state.get("pack_draft_json", "")))
@@ -108,7 +147,7 @@ def build_framework_pack(
     return {
         "status": "verified" if report.ok else "draft",
         "pack_dir": str(pdir),
-        "pack_project_id": pack_id(framework, ver),
+        "pack_project_id": pid,
         "agents_run": outcome["agents"],
         "pages_stored": len(store.snapshots()),
         "verify": report.counts,
@@ -116,3 +155,82 @@ def build_framework_pack(
         "indexed": indexed,
         "next": "Review rules.yaml, then approve each rule: qa_kb.py framework-approve <framework> <version> <rule_id> --by <name>",
     }
+
+
+def ensure_framework_packs_for_repo(
+    detected_frameworks: List[FrameworkFact],
+    repo_dir: Path,
+    settings: Optional[AppSettings] = None,
+    skip_embeddings: bool = False,
+    topics: Optional[List[str]] = None,
+    provider_name: Optional[str] = None,
+    researcher_model_name: Optional[str] = None,
+    writer_model_name: Optional[str] = None,
+    builder: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Safe auto-trigger orchestrator called during `ingest-repo` / `ingest-project`:
+      1. Deduplicates detected frameworks by (framework, major.minor).
+      2. Skips cleanly with `skipped_no_seed` if no human-approved seed list exists (never guesses official sites).
+      3. Reuses fresh verified packs with zero LLM cost (indexing into Postgres if needed).
+      4. Automatically launches parallel Google ADK research (`build_framework_pack`) when a pack is missing/stale.
+      5. Never aborts repo ingestion if an external network/LLM error occurs — records structured failure instead.
+    """
+    settings = settings or get_settings()
+    run_build = builder or build_framework_pack
+    results: List[Dict[str, Any]] = []
+    seen = set()
+
+    for fact in detected_frameworks:
+        ver = major_minor(fact.version)
+        key = (fact.framework, ver)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        seed = get_seed(fact.framework, settings)
+        if seed is None:
+            results.append(
+                {
+                    "framework": fact.framework,
+                    "version": ver,
+                    "status": "skipped_no_seed",
+                    "message": (
+                        f"No official seed allowlist registered for '{fact.framework}'. "
+                        f"Add it to framework_seeds.yaml before running research."
+                    ),
+                }
+            )
+            continue
+
+        try:
+            out = run_build(
+                fact.framework,
+                ver,
+                repo_dir=repo_dir,
+                force=False,
+                provider_name=provider_name,
+                researcher_model_name=researcher_model_name,
+                writer_model_name=writer_model_name,
+                topics=topics,
+                skip_embeddings=skip_embeddings,
+                settings=settings,
+            )
+            results.append({"framework": fact.framework, "version": ver, **out})
+        except Exception as exc:
+            logger.warning(
+                "Auto framework research failed for %s %s: %s: %s",
+                fact.framework,
+                ver,
+                type(exc).__name__,
+                exc,
+            )
+            results.append(
+                {
+                    "framework": fact.framework,
+                    "version": ver,
+                    "status": "failed",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+    return results

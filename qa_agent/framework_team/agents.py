@@ -148,8 +148,13 @@ def build_framework_research_pipeline(
     writer_model_name: Optional[str] = None,
     model_override: Any = None,
     topics: Optional[List[str]] = None,
+    max_parallel_researchers: int = 5,
 ) -> SequentialAgent:
-    """Coordinator topology from docs/architecture/04: parallel researchers, then report writer, then synthesizer."""
+    """
+    Coordinator topology from docs/architecture/04: parallel researchers (optionally wave-batched
+    by `max_parallel_researchers` to avoid provider 429 rate-limit bursts), then report writer,
+    then pack synthesizer.
+    """
     from src.frameworks.registry import major_minor
 
     version = major_minor(fact.version)
@@ -160,14 +165,34 @@ def build_framework_research_pipeline(
 
     researchers = [build_topic_researcher(b["topic_id"], b["brief"], tools, researcher_model) for b in briefs]
     topic_ids = [b["topic_id"] for b in briefs]
-    return fan_out_then_chain(
+    tail = [
+        build_report_writer(topic_ids, seed, version, writer_model),
+        build_pack_synthesizer(topic_ids, seed, version, writer_model),
+    ]
+
+    if max_parallel_researchers <= 0 or len(researchers) <= max_parallel_researchers:
+        return fan_out_then_chain(
+            name="framework_knowledge_agent",
+            description=f"Builds the {seed.display_name} {version} framework pack: parallel research, report, pack proposal.",
+            fanout_name="framework_research_fanout",
+            fanout_description="Runs one researcher per topic concurrently.",
+            fanout=researchers,
+            then=tail,
+        )
+
+    waves: List[Any] = []
+    for idx in range(0, len(researchers), max_parallel_researchers):
+        batch = researchers[idx : idx + max_parallel_researchers]
+        wave_no = (idx // max_parallel_researchers) + 1
+        waves.append(
+            ParallelAgent(
+                name=f"framework_research_wave_{wave_no}",
+                description=f"Parallel research wave {wave_no} ({len(batch)} topic researchers concurrently).",
+                sub_agents=batch,
+            )
+        )
+    return SequentialAgent(
         name="framework_knowledge_agent",
-        description=f"Builds the {seed.display_name} {version} framework pack: parallel research, report, pack proposal.",
-        fanout_name="framework_research_fanout",
-        fanout_description="Runs one researcher per topic concurrently.",
-        fanout=researchers,
-        then=[
-            build_report_writer(topic_ids, seed, version, writer_model),
-            build_pack_synthesizer(topic_ids, seed, version, writer_model),
-        ],
+        description=f"Builds the {seed.display_name} {version} framework pack in {len(waves)} parallel waves, then report and pack proposal.",
+        sub_agents=waves + tail,
     )
