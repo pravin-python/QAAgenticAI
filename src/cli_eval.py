@@ -129,3 +129,51 @@ def cmd_chat_sessions(
     init_database(get_settings().database_url)
     rows = list_chat_sessions(project_id=project, limit=limit)
     console.print(Panel(JSON.from_data({"count": len(rows), "sessions": rows}, default=str), title="Chat sessions"))
+
+
+@app.command("token-usage")
+def cmd_token_usage(
+    project: Optional[str] = typer.Option(None, "--project", "-p", help="Filter by project slug (omit for all projects)"),
+    days: int = typer.Option(30, "--days", "-d", help="Lookback window in days"),
+) -> None:
+    """Show exact/estimated input, output, and total tokens logged in `model_usage_log` per provider/model."""
+    from rich.table import Table
+    from src.providers.usage_tracker import summarize_model_usage
+
+    db_url = get_settings().database_url
+    init_database(db_url)
+    summary = summarize_model_usage(project_id=project, days=days, database_url=db_url)
+    totals = summary["totals"]
+    console.print(
+        f"[bold cyan]Model Usage ({summary['project_id']}, last {days}d)[/bold cyan] — "
+        f"calls={totals.get('total_calls', 0)}, "
+        f"input_tokens={totals.get('input_tokens', 0):,}, "
+        f"output_tokens={totals.get('output_tokens', 0):,}, "
+        f"total_tokens={totals.get('total_tokens', 0):,}, "
+        f"errors={totals.get('error_calls', 0)}"
+    )
+    table = Table(title="Token Usage by Provider / Model / Operation")
+    table.add_column("Provider", no_wrap=True)
+    table.add_column("Model", no_wrap=True)
+    table.add_column("Role", no_wrap=True)
+    table.add_column("Operation", no_wrap=True)
+    table.add_column("Calls", justify="right")
+    table.add_column("Items", justify="right")
+    table.add_column("Input Tok", justify="right")
+    table.add_column("Output Tok", justify="right")
+    table.add_column("Total Tok", justify="right")
+    table.add_column("Avg ms", justify="right")
+    for row in summary["by_model"]:
+        table.add_row(
+            str(row["provider"]),
+            str(row["model_name"]),
+            str(row["role"]),
+            str(row["operation"]),
+            str(row["calls"]),
+            str(row["items"]),
+            f"{int(row['input_tokens']):,}",
+            f"{int(row['output_tokens']):,}",
+            f"{int(row['total_tokens']):,}",
+            f"{row.get('avg_latency_ms', 0.0):.1f}",
+        )
+    console.print(table)

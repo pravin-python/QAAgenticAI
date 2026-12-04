@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import logging
@@ -11,6 +12,8 @@ import time
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Literal, Optional
+
+from src.providers.usage_tracker import estimate_tokens, record_model_usage
 
 
 logger = logging.getLogger(__name__)
@@ -73,7 +76,8 @@ def _embed_batches_parallel(
         return out
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        results = list(pool.map(worker, batches))
+        futures = [pool.submit(contextvars.copy_context().run, worker, batch) for batch in batches]
+        results = [f.result() for f in futures]
     out = []
     for vecs in results:
         out.extend(vecs)
@@ -115,6 +119,7 @@ class BaseEmbedder(ABC):
     batch_poll_interval: float = 5.0
     batch_timeout_seconds: float = 1800.0
     batch_fallback_to_sync: bool = True
+    usage_db_url: Optional[str] = None
     _batch_api_unsupported: bool = False
 
     def _configure_batching(
@@ -128,6 +133,7 @@ class BaseEmbedder(ABC):
         batch_poll_interval: float = 5.0,
         batch_timeout_seconds: float = 1800.0,
         batch_fallback_to_sync: bool = True,
+        usage_db_url: Optional[str] = None,
     ) -> None:
         capped = max(1, int(batch_size))
         self.batch_size = min(capped, max_batch_size) if max_batch_size else capped
@@ -138,7 +144,36 @@ class BaseEmbedder(ABC):
         self.batch_poll_interval = max(0.01, float(batch_poll_interval))
         self.batch_timeout_seconds = max(1.0, float(batch_timeout_seconds))
         self.batch_fallback_to_sync = bool(batch_fallback_to_sync)
+        self.usage_db_url = usage_db_url
         self._batch_api_unsupported = False
+
+    def _record_embed_usage(
+        self,
+        *,
+        operation: str,
+        input_tokens: int,
+        total_tokens: Optional[int] = None,
+        tokens_estimated: bool = False,
+        item_count: int = 1,
+        latency_ms: float = 0.0,
+        status: str = "ok",
+        error_message: Optional[str] = None,
+    ) -> None:
+        record_model_usage(
+            provider=self.provider_name,
+            model_name=self.model_name,
+            role="embed",
+            operation=operation,
+            input_tokens=input_tokens,
+            output_tokens=0,
+            total_tokens=total_tokens,
+            tokens_estimated=tokens_estimated,
+            item_count=item_count,
+            latency_ms=latency_ms,
+            status=status,
+            error_message=error_message,
+            database_url=self.usage_db_url,
+        )
 
     @property
     def model_id(self) -> str:
@@ -305,6 +340,7 @@ class OpenAICompatibleEmbedder(BaseEmbedder):
         batch_poll_interval: float = 5.0,
         batch_timeout_seconds: float = 1800.0,
         batch_fallback_to_sync: bool = True,
+        usage_db_url: Optional[str] = None,
     ) -> None:
         self.provider_name = provider_name
         self.model_name = model_name
@@ -321,6 +357,7 @@ class OpenAICompatibleEmbedder(BaseEmbedder):
             batch_poll_interval=batch_poll_interval,
             batch_timeout_seconds=batch_timeout_seconds,
             batch_fallback_to_sync=batch_fallback_to_sync,
+            usage_db_url=usage_db_url,
         )
 
     def _call_batch(self, client: Any, batch: List[str], extra_body: dict) -> List[Optional[List[float]]]:
@@ -334,7 +371,37 @@ class OpenAICompatibleEmbedder(BaseEmbedder):
                 kwargs["extra_body"] = extra_body
             elif self.provider_name == "openai" and self.dimensions:
                 kwargs["dimensions"] = self.dimensions
-            resp = client.embeddings.create(**kwargs)
+            t0 = time.perf_counter()
+            try:
+                resp = client.embeddings.create(**kwargs)
+                usage = getattr(resp, "usage", None)
+                if usage is not None and (getattr(usage, "prompt_tokens", 0) or getattr(usage, "total_tokens", 0)):
+                    in_tok = int(getattr(usage, "prompt_tokens", 0) or getattr(usage, "total_tokens", 0) or 0)
+                    tot_tok = getattr(usage, "total_tokens", None)
+                    estimated = False
+                else:
+                    in_tok = estimate_tokens(chunk)
+                    tot_tok = in_tok
+                    estimated = True
+                self._record_embed_usage(
+                    operation="embed_sync",
+                    input_tokens=in_tok,
+                    total_tokens=tot_tok,
+                    tokens_estimated=estimated,
+                    item_count=len(chunk),
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+            except Exception as exc:
+                self._record_embed_usage(
+                    operation="embed_sync",
+                    input_tokens=estimate_tokens(chunk),
+                    tokens_estimated=True,
+                    item_count=len(chunk),
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    status="error",
+                    error_message=str(exc),
+                )
+                raise
             vecs: List[Optional[List[float]]] = [None] * len(chunk)
             for item in resp.data:
                 vec = self._normalize_vector(item.embedding)
@@ -364,17 +431,26 @@ class OpenAICompatibleEmbedder(BaseEmbedder):
                 ensure_ascii=False,
             )
 
+        token_acc = {"in": 0, "tot": 0, "seen_usage": False}
+
         def _extract_values(item: dict, key: str) -> Any:
             resp = item.get("response") or {}
             status_code = resp.get("status_code")
             if status_code is not None and int(status_code) >= 400:
                 logger.warning("%s Batch API HTTP %s on key=%s; skipping vector.", self.provider_name, status_code, key)
                 return None
-            data = (resp.get("body") or {}).get("data") or []
+            body_obj = resp.get("body") or {}
+            usage = body_obj.get("usage")
+            if isinstance(usage, dict) and (usage.get("prompt_tokens") or usage.get("total_tokens")):
+                token_acc["in"] += int(usage.get("prompt_tokens") or usage.get("total_tokens") or 0)
+                token_acc["tot"] += int(usage.get("total_tokens") or usage.get("prompt_tokens") or 0)
+                token_acc["seen_usage"] = True
+            data = body_obj.get("data") or []
             return data[0].get("embedding") if (data and isinstance(data[0], dict)) else None
 
         def _submit_and_read(jsonl_path: str) -> List[Optional[List[float]]]:
             batch_input_file = None
+            t0 = time.perf_counter()
             try:
                 with open(jsonl_path, "rb") as fh:
                     batch_input_file = client.files.create(file=fh, purpose="batch")
@@ -404,7 +480,29 @@ class OpenAICompatibleEmbedder(BaseEmbedder):
                 if raw_text is None:
                     content = getattr(resp, "content", resp)
                     raw_text = content.decode("utf-8") if isinstance(content, (bytes, bytearray)) else str(content or "")
-                return self._parse_keyed_jsonl(raw_text, len(texts), id_field="custom_id", extract_values_fn=_extract_values)
+                vecs = self._parse_keyed_jsonl(raw_text, len(texts), id_field="custom_id", extract_values_fn=_extract_values)
+                in_tok = token_acc["in"] if token_acc["seen_usage"] else estimate_tokens(texts)
+                tot_tok = token_acc["tot"] if token_acc["seen_usage"] else in_tok
+                self._record_embed_usage(
+                    operation="embed_batch",
+                    input_tokens=in_tok,
+                    total_tokens=tot_tok,
+                    tokens_estimated=not token_acc["seen_usage"],
+                    item_count=len(texts),
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                return vecs
+            except Exception as exc:
+                self._record_embed_usage(
+                    operation="embed_batch",
+                    input_tokens=estimate_tokens(texts),
+                    tokens_estimated=True,
+                    item_count=len(texts),
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    status="error",
+                    error_message=str(exc),
+                )
+                raise
             finally:
                 if batch_input_file is not None and getattr(batch_input_file, "id", None):
                     try:
@@ -449,6 +547,7 @@ class GeminiEmbedder(BaseEmbedder):
         batch_poll_interval: float = 5.0,
         batch_timeout_seconds: float = 1800.0,
         batch_fallback_to_sync: bool = True,
+        usage_db_url: Optional[str] = None,
     ) -> None:
         self.provider_name = provider_name
         self.model_name = model_name
@@ -463,20 +562,47 @@ class GeminiEmbedder(BaseEmbedder):
             batch_poll_interval=batch_poll_interval,
             batch_timeout_seconds=batch_timeout_seconds,
             batch_fallback_to_sync=batch_fallback_to_sync,
+            usage_db_url=usage_db_url,
         )
 
     def _call_batch(self, client: Any, batch: List[str], task_type: str) -> List[Optional[List[float]]]:
         from google.genai import types
 
         def _send(chunk: List[str]) -> List[Optional[List[float]]]:
-            resp = client.models.embed_content(
-                model=self.model_name,
-                contents=chunk,
-                config=types.EmbedContentConfig(task_type=task_type, output_dimensionality=self.dimensions),
-            )
-            if len(resp.embeddings) != len(chunk):
-                raise RuntimeError(f"Gemini returned {len(resp.embeddings)} embeddings for {len(chunk)} inputs")
-            return [self._normalize_vector(emb.values) for emb in resp.embeddings]
+            t0 = time.perf_counter()
+            try:
+                resp = client.models.embed_content(
+                    model=self.model_name,
+                    contents=chunk,
+                    config=types.EmbedContentConfig(task_type=task_type, output_dimensionality=self.dimensions),
+                )
+                if len(resp.embeddings) != len(chunk):
+                    raise RuntimeError(f"Gemini returned {len(resp.embeddings)} embeddings for {len(chunk)} inputs")
+                stat_tokens = sum(
+                    int(getattr(getattr(emb, "statistics", None), "token_count", 0) or 0)
+                    for emb in resp.embeddings
+                )
+                in_tok = stat_tokens if stat_tokens > 0 else estimate_tokens(chunk)
+                self._record_embed_usage(
+                    operation="embed_sync",
+                    input_tokens=in_tok,
+                    total_tokens=in_tok,
+                    tokens_estimated=stat_tokens <= 0,
+                    item_count=len(chunk),
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                )
+                return [self._normalize_vector(emb.values) for emb in resp.embeddings]
+            except Exception as exc:
+                self._record_embed_usage(
+                    operation="embed_sync",
+                    input_tokens=estimate_tokens(chunk),
+                    tokens_estimated=True,
+                    item_count=len(chunk),
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    status="error",
+                    error_message=str(exc),
+                )
+                raise
 
         return self._call_with_bisection(batch, _send)
 
@@ -491,8 +617,19 @@ class GeminiEmbedder(BaseEmbedder):
                 req["task_type"] = task_type
             return json.dumps({"key": f"request_{idx}", "request": req}, ensure_ascii=False)
 
+        token_acc = {"in": 0, "seen_usage": False}
+
+        def _extract_gem_values(item: dict, _key: str) -> Any:
+            resp = item.get("response") or {}
+            tc = resp.get("tokenCount") or resp.get("token_count")
+            if tc:
+                token_acc["in"] += int(tc)
+                token_acc["seen_usage"] = True
+            return (resp.get("embedding") or {}).get("values")
+
         def _submit_and_read(jsonl_path: str) -> List[Optional[List[float]]]:
             uploaded = None
+            t0 = time.perf_counter()
             try:
                 uploaded = client.files.upload(
                     file=jsonl_path,
@@ -517,19 +654,50 @@ class GeminiEmbedder(BaseEmbedder):
                 if result_file:
                     raw = client.files.download(file=result_file)
                     text_body = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
-                    return self._parse_keyed_jsonl(
+                    vecs = self._parse_keyed_jsonl(
                         text_body,
                         len(texts),
                         id_field="key",
-                        extract_values_fn=lambda item, _k: ((item.get("response") or {}).get("embedding") or {}).get("values"),
+                        extract_values_fn=_extract_gem_values,
                     )
+                    in_tok = token_acc["in"] if token_acc["seen_usage"] else estimate_tokens(texts)
+                    self._record_embed_usage(
+                        operation="embed_batch",
+                        input_tokens=in_tok,
+                        total_tokens=in_tok,
+                        tokens_estimated=not token_acc["seen_usage"],
+                        item_count=len(texts),
+                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                    return vecs
                 inlined = getattr(dest, "inlined_embed_content_responses", None) if dest is not None else None
                 if inlined is not None and len(inlined) == len(texts):
+                    inlined_tok = sum(int(getattr(e, "token_count", 0) or getattr(getattr(e, "response", None), "token_count", 0) or 0) for e in inlined)
+                    in_tok = inlined_tok if inlined_tok > 0 else estimate_tokens(texts)
+                    self._record_embed_usage(
+                        operation="embed_batch",
+                        input_tokens=in_tok,
+                        total_tokens=in_tok,
+                        tokens_estimated=inlined_tok <= 0,
+                        item_count=len(texts),
+                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
                     return [
                         self._normalize_vector(getattr(getattr(getattr(e, "response", None), "embedding", None), "values", None))
                         for e in inlined
                     ]
                 raise RuntimeError(f"Gemini batch job {job_name} returned no destination file or responses.")
+            except Exception as exc:
+                self._record_embed_usage(
+                    operation="embed_batch",
+                    input_tokens=estimate_tokens(texts),
+                    tokens_estimated=True,
+                    item_count=len(texts),
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    status="error",
+                    error_message=str(exc),
+                )
+                raise
             finally:
                 if uploaded is not None and getattr(uploaded, "name", None):
                     try:

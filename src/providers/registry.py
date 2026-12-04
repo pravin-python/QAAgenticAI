@@ -140,6 +140,7 @@ class ProviderRegistry:
                 api_key=api_key,
                 default_temperature=spec.llm.temperature,
                 default_max_tokens=spec.llm.max_tokens,
+                usage_db_url=self.settings.database_url,
             )
 
         if not spec.api_base:
@@ -151,6 +152,7 @@ class ProviderRegistry:
             api_key=api_key,
             default_temperature=spec.llm.temperature,
             default_max_tokens=spec.llm.max_tokens,
+            usage_db_url=self.settings.database_url,
         )
 
     def resolve_llm_model(
@@ -231,6 +233,7 @@ class ProviderRegistry:
                 model_name=mname,
                 dimensions=spec.embeddings.dimensions,
                 api_key=api_key,
+                usage_db_url=self.settings.database_url,
                 **batch_kwargs,
             )
 
@@ -244,6 +247,7 @@ class ProviderRegistry:
             api_key=api_key,
             input_type_supported=spec.embeddings.input_type_supported,
             truncate=spec.embeddings.truncate,
+            usage_db_url=self.settings.database_url,
             **batch_kwargs,
         )
 
@@ -274,6 +278,7 @@ class ProviderRegistry:
             model_name=mname,
             endpoint=spec.reranker.endpoint,
             api_key=api_key,
+            usage_db_url=self.settings.database_url,
         )
 
     def summary(self) -> Dict[str, Any]:

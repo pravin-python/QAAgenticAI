@@ -61,10 +61,18 @@ async def _run_pipeline(pipeline: Any, brief: str) -> Dict[str, Any]:
 
 
 def _run_async_clean(coro: Any) -> Any:
-    """Run coroutine cleanly on Windows without Proactor SSL shutdown errors."""
+    """Run coroutine cleanly on Windows without Selector SSL shutdown tracebacks."""
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-    return asyncio.run(coro)
+
+    async def _runner() -> Any:
+        try:
+            return await coro
+        finally:
+            # Allow aiohttp/LiteLLM SSL transports a brief tick to settle before closing the loop.
+            await asyncio.sleep(0.1)
+
+    return asyncio.run(_runner())
 
 
 def build_framework_pack(

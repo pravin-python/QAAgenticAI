@@ -410,6 +410,29 @@ CREATE TABLE IF NOT EXISTS ingest_checkpoints (
     completed_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (snapshot_id, step)
 );
+
+-- 21. Exact Provider Model Call & Token Usage Audit Log (non-blocking micro-batched background writer)
+CREATE TABLE IF NOT EXISTS model_usage_log (
+    usage_id              BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    project_id            TEXT,
+    snapshot_id           BIGINT,
+    provider              TEXT NOT NULL,
+    model_name            TEXT NOT NULL,
+    role                  TEXT NOT NULL CHECK (role IN ('llm', 'embed', 'rerank')),
+    operation             TEXT NOT NULL DEFAULT 'sync',
+    input_tokens          INT NOT NULL DEFAULT 0,
+    output_tokens         INT NOT NULL DEFAULT 0,
+    total_tokens          INT NOT NULL DEFAULT 0,
+    tokens_estimated      BOOLEAN NOT NULL DEFAULT FALSE,
+    item_count            INT NOT NULL DEFAULT 1,
+    latency_ms            DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    status                TEXT NOT NULL DEFAULT 'ok',
+    error_message         TEXT,
+    metadata              JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_model_usage_proj_role ON model_usage_log (project_id, role, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_model_usage_provider ON model_usage_log (provider, model_name, created_at DESC);
 """
 
 # Brings a database created by an earlier version up to date. Safe to run on every init.

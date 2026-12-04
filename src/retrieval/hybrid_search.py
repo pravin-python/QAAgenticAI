@@ -13,6 +13,7 @@ from src.config import AppSettings, get_settings
 from src.db.connection import PostgresCapabilities, detect_capabilities, get_connection
 from src.ingestion.glossary import expand_query_with_glossary
 from src.providers.registry import ProviderRegistry, get_provider_registry
+from src.providers.usage_tracker import usage_scope
 from src.providers.temperature import factual_complete
 from src.retrieval.evidence import code_citation, doc_citation, get_ledger
 from src.retrieval.crag import crag_search, score_kind
@@ -626,7 +627,7 @@ def _hybrid_search_core(
         if cag_res.get("mode") == "cag" and cag_res.get("results"):
             return cag_res
 
-    with get_connection(settings.database_url) as conn:
+    with get_connection(settings.database_url) as conn, usage_scope(project_id=project_id, database_url=settings.database_url):
         caps = detect_capabilities(conn)
         with conn.cursor() as cur:
             cur.execute(
@@ -950,7 +951,7 @@ _DOC_SOURCE = re.compile(r"doc:([A-Za-z0-9_.\-]+)\s")
 
 
 def _book_source_ids(project_id: str, settings: AppSettings) -> set:
-    with get_connection(settings.database_url) as conn:
+    with get_connection(settings.database_url) as conn, usage_scope(project_id=project_id, database_url=settings.database_url):
         with conn.cursor() as cur:
             cur.execute("SELECT source_id FROM sources WHERE project_id = %s AND source_type = 'book'", (project_id,))
             return {r["source_id"] for r in cur.fetchall()}

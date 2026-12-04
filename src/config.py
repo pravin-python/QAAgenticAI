@@ -139,6 +139,7 @@ class AppSettings(BaseSettings):
     # Multi-turn session tool-result clearing threshold (doc 10 §6.3)
     session_clear_tools_tokens: int = Field(default=32000, alias="SESSION_CLEAR_TOOLS_TOKENS")
     enable_chat_turn_log: bool = Field(default=True, alias="ENABLE_CHAT_TURN_LOG")
+    enable_model_usage_log: bool = Field(default=True, alias="ENABLE_MODEL_USAGE_LOG")
     # Phase 5B/5F durability (all safe by default)
     # Optional second compaction step: summarise OLDER turns when history is still over the trigger. OFF by default.
     enable_session_summary: bool = Field(default=False, alias="ENABLE_SESSION_SUMMARY")

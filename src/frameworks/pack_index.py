@@ -22,6 +22,7 @@ from src.frameworks.pack import pack_meta
 from src.frameworks.registry import major_minor, pack_dir, pack_id, pages_dir
 from src.frameworks.snapshots import SnapshotStore
 from src.providers.registry import ProviderRegistry, get_provider_registry
+from src.providers.usage_tracker import usage_scope
 
 CHUNK_LINES = 45
 
@@ -59,7 +60,7 @@ def index_pack(
     ver = major_minor(version)
     repo = KnowledgeRepository(settings.database_url)
 
-    with repo.connect() as conn:
+    with repo.connect() as conn, usage_scope(project_id=pid, database_url=settings.database_url):
         caps = detect_capabilities(conn)
         proj = repo.ensure_project(conn, pid, name=f"{framework} {ver} framework pack", wiki_path=str(pdir), caps=caps)
         prev = proj.get("active_snapshot_id")

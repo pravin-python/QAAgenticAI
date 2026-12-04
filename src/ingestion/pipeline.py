@@ -21,6 +21,7 @@ from src.ingestion.sync_engine import compute_sync_impact
 from src.ingestion.lifecycle import record_publish
 from src.ingestion.wiki_compiler import WikiCompiler
 from src.providers.registry import ProviderRegistry, get_provider_registry
+from src.providers.usage_tracker import usage_scope
 
 logger = logging.getLogger(__name__)
 
@@ -73,8 +74,6 @@ def _embed_units_with_cache(
     have no vector at all (they stay searchable through the lexical and trigram branches), `reduced` units have a vector of
     their reduced text. A warning is logged when `count` is not zero.
     """
-    from src.ingestion.embed_text import PROVIDER_REJECTED, embed_key, plan_embed_text, retry_plans
-
     embedder = registry.get_embedder(allow_offline_fallback=allow_offline_fallback)
     caps = detect_capabilities(conn)
 
@@ -90,24 +89,7 @@ def _embed_units_with_cache(
         except Exception:
             batch_size = None
 
-    new_count = 0
-    cache_hits = 0
-    registered_id: Optional[str] = None
     report: Dict[str, Any] = {"count": 0, "reduced": 0, "missing": 0, "reasons": {}, "examples": []}
-
-    def _register() -> None:
-        # Registered lazily: embed_texts settles the true vector width on its first call and model_id embeds that
-        # width, so this must run after it and before the foreign-key insert of the first vectors. It runs again whenever
-        # the id has changed since (the width settled after an earlier, fully cached slice).
-        nonlocal registered_id
-        registered_id = embedder.model_id
-        repo.register_embedding_model(
-            conn,
-            model_id=embedder.model_id,
-            provider=embedder.provider_name,
-            model_name=embedder.model_name,
-            dimensions=embedder.dimensions,
-        )
 
     def _note(u: Dict[str, Any], reason: str, missing: bool) -> None:
         report["count"] += 1
@@ -117,6 +99,59 @@ def _embed_units_with_cache(
             report["examples"].append(
                 {"unit_id": u.get("unit_id"), "path": u.get("symbol_or_path"), "unit_type": u.get("unit_type"), "reason": reason}
             )
+
+    with usage_scope(
+        project_id=project_id,
+        snapshot_id=getattr(run, "snapshot_id", None),
+        database_url=getattr(repo, "database_url", None),
+    ):
+        return _embed_units_loop(
+            repo=repo,
+            conn=conn,
+            project_id=project_id,
+            units=units,
+            embedder=embedder,
+            caps=caps,
+            flush=flush,
+            batch_size=batch_size,
+            run=run,
+            skip_report=skip_report,
+            report=report,
+            _note=_note,
+        )
+
+
+def _embed_units_loop(
+    *,
+    repo: KnowledgeRepository,
+    conn: Any,
+    project_id: str,
+    units: List[Dict[str, Any]],
+    embedder: Any,
+    caps: Any,
+    flush: int,
+    batch_size: Optional[int],
+    run: Any,
+    skip_report: Optional[Dict[str, Any]],
+    report: Dict[str, Any],
+    _note: Any,
+) -> Tuple[str, int, int]:
+    from src.ingestion.embed_text import PROVIDER_REJECTED, embed_key, plan_embed_text, retry_plans
+
+    new_count = 0
+    cache_hits = 0
+    registered_id: Optional[str] = None
+
+    def _register() -> None:
+        nonlocal registered_id
+        registered_id = embedder.model_id
+        repo.register_embedding_model(
+            conn,
+            model_id=embedder.model_id,
+            provider=embedder.provider_name,
+            model_name=embedder.model_name,
+            dimensions=embedder.dimensions,
+        )
 
     for start in range(0, len(units), flush):
         slice_units = units[start : start + flush]
@@ -368,7 +403,7 @@ def ingest_repository(
         logger.warning("%d file(s) could not be written into the mirror's working tree (%s ...); they stay in the git objects", len(mirror.checkout_warnings), mirror.checkout_warnings[0])
     source_id = f"src_repo_{hashlib.sha256(f'{project_id}:{repo_source}'.encode()).hexdigest()[:12]}"
 
-    with repo_db.connect() as conn:
+    with repo_db.connect() as conn, usage_scope(project_id=project_id, database_url=settings.database_url):
         caps = detect_capabilities(conn)
         proj = repo_db.ensure_project(conn, project_id, name=project_id, wiki_path=str(wiki_dir), caps=caps)
         prev_snapshot_id = proj.get("active_snapshot_id")
@@ -647,7 +682,7 @@ def sync_repository(
     settings = settings or get_settings()
     if not repo_source:
         repo_db = KnowledgeRepository(settings.database_url)
-        with repo_db.connect() as conn:
+        with repo_db.connect() as conn, usage_scope(project_id=project_id, database_url=settings.database_url):
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -698,7 +733,7 @@ def ingest_brd(
     wiki_dir = settings.wiki_dir / project_id
     source_id = f"src_brd_{hashlib.sha256(f'{project_id}:{brd_file.name}:{version_label}'.encode()).hexdigest()[:12]}"
 
-    with repo_db.connect() as conn:
+    with repo_db.connect() as conn, usage_scope(project_id=project_id, database_url=settings.database_url):
         caps = detect_capabilities(conn)
         proj = repo_db.ensure_project(conn, project_id, name=project_id, wiki_path=str(wiki_dir), caps=caps)
         prev_snapshot_id = proj.get("active_snapshot_id")
@@ -925,7 +960,7 @@ def ingest_project(
     repo_source_id = f"src_repo_{hashlib.sha256(f'{project_id}:{repo_source}'.encode()).hexdigest()[:12]}"
     brd_source_id = f"src_brd_{hashlib.sha256(f'{project_id}:{brd_file.name}:{version_label}'.encode()).hexdigest()[:12]}"
 
-    with repo_db.connect() as conn:
+    with repo_db.connect() as conn, usage_scope(project_id=project_id, database_url=settings.database_url):
         caps = detect_capabilities(conn)
         proj = repo_db.ensure_project(conn, project_id, name=project_id, wiki_path=str(wiki_dir), caps=caps)
         prev_snapshot_id = proj.get("active_snapshot_id")
