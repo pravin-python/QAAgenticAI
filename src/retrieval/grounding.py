@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any, List, Optional, Tuple
 
 from src.retrieval.citation_verifier import CitationCheckReport
@@ -85,6 +86,51 @@ def build_retry_prompt(reason: str, report: CitationCheckReport) -> str:
         f"exactly: {ABSTAIN_TEXT}"
     )
     return "\n".join(lines)
+
+
+PARTIAL = "partial"  # some lines were removed because their citation could not be verified; the rest is verified
+
+_REASON_SUFFIX = re.compile(r"\s*\([a-z_]+\)\s*$")
+
+
+def salvage_enabled(settings: Any) -> bool:
+    """Keep the verified part of a draft instead of discarding all of it. Off under ANSWER_PROFILE=production (hard lock) and
+    when SALVAGE_PARTIAL_ANSWERS=false."""
+    production = str(getattr(settings, "answer_profile", "default") or "default").strip().lower() == "production"
+    return bool(getattr(settings, "salvage_partial_answers", True)) and not production
+
+
+def salvage_answer(answer: str, report: CitationCheckReport) -> Optional[str]:
+    """
+    A long answer that gets ONE citation wrong (for example the right line range under a different vendor's path) should not
+    be thrown away together with its eight correct ones. Drop only the lines that carry an unverifiable citation, keep the rest,
+    and say so at the top. Returns None when nothing worth keeping is left: no valid citation survives, or fewer than half of
+    the lines do. The caller re-verifies the result with the same verifier before it is shown.
+    """
+    bad = [_REASON_SUFFIX.sub("", c).strip() for c in report.invalid_citations]
+    bad = [b for b in bad if b]
+    if not bad or not report.valid_citations:
+        return None
+    lines = (answer or "").splitlines()
+    kept: List[str] = []
+    dropped = 0
+    for line in lines:
+        if any(b in line for b in bad):
+            dropped += 1
+            continue
+        kept.append(line)
+    content = [ln for ln in kept if ln.strip()]
+    if not dropped or not content or len(content) * 2 < len([ln for ln in lines if ln.strip()]):
+        return None
+    body = "\n".join(kept).strip()
+    if not any(v in body for v in report.valid_citations):
+        return None
+    note = (
+        f"> **Partial answer.** {dropped} line(s) were removed because they cited a span the tools never returned "
+        f"({', '.join(bad[:4])}). Every citation below was checked against what the tools returned. "
+        "The removed point may still be true: ask again about it specifically."
+    )
+    return note + "\n\n" + body
 
 
 def abstention_answer(

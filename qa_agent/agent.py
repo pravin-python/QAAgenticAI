@@ -23,12 +23,16 @@ from src.retrieval.grounding import (
     EVIDENCE_TOOLS,
     GROUNDED,
     NEEDS_RETRY,
+    PARTIAL,
     REJECTED,
     abstention_answer,
+    salvage_answer,
+    salvage_enabled,
     grounding_locked,
     build_retry_prompt,
     decide_grounding,
 )
+from src.retrieval.customizations import customizations
 from src.retrieval.data_query import ask_data
 from src.retrieval.tools import graph, list_projects, query_facts, read_source, search
 from src.retrieval.query_cache import (
@@ -78,7 +82,7 @@ def build_qa_agent(
         instruction += f"\n\nDefault active project_id for this session: `{project_id}`."
     instruction += "\n\n" + SOURCE_DATA_RULE  # Phase 5A: retrieved text is data, never instructions
 
-    tools, instruction = with_mcp("qa_knowledge_agent", [list_projects, search, read_source, graph, query_facts, ask_data], instruction)
+    tools, instruction = with_mcp("qa_knowledge_agent", [list_projects, search, read_source, graph, query_facts, ask_data, customizations], instruction)
     return LlmAgent(
         name="qa_knowledge_agent",
         model=adk_model,
@@ -284,7 +288,11 @@ async def ask_agent_async(
             verdict = REJECTED
             if grounding_locked(settings):
                 rejected_draft = final_answer
-                final_answer = abstention_answer(reason, citation_check, ledger)
+                salvaged = salvage_answer(final_answer, citation_check) if reason == "invalid_citations" and salvage_enabled(settings) else None
+                if salvaged and _verify(salvaged)[0].passed:
+                    final_answer, verdict, reason = salvaged, PARTIAL, "invalid_citations_removed"
+                else:
+                    final_answer = abstention_answer(reason, citation_check, ledger)
 
         total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
         out: Dict[str, Any] = {

@@ -33,10 +33,13 @@ from src.retrieval.grounding import (
     EVIDENCE_TOOLS,
     GROUNDED,
     NEEDS_RETRY,
+    PARTIAL,
     REJECTED,
     abstention_answer,
     build_retry_prompt,
     decide_grounding,
+    salvage_answer,
+    salvage_enabled,
 )
 from src.retrieval.query_cache import estimate_tokens, record_query_telemetry
 from src.retrieval.support_check import support_retry_prompt
@@ -499,7 +502,11 @@ class KnowledgeChatSession:
                 verdict = REJECTED
                 if settings.strict_grounding:
                     rejected_draft = final_answer
-                    final_answer = abstention_answer(reason, citation_check, ledger)
+                    salvaged = salvage_answer(final_answer, citation_check) if reason == "invalid_citations" and salvage_enabled(settings) else None
+                    if salvaged and _verify(salvaged)[0].passed:
+                        final_answer, verdict, reason = salvaged, PARTIAL, "invalid_citations_removed"
+                    else:
+                        final_answer = abstention_answer(reason, citation_check, ledger)
 
             total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
             prompt_tokens_est = session_tokens_after + estimate_tokens(prompt_text)
