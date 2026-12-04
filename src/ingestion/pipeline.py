@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -20,6 +21,27 @@ from src.ingestion.wiki_compiler import WikiCompiler
 from src.providers.registry import ProviderRegistry, get_provider_registry
 
 
+# Units are embedded and flushed to Postgres in slices of this size so vectors are
+# released incrementally instead of accumulating in memory for the whole repository.
+EMBED_FLUSH_SIZE = 5000
+
+# Generated/minified/fixture assets carry no QA signal and are the dominant source of
+# provider content-safety rejections, each of which costs a full bisection retry chain.
+_SKIP_EMBED_PATH_RE = re.compile(
+    r"(\.min\.(?:js|css)$|/i18n/[^/]+\.csv$|/dev/tests/_files/)",
+    re.IGNORECASE,
+)
+_BASE64_BLOB_RE = re.compile(r"[A-Za-z0-9+/=]{512,}")
+
+
+def _is_embeddable(unit: Dict[str, Any]) -> bool:
+    """False for generated assets and encoded blobs that should never reach the embedding API."""
+    path = (unit.get("symbol_or_path") or "").replace("\\", "/")
+    if _SKIP_EMBED_PATH_RE.search("/" + path.lstrip("/")):
+        return False
+    return not _BASE64_BLOB_RE.search(unit.get("indexed_text") or "")
+
+
 def _embed_units_with_cache(
     repo: KnowledgeRepository,
     conn: Any,
@@ -30,53 +52,78 @@ def _embed_units_with_cache(
 ) -> Tuple[str, int, int]:
     """
     Embed units using the active dynamic embedding provider with SHA-256 content-hash caching.
+
+    Work is streamed in EMBED_FLUSH_SIZE slices: each slice is looked up in the cache,
+    embedded, written to Postgres, then dropped. Because the cache is keyed on
+    content_sha256 and read back from unit_embeddings, duplicate chunks flushed by an
+    earlier slice are still reused by later slices.
+
     Returns (model_id, newly_embedded_count, cache_hit_count).
     """
     embedder = registry.get_embedder(allow_offline_fallback=allow_offline_fallback)
     caps = detect_capabilities(conn)
 
-    # Probe first unit if needed to lock final vector dimension (e.g. NVIDIA 2048 vs Gemini 1024)
-    all_hashes = [u["content_sha256"] for u in units]
-    cached = repo.get_cached_embeddings(conn, project_id, embedder.model_id, all_hashes)
-
-    to_embed_units = [u for u in units if u["content_sha256"] not in cached]
-    new_vectors_by_hash: Dict[str, List[float]] = {}
-
-    if to_embed_units:
-        # Deduplicate identical hashes inside this batch
-        unique_map: Dict[str, str] = {}
-        for u in to_embed_units:
-            unique_map.setdefault(u["content_sha256"], u["indexed_text"])
-        hash_list = list(unique_map.keys())
-        text_list = [unique_map[h] for h in hash_list]
-        vecs = embedder.embed_texts(text_list, input_type="passage")
-        for h, v in zip(hash_list, vecs):
-            if v:
-                new_vectors_by_hash[h] = v
-
-    repo.register_embedding_model(
-        conn,
-        model_id=embedder.model_id,
-        provider=embedder.provider_name,
-        model_name=embedder.model_name,
-        dimensions=embedder.dimensions,
-    )
-
-    rows = []
+    new_count = 0
     cache_hits = 0
-    for u in units:
-        chash = u["content_sha256"]
-        if chash in cached:
-            vec = cached[chash]
-            cache_hits += 1
-        elif chash in new_vectors_by_hash:
-            vec = new_vectors_by_hash[chash]
-        else:
-            continue
-        rows.append((project_id, u["unit_id"], embedder.model_id, chash, vec))
+    model_registered = False
 
-    repo.upsert_embeddings(conn, rows, caps=caps)
-    return embedder.model_id, len(new_vectors_by_hash), cache_hits
+    for start in range(0, len(units), EMBED_FLUSH_SIZE):
+        slice_units = units[start : start + EMBED_FLUSH_SIZE]
+        cached = repo.get_cached_embeddings(
+            conn,
+            project_id,
+            embedder.model_id,
+            [u["content_sha256"] for u in slice_units],
+        )
+
+        # Deduplicate identical hashes inside this slice and drop non-embeddable assets.
+        unique_map: Dict[str, str] = {}
+        for u in slice_units:
+            if u["content_sha256"] in cached or not _is_embeddable(u):
+                continue
+            unique_map.setdefault(u["content_sha256"], u["indexed_text"])
+
+        new_vectors_by_hash: Dict[str, List[float]] = {}
+        if unique_map:
+            hash_list = list(unique_map.keys())
+            vecs = embedder.embed_texts(
+                [unique_map[h] for h in hash_list], input_type="passage"
+            )
+            for h, v in zip(hash_list, vecs):
+                if v:
+                    new_vectors_by_hash[h] = v
+            new_count += len(new_vectors_by_hash)
+
+        rows = []
+        for u in slice_units:
+            chash = u["content_sha256"]
+            if chash in cached:
+                vec = cached[chash]
+                cache_hits += 1
+            elif chash in new_vectors_by_hash:
+                vec = new_vectors_by_hash[chash]
+            else:
+                continue
+            rows.append((project_id, u["unit_id"], embedder.model_id, chash, vec))
+
+        if not rows:
+            continue
+
+        # Registered lazily: embed_texts settles the true vector width on its first call,
+        # and model_id embeds that width, so this must run after it and before the FK insert.
+        if not model_registered:
+            repo.register_embedding_model(
+                conn,
+                model_id=embedder.model_id,
+                provider=embedder.provider_name,
+                model_name=embedder.model_name,
+                dimensions=embedder.dimensions,
+            )
+            model_registered = True
+
+        repo.upsert_embeddings(conn, rows, caps=caps)
+
+    return embedder.model_id, new_count, cache_hits
 
 
 def _fetch_project_overview_inputs(conn: Any, project_id: str, snapshot_id: int) -> Tuple[List[Dict], List[Dict], int, int]:
