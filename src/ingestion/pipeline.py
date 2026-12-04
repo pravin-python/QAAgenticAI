@@ -33,13 +33,21 @@ _SKIP_EMBED_PATH_RE = re.compile(
 )
 _BASE64_BLOB_RE = re.compile(r"[A-Za-z0-9+/=]{512,}")
 
+# Hand-written source wraps its lines; anything wider is a generated data dump
+# (AWS SDK api-2.json.php reaches 1.19M chars on one line, emojiimages.js 410K).
+# Chunking those yields meaningless fragments that providers reject outright.
+_MAX_SOURCE_LINE = 5000
+
 
 def _is_embeddable(unit: Dict[str, Any]) -> bool:
     """False for generated assets and encoded blobs that should never reach the embedding API."""
     path = (unit.get("symbol_or_path") or "").replace("\\", "/")
     if _SKIP_EMBED_PATH_RE.search("/" + path.lstrip("/")):
         return False
-    return not _BASE64_BLOB_RE.search(unit.get("indexed_text") or "")
+    text = unit.get("indexed_text") or ""
+    if any(len(line) > _MAX_SOURCE_LINE for line in text.split("\n")):
+        return False
+    return not _BASE64_BLOB_RE.search(text)
 
 
 def _embed_units_with_cache(
