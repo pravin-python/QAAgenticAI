@@ -292,3 +292,26 @@ knowledge/<project_id>/
 - Generated Playwright/Pytest tests consume extracted `ui_selectors`, validation boundary rules, `required_roles`, and `risk_score` priorities from `modules/*.md` and `architecture/test_environment.md`.
 - Impact-selected checkout E2E runs complete the 7-step deployment gate (with math assertions, sandbox webhooks, and isolated session fixtures) in **3–5 minutes** and trace failures to `file:line@commit`.
 - `composer_analyzer.py` accurately classifies Core vs Custom vs Paid vs Free packages, populates `sources/composer_manifest.md` + `customizations/PLUGIN_INVENTORY.md`, and exposes active paid-plugin interceptors in `graph()` without indexing `vendor/magento/*` core bloat.
+
+---
+
+### Phase 5F — Project Business Glossary, KB Reconciliation, Snapshot-Pinned Query Cache & Adaptive Model Routing (Next Knowledge Hygiene Sprint)
+
+> **Already Built (Reused, Not Rebuilt):** Content-hash **Embedding Cache** (`get_cached_embeddings` in `src/db/repository.py`), **Golden Evaluation Suite** (`golden_draft.py`, `harness.py`, `smoke.py`, `tune.py`), **Auto-Generated Offline Visual Graph** (`graph_visualizer.py` -> `data/wiki/<project>/graph.html`), and **Script-Based Multi-Turn Q&A Loop** (`ask_loop.py` + `qa_agent/chat_session.py`).
+
+#### 3 High-ROI Knowledge Management Upgrades
+1. **Project Business Glossary (`business_glossary` table + `knowledge/<project>/glossary.md`):**
+   - Stores project-specific business terms, aliases, mapped modules, file paths, DB tables, and `REQ-*` links (`qa_kb.py glossary-add`, `glossary-list`, `glossary-sync`).
+   - `hybrid_search.py` deterministically detects glossary terms in incoming queries and expands them into mapped code symbols/paths alongside the original query (without modifying user citations).
+2. **Deterministic KB Reconciliation & Orphan Cleanup (`src/ingestion/reconciler.py`, `qa_kb.py reconcile`):**
+   - Verifies `git_mirror HEAD` commit SHA against active snapshot `sources.version_label`, detects missing/stale `INDEX.md` entries, and finds orphaned `unit_embeddings` / `knowledge_units` outside the active snapshot & archived history.
+   - With `--fix`, expires orphan rows (`valid_until = NOW()`), rebuilds `INDEX.md` + `graph.html`, and logs a reconciliation event.
+3. **Snapshot-Pinned Verified Query Cache (`query_cache` table) + Adaptive `fast_model` Routing (`providers.yaml`):**
+   - PostgreSQL `query_cache` keyed by `(project_id, snapshot_id, agent_mode, normalized_query_hash)` caches **strictly `verdict == 'grounded'`** answers + `valid_citations`. Any new snapshot publish automatically misses old cache keys (zero stale answers).
+   - `providers.yaml` adds `fast_model` per provider: used for Hinglish rewrite, query grading, and simple `single` factual lookups; `default_model` handles complex `team` synthesis, BRD-vs-Code audits, and architecture reasoning.
+
+#### Phase 5F Acceptance Criteria
+- Adding a client term (e.g., `"COD Wallet" -> apps/wallet/models.py::CodWallet`) causes a business-term query to retrieve the exact file in top-3 on `qa_kb.py eval`.
+- `qa_kb.py reconcile --project <slug>` detects an intentionally injected drift/orphan row and `--fix` restores 100% consistency.
+- Asking an identical grounded question twice on the same snapshot returns the cached verified answer in `<50ms`, and immediately invalidates after a new `ingest-repo` / `sync-repo` snapshot publish.
+- Unanswerable / abstained answers are never falsely cached as grounded.

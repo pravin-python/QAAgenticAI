@@ -39,7 +39,9 @@ The system is organized into two distinct groups:
 >
 > **Teacher mode (Agent 10, teaching branch):** `qa_agent/team/teacher.py`, reached by `ask --mode teach` or by `auto` for book questions. It navigates the outline, reads the exact book pages with `read_source`, teaches in numbered cited steps and states when the book has no worked solution. Details: [07](07_PHASE2_PHASE3_INTEGRATIONS.md).
 >
-> **Write boundary:** Group B agents read through the tools and never write to the wiki or database directly. Where a row above says an agent "records" something (tasks, decisions, lessons), it emits a proposal event that the deterministic pipeline admits or rejects.
+> **Write boundary:** Group B agents read through the tools and never write to the wiki or database directly. Where a row above says an agent "records" something (tasks, decisions, lessons, glossary terms), it emits a proposal event that the deterministic pipeline admits or rejects.
+>
+> **Interactive Q&A & Phase 5F Runtime Upgrades:** Interactive multi-turn terminal Q&A runs via `ask_loop.py` / `qa_kb.py chat` (`qa_agent/chat_session.py`, ADK `InMemorySessionService` with fresh per-turn Evidence Ledger). Phase 5F adds a snapshot-pinned `query_cache` check (grounded answers only), project `business_glossary` query expansion, and adaptive `fast_model` vs `default_model` routing before calling specialists. Full end-to-end pipeline & runtime sequence: [08_KB_GENERATION_RESEARCH_AND_RUNTIME_FLOW.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/08_KB_GENERATION_RESEARCH_AND_RUNTIME_FLOW.md).
 >
 > **v3.0 Context Isolation & Input Sandboxing (Phase 5 Hardening Target):**
 > - **Read-Only `<source_data>` Sandboxing:** All retrieved repo code, comments, PDF text, and MCP snippets are wrapped in `<source_data>` untrusted delimiters before entering any agent prompt.

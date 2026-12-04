@@ -97,7 +97,11 @@ Single local PostgreSQL 17 database (`qa_agentic_ai`) acting as both relational 
   - **Chunk & Fact Trust Columns:** Enforce `confidence_score`, `trust_tier` (`raw_authoritative` vs `derived_verified`), and `contradiction_count` across `knowledge_units` and `facts` / `bi_temporal_facts`.
   - **Persistent PostgreSQL Checkpointing:** Multi-turn QA triage and debugging sessions persist step-by-step LangGraph/agent state in PostgreSQL (alongside `snapshot_archive.py` rollback) so mid-run crashes resume cleanly from the last saved node without state corruption.
   - **Tiered CAG + CRAG Retrieval Routing (`context_router.py`):** Single-module scopes `< 100K` tokens use pre-cached CAG `tool_result` spans (once eval-validated), while larger multi-repo scopes run the CRAG hybrid search + reranker confidence loop.
-- See [02_DATA_SCHEMA_AND_RETRIEVAL.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/02_DATA_SCHEMA_AND_RETRIEVAL.md) for the exact SQL DDL and retrieval pipeline.
+  - **Project Business Glossary, Query Cache & Reconciliation (Phase 5F Targets):**
+    - `business_glossary` table (synced with `knowledge/<project_id>/glossary.md`) maps client/domain terms to exact modules, files, DB tables, and `REQ-*` IDs for automatic query-time expansion.
+    - `query_cache` table caches **only** `verdict='grounded'` answers keyed by `(project_id, active_snapshot_id, agent_mode, query_hash)` so repeated QA queries return in `<50ms` and auto-invalidate on every snapshot flip.
+    - `qa_kb.py reconcile` verifies `git_mirror HEAD` vs PostgreSQL units/embeddings/`INDEX.md` and expires orphan vectors (`valid_until = NOW()`).
+- See [02_DATA_SCHEMA_AND_RETRIEVAL.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/02_DATA_SCHEMA_AND_RETRIEVAL.md) for the exact SQL DDL and retrieval pipeline, and [08_KB_GENERATION_RESEARCH_AND_RUNTIME_FLOW.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/08_KB_GENERATION_RESEARCH_AND_RUNTIME_FLOW.md) for the end-to-end KB generation, research, and agent runtime flow.
 
 ### Plane 3 — Git-Versioned Markdown Wiki (`<DATA_DIR>/knowledge/<project_id>/`)
 
@@ -107,8 +111,10 @@ A standalone local Git repository per project (never polluting the application's
 <DATA_DIR>/knowledge/<project_id>/
 ├── PROJECT_OVERVIEW.md   # Strictly <=150-200 lines: stack, commands, architecture map, standing rules
 ├── INDEX.md              # Automated 1-line-per-article catalog with snapshot_id & verification status
-├── schema.md             # Naming conventions, YAML frontmatter rules, provenance tags, glossary
+├── schema.md             # Naming conventions, YAML frontmatter rules, provenance tags, glossary rules
 ├── log.md                # Append-only audit log of every ingest, snapshot publish, sync, and QA run
+├── glossary.md           # Human-curated client/business term -> module/file/table dictionary (Phase 5F, synced with PostgreSQL business_glossary)
+├── graph.html            # Self-contained offline interactive HTML5 Canvas Knowledge Graph (Built: auto-generated on ingest/sync + `qa_kb.py export-graph`)
 ├── sources/              # Source metadata cards (Git URL, Commit SHA, BRD SHA-256, page gate report); Phase 5E adds composer_manifest.md (Core vs Paid vs Free vs Custom counts)
 ├── outline/              # PageIndex hierarchical ToC trees with exact page ranges (BRDs & books)
 ├── architecture/         # System topology, API_CATALOG.md (contracts & error codes), DATA_MODELS.md, TECH_STACK.md; Phase 5C adds db_state_machines.md & test_environment.md
@@ -171,9 +177,10 @@ derived_from:
 All LLM, embedding, and reranker integrations are decoupled behind a dynamic configuration file ([providers.yaml](file:///e:/Django_project/internal/QAAgenticAI/providers.yaml)) and factory registry ([src/providers/registry.py](file:///e:/Django_project/internal/QAAgenticAI/src/providers/registry.py)):
 
 - **Default Provider:** **NVIDIA NIM**
-  - LLM: `meta/llama-3.3-70b-instruct` (via Google ADK `LiteLlm` OpenAI-compatible endpoint)
-  - Embeddings: `nvidia/llama-3.2-nv-embedqa-1b-v2` (2048 dims, `passage` / `query` input types)
-  - Reranker: `nvidia/llama-3.2-nv-rerankqa-1b-v2`
+  - LLM: `nvidia/nemotron-3.5-super-vl-120b-a12b` (or `meta/llama-3.3-70b-instruct` via Google ADK `LiteLlm` OpenAI-compatible endpoint)
+  - Adaptive Fast Tier *(Phase 5F)*: `fast_model` in `providers.yaml` handles Hinglish rewrite, glossary/query grading, and simple `single` factual lookups; `default_model` handles complex `team` synthesis, audits, and architecture reasoning.
+  - Embeddings: `nvidia/nemotron-3.5-embed-1b` (2048 dims, `passage` / `query` input types, with automatic HTTP 422 binary-bisection resilience)
+  - Reranker: `nvidia/nemotron-3.5-rerank-1b`
 - **Hot-Swappable Providers (zero code change):**
   - `gemini` (Google Gemini native ADK + `google-genai` embeddings)
   - `openai` (OpenAI GPT + `text-embedding-3-*`)
