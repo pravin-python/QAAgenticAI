@@ -439,3 +439,180 @@ def test_cache_key_includes_framework_pack_snapshot_and_glossary_escapes_like_wi
         key2, _, comps2 = build_cache_key(conn, pid, "q", "single", "nvidia", "m1", settings=kb_env)
     assert comps2["framework_pack_snapshots"] == [f"{pack}:2"]
     assert key1 != key2
+
+
+# ======================================================================
+# Production Stability Upgrades: split runner, Docker stack, nightly cron & auto-promotion, cold-start glossary
+# ======================================================================
+def test_playwright_runner_modular_split_and_parity():
+    from src.execution import browser_session, checkout_executor, playwright_runner, price_math_oracle
+
+    assert price_math_oracle.verify_price_integrity is playwright_runner.verify_price_integrity
+    assert browser_session.ResponseCapture is playwright_runner.ResponseCapture
+    assert browser_session.CheckoutFixture is playwright_runner.CheckoutFixture
+    assert checkout_executor.HttpCheckoutDriver is playwright_runner.HttpCheckoutDriver
+    assert checkout_executor.run_checkout_gate is playwright_runner.run_checkout_gate
+
+
+def test_docker_stack_definition_present_and_valid():
+    root = Path(__file__).resolve().parent.parent
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+    compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
+    dockerignore = (root / ".dockerignore").read_text(encoding="utf-8")
+
+    assert "libreoffice" in dockerfile
+    assert "playwright install chromium" in dockerfile
+    assert "pywin32" in dockerfile  # explicitly filtered on Linux builds
+    assert "pgvector/pgvector:0.8.7-pg17" in compose
+    assert "serve-webhook" in compose
+    assert "mcp_servers.knowledge_mcp.server" in compose
+    assert ".venv" in dockerignore
+
+
+def test_nightly_reconcile_scheduler_valid_until_and_post_test_auto_promotion(kb_env, tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    from src.ingestion.living_memory import record_lesson
+    from src.qa_gen.test_feedback import record_test_run
+    from src.webhook.app import NightlyReconcileScheduler, create_app
+
+    repo = tmp_path / "auto_repo"
+    commit = _make_wallet_repo(repo)
+    pid = "proj_auto_ops"
+    ingest_repository(pid, str(repo), compile_wiki_with_llm=False, settings=kb_env)
+
+    # 1. Inject retired snapshot with active (valid_until IS NULL) stale unit -> run_gc expire closes valid_until
+    with get_connection(kb_env.database_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO snapshots (project_id, status, trigger_type) VALUES (%s, 'failed', 'retired') RETURNING snapshot_id",
+                (pid,),
+            )
+            ret_snap = int(cur.fetchone()["snapshot_id"])
+            cur.execute(
+                """
+                INSERT INTO knowledge_units (
+                    project_id, unit_id, snapshot_id, source_id, unit_type,
+                    content, indexed_text, content_sha256, parser_version
+                )
+                SELECT project_id, 'stale_ku_1', %s, source_id, 'code_file', 'old', 'old', 'sha_old_1', 'test:1'
+                FROM sources WHERE project_id = %s LIMIT 1
+                """,
+                (ret_snap, pid),
+            )
+        conn.commit()
+
+    # Run via Webhook NightlyReconcileScheduler + /maintenance/reconcile endpoint
+    kb_env.webhook_secret = "test_secret_123"
+    app = create_app(settings=kb_env, hooks={})
+    client = TestClient(app)
+    r_unauth = client.post("/maintenance/reconcile")
+    assert r_unauth.status_code == 401
+    r_ok = client.post("/maintenance/reconcile", headers={"x-webhook-token": "test_secret_123"})
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert pid in body["projects"]
+    assert ret_snap in body["projects"][pid]["gc_expire"]["expired_snapshots"]
+    assert body["projects"][pid]["gc_expire"]["expired_valid_until_rows"]["knowledge_units"] == 1
+
+    # Verify valid_until is closed on retired snapshot while active snapshot remains intact
+    with get_connection(kb_env.database_url) as conn:
+        row = conn.execute(
+            "SELECT valid_until FROM knowledge_units WHERE project_id = %s AND unit_id = 'stale_ku_1'",
+            (pid,),
+        ).fetchone()
+    assert row["valid_until"] is not None
+    assert client.get("/health").json()["scheduler"]["last_run"] is not None
+
+    # Also test scheduler helper directly
+    sched = NightlyReconcileScheduler(kb_env)
+    assert sched.enabled is True
+
+    # 2. Post-test-run auto-promotion: 1/2 candidate lesson promoted to 2/2 when independent JUnit run passes
+    kb_env.auto_promote_lessons = True
+    first = record_lesson(
+        pid,
+        "wallet",
+        symptom="COD fee rounded wrong on edge decimals",
+        root_cause="Wallet fee used float division instead of integer minor units",
+        fix="Use integer minor units in CodLedgerAccount.credit_settlement",
+        evidence_span=f"apps/wallet/models.py:1-4@{commit[:10]}",
+        test_ref="wallet::test_cod_fee_rounding",
+        verified_by_test=True,
+        run_id="run_fix_1",
+        commit_sha="commit_a",
+        observed_at="2026-12-01T10:00:00+00:00",
+        settings=kb_env,
+    )
+    assert first["status"] == "candidate"
+    assert first["confirmation_count"] == 1
+
+    junit_pass = '<testsuite tests="1"><testcase classname="wallet" name="test_cod_fee_rounding"/></testsuite>'
+    fb = record_test_run(
+        pid,
+        junit_pass,
+        label="nightly_pass_2",
+        commit_sha="commit_b",
+        settings=kb_env,
+    )
+    assert len(fb["lesson_promotions"]) == 1
+    assert fb["lesson_promotions"][0]["status"] == "admitted"
+    assert fb["lesson_promotions"][0]["confirmation_count"] == 2
+    assert (kb_env.wiki_dir / pid / "lessons" / "wallet.md").exists()
+
+
+def test_glossary_auto_draft_solves_cold_start_with_composer_schema_and_brd(kb_env, tmp_path: Path):
+    import json
+
+    repo = tmp_path / "coldstart_repo"
+    _make_wallet_repo(repo)
+    pid = "proj_coldstart"
+    ingest_repository(pid, str(repo), compile_wiki_with_llm=False, settings=kb_env)
+
+    # Inject Composer custom module, Schema db_table + state_machine, and BRD outline heading
+    with get_connection(kb_env.database_url) as conn:
+        snap = int(
+            conn.execute("SELECT active_snapshot_id FROM projects WHERE project_id = %s", (pid,)).fetchone()[
+                "active_snapshot_id"
+            ]
+        )
+        src_id = conn.execute(
+            "SELECT source_id FROM sources WHERE project_id = %s LIMIT 1", (pid,)
+        ).fetchone()["source_id"]
+
+        conn.execute(
+            """
+            INSERT INTO facts (fact_id, project_id, snapshot_id, fact_type, subject_key, predicate, object_value, evidence_span)
+            VALUES
+              ('f_comp', %s, %s, 'composer_package', 'acme/module-rto-penalty', 'custom_module',
+               %s::jsonb, 'apps/wallet/models.py:1'),
+              ('f_tbl', %s, %s, 'db_table', 'cod_settlement_ledger', 'defined_in',
+               %s::jsonb, 'apps/wallet/models.py:1')
+            """,
+            (
+                pid,
+                snap,
+                json.dumps({"module": "Acme_RtoPenalty", "path": "apps/wallet/models.py", "tier": "custom_module"}),
+                pid,
+                snap,
+                json.dumps({"table": "cod_settlement_ledger", "sources": ["sql"]}),
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO outline_nodes (node_id, project_id, snapshot_id, source_id, section_number, title, level, page_start, page_end, is_generated)
+            VALUES ('brd_h1', %s, %s, %s, '3.2', '3.2 Cash Settlement Ledger Flow', 2, 1, 2, FALSE)
+            """,
+            (pid, snap, src_id),
+        )
+        conn.commit()
+
+    out = propose_glossary_entries(pid, limit=40, settings=kb_env)
+    entries = {e["term"]: e for e in list_glossary_entries(pid, settings=kb_env)}
+    assert out["by_source"]["composer"] >= 1
+    assert out["by_source"]["schema"] >= 1
+    assert out["by_source"]["brd"] >= 1
+    assert "acme rto penalty" in entries
+    assert "cod settlement ledger" in entries
+    assert "cash settlement ledger flow" in entries
+    assert all(e["status"] == "proposed" for e in entries.values())

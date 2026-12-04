@@ -29,6 +29,7 @@ NUMBER = re.compile(
     r"(?P<n>\d+(?:\.\d+)?)\s*(?P<u>seconds?|secs?|ms|milliseconds?|minutes?|hours?|days?|weeks?|%|percent|times|attempts|characters|chars|MB|KB|GB|items|users|requests|retries)",
     re.I,
 )
+FIXED_WAIT = re.compile(r"\b(waitForTimeout|wait_for_timeout)\s*\(|\bsetTimeout\s*\(|\btime\.sleep\s*\(")
 UPPER = re.compile(r"\b(within|at most|no more than|no later than|maximum|max|limit|timeout|up to|not exceed)\b", re.I)
 LOWER = re.compile(r"\b(at least|minimum|min|no less than|not fewer than)\b", re.I)
 STOP = {"the", "a", "an", "of", "to", "and", "or", "for", "with", "shall", "must", "should", "system", "user", "users", "that", "this", "when", "from", "have", "will", "each", "any"}
@@ -331,7 +332,10 @@ def render_playwright(req: Dict[str, Any], cases: List[Dict[str, Any]], endpoint
         lines += [f"test.fixme('{rid} TC-{n:02d} {what}', async ({{ page }}) => {{", "  // steps to write by hand; boundaries:"]
         lines += [f"  //   {b['value']} {b['unit']} -> {b['expect']}" for b in c["boundaries"]]
         lines += ["});", ""]
-    return "\n".join(lines) + "\n"
+    code = "\n".join(lines) + "\n"
+    if FIXED_WAIT.search(code):  # a fixed sleep is the main source of flaky UI tests: web-first assertions wait by themselves
+        raise ValueError("generated Playwright code must not contain waitForTimeout / fixed sleeps; use expect(locator) auto-waiting")
+    return code
 
 
 def render_plan(
@@ -367,7 +371,7 @@ def render_plan(
         lines += ["", "## UI selectors extracted from the repository", ""]
         for f in forms:
             lines.append(f"- `{f['name']}` (`{f['path']}:{f['line']}`) submits `{f['method']} {f['action'] or '(no static action)'}`: "
-                         + ", ".join(f"`{x.get('locator')}`" for x in f["fields"] if x.get("locator")))
+                         + ", ".join(f"`{x.get('playwright') or x.get('locator')}`" for x in f["fields"] if x.get("playwright") or x.get("locator")))
     if qa_scenarios:
         lines += ["", "## QA Matrix Scenarios (from modules/*.md)", "", "| Id | Kind | Scenario | Expected DB | Selectors | Evidence |", "|---|---|---|---|---|---|"]
         for s in qa_scenarios:

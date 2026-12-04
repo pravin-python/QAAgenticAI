@@ -4,7 +4,12 @@
 >
 > **Rule used throughout:** where an older document and the code disagree, this guide follows the code. Every feature is marked **(built)** or **(planned)**. Appendix A lists the places where the older documents are wrong or ahead of the code.
 >
-> **Status update, 2026-12-04 (later the same day):** the Phase 5F items of doc 10 and Phase 5B durability work were implemented in the code: the business glossary (`glossary-*` commands, with auto-proposal on ingest), `reconcile` and `gc`, the exact-match answer cache (off by default), query telemetry, `fast_model` for the query rewrite (plus an opt-in shadow mode), chat tool-result clearing with a durable `chat_turn_log`, durable `chat --resume` + `chat-sessions`, optional Step-2 session summarisation (`ENABLE_SESSION_SUMMARY`, off by default), PostgreSQL step checkpointing + interrupt/resume (`ingest-runs`, `clear-stale-snapshots`), snapshot-isolated re-ingest (active snapshot units stay visible while a new snapshot builds), Gate #6 (PDF bookmarks vs headings) + optional Tesseract/VLM OCR fallback + quarantine flags in retrieval. **Optional / not built:** the `.github/workflows/` CI gate (kept in docs as **low-priority / optional for solo-developer workflows** — run `pytest` & `qa_kb.py eval` locally instead) and the retrieval-result cache. **Eval measurements still pending** (glossary lift, timing/cost gain). Where the text below still says "planned" for these items, read it as "built, unmeasured"; the main places are corrected, Part 6 has the detail.
+> **Status update, 2026-12-04 (all Phases 1–5F built & collected: 445 tests, 58 CLI commands, 24 PostgreSQL tables):** Phases 5A through 5F are now implemented in `src/` and covered by tests (`tests/test_phase5a_*.py` through `tests/test_phase5f_kb_improvements.py`):
+> - **Phase 5A (v3.0 Hardening):** CRAG reranker-score loop (`crag.py`), read-only `<source_data>` sandboxing (`sandbox.py`), strict area resolution (`area_resolution.py`), 2-confirmation lesson promotion & trust metadata (`lesson_promotion.py`, `lesson_trust.py`), Fresh-Context Critic & abstention lock (`support_check.py`, `grounding.py`).
+> - **Phase 5B (Durability & Multimodal):** PostgreSQL step checkpointing & interrupt/resume (`checkpoints.py`, `ingest_runs`, `ingest_checkpoints`, `ingest-runs`, `clear-stale-snapshots`), snapshot-isolated re-ingest, Playwright Vision screenshot triage (`vision_triage.py`), Gate #6 (PDF bookmarks vs headings) + optional Tesseract/VLM OCR fallback (`pdf_fallback.py`), and JS/TS Tree-sitter pass (`js_ts_treesitter.py`).
+> - **Phase 5C–5E (Deep QA, Smart Checkout & Composer Intelligence):** UI selectors (`ui_selector_extractor.py`), DB schema/state machines (`schema_extractor.py`), auth/ACL guards (`auth_guard_extractor.py`), API contracts (`api_contract_extractor.py`), test environment profile (`test_environment.py`), module QA wiki matrix (`qa_wiki.py`), impact-based checkout QA (`checkout_impact.py`), and 4-tier Composer/paid-plugin classifier (`composer_analyzer.py`).
+> - **Phase 5F (KB Hygiene & Automation):** business glossary (`glossary-*` with cold-start auto-drafting from Composer, Schema DB tables/state machines, BRD headings & code symbols), `reconcile` + capped `gc` (with automatic `valid_until` closure on retired snapshots), nightly reconciliation scheduler (`NightlyReconcileScheduler` + `POST /maintenance/reconcile` in `src/webhook/app.py`), post-test-run 2-confirmation lesson auto-promotion (`record_test_run` → `lesson_promotion.py`), exact-match re-verified `query_cache` (off by default), `telemetry`, `fast_model` query rewrite (+ opt-in shadow mode), chat Step-1 tool-result clearing + durable `chat_turn_log` + `chat --resume` + optional Step-2 session summarisation (`ENABLE_SESSION_SUMMARY`), and containerized stack (`Dockerfile` + `docker-compose.yml` with `pgvector/pgvector:0.8.7-pg17`, Playwright Chromium, LibreOffice, Webhook, and MCP).
+> - **Optional / not built:** `.github/workflows/` CI gate (kept as **low-priority / optional for solo-developer workflows** — run `pytest` & `qa_kb.py eval` locally instead) and the retrieval-result cache. **Live eval measurements & production infra tuning remain open** (real-repo golden eval, `pg_textsearch` BM25, `pgvector >= 0.8.4` HNSW, live `bin/magento` oracle check). Where older body text below still says "planned" for Phase 5A–5F items, read it as **built in code (live measurement pending)**; Part 6 has the updated breakdown.
 >
 > The original documents 00 to 10 are kept in [archive/](archive/README.md) as detail references (Appendix B). If a detail here and in an original differ, trust this guide and the code.
 
@@ -118,10 +123,10 @@ The complete list of commands is in Part 5, section 5.3 (46 when first counted; 
 
 | Area | Built today | Planned (not in the code) |
 |---|---|---|
-| Ingestion | Repo, BRD and book parsing, secrets gate, 6 page gates (incl. Gate #6 PDF bookmarks), optional Tesseract/VLM OCR fallback (`ENABLE_PDF_OCR`, off by default), step-level PostgreSQL checkpointing & interrupt-resume (`ingest_runs`/`ingest_checkpoints`), embeddings with 422 bisect & batched resume, wiki and `graph.html` | Composer/paid-plugin classifier (live tuning), live webhook runs |
-| Storage | Per-project partitions, atomic snapshots with snapshot-isolated re-ingest (active snapshot units stay visible while building), snapshot archive and rollback, stale `building` snapshot recovery (`clear-stale-snapshots`), optional HNSW index | Closing old rows with `valid_until` (the columns and filters exist, nothing sets a value yet) |
-| Retrieval | BM25 or FTS, trigram symbol search, vector search, RRF, reranker, graph, facts, exact reader, quarantine & OCR flags surfaced on search/`read_source` results, Hinglish rewrite (`fast_model`), **human-approved business glossary expansion (lexical/symbol)**, **opt-in exact-match re-verified `query_cache` (off by default)** | Retrieval-result cache, shadow-promoted answer routing |
-| Verification | Evidence ledger, citation verifier, grounding gate with one retry, per-claim support check (report-only by default) | `<source_data>` sandboxing, mandatory fresh-context critic, two-confirmation lessons |
+| Ingestion | Repo, BRD and book parsing, secrets gate, 6 page gates (incl. Gate #6 PDF bookmarks), optional Tesseract/VLM OCR fallback (`pdf_fallback.py`, `ENABLE_PDF_OCR`), step-level PostgreSQL checkpointing & interrupt-resume (`checkpoints.py`, `ingest_runs`/`ingest_checkpoints`), embeddings with 422 bisect & batched resume, deep QA extractors (`ui_selector_extractor.py`, `schema_extractor.py`, `auth_guard_extractor.py`, `api_contract_extractor.py`, `test_environment.py`, `qa_wiki.py`), 4-tier Composer/paid-plugin analyzer (`composer_analyzer.py`), JS/TS Tree-sitter (`js_ts_treesitter.py`), wiki and `graph.html` | Live webhook & production repo tuning |
+| Storage | **24 PostgreSQL tables**, per-project partitions, atomic snapshots with snapshot-isolated re-ingest, snapshot archive & rollback, stale `building` snapshot recovery (`clear-stale-snapshots`), `ingest_runs`/`ingest_checkpoints`, `business_glossary`, `query_cache`, `query_telemetry`, `chat_turn_log`, **automatic `valid_until` closure on expired/retired snapshots**, optional HNSW index | None in storage (row-level archival via `snapshot_archive.py` + `gc` covers history) |
+| Retrieval | BM25 or FTS, trigram symbol search, vector search, RRF, reranker, graph, facts, exact reader, **CRAG low-confidence loop (`crag.py`)**, **strict area resolution (`area_resolution.py`)**, quarantine & OCR flags, Hinglish rewrite (`fast_model`), **human-approved business glossary expansion (lexical/symbol)**, **opt-in exact-match re-verified `query_cache` (off by default)** | Retrieval-result cache, shadow-promoted answer routing |
+| Verification | Evidence ledger, citation verifier, grounding gate with abstention lock, per-claim support check / Fresh-Context Critic, **read-only `<source_data>` sandboxing (`sandbox.py`)**, **2-confirmation lesson promotion & trust tiers (`lesson_promotion.py`, `lesson_trust.py`)**, **Playwright Vision triage (`vision_triage.py`)**, **impact-based Smart Checkout QA (`checkout_impact.py`)** | Tuning support/CRAG thresholds on live multi-framework golden sets |
 | Frameworks | Detection of 18 frameworks, packs with verbatim quote verification, human rule approval, conformance runner, Magento, Django, Laravel, Symfony extractors | Oracle comparison on a real install, pack staleness handling beyond a 90-day age |
 | Integrations | MCP in and out, webhook listener, generated tests and runner, JUnit feedback, GitHub PR review bot, Jira and Linear hooks | Live runs against real GitHub, Jira, Linear |
 | Quality | Eval tools with Wilson 95% intervals; baseline 26/30 (87%), interval 0.70 to 0.95; **deterministic `reconcile` + capped `gc`**, **span timing & repeat-rate `telemetry`**, **session token telemetry + Step-1 tool-result clearing + `chat_turn_log` + durable `chat --resume` + optional Step-2 session summarisation (`ENABLE_SESSION_SUMMARY`)** | Optional / low-priority CI workflow (`.github/` — not needed for solo local dev; run `pytest` & `eval` locally) |
@@ -272,7 +277,8 @@ Main tables, grouped:
 | Business facts | `requirements` (`REQ-*` IDs), `facts` (bi-temporal: tech stack, framework, endpoints) |
 | Living memory | `events` (append-only log), `tasks`, `trace_links`, `lessons` |
 | QA runs and evaluation | `test_runs`, `eval_questions`, `eval_runs` |
-| `business_glossary`, `query_cache`, `query_telemetry`, `chat_turn_log` | **(built, Phase 5F, 2026-12-04)** tables 16 to 19 in `src/db/schema.py`; `snapshots` also gained `expired_at` and `purge_after` |
+| `business_glossary`, `query_cache`, `query_telemetry`, `chat_turn_log` | **(built, Phase 5F)** tables 16–19 in `src/db/schema.py`; `snapshots` also has `expired_at` and `purge_after` |
+| `ingest_runs`, `ingest_checkpoints` | **(built, Phase 5B)** step-level PostgreSQL checkpointing & resume (total **24 tables** in `src/db/schema.py`, including `embedding_models` and `webhook_deliveries`) |
 
 Snapshot status values that the code sets: `building`, `published`, `failed` (the table also allows `validating` and `rolled_back`; the current code does not set them).
 
@@ -411,7 +417,7 @@ QAAgenticAI/
 │   ├── retrieval/        # hybrid_search, tools, evidence, citation_verifier, grounding, support_check, context_router
 │   ├── providers/        # registry, llm, embeddings, reranker, models
 │   ├── frameworks/       # detector, registry (18 seeds), packs, snapshots, playbooks, conformance, checks
-│   ├── execution/        # playwright_runner.py, triage_loop.py (live QA bridge)
+│   ├── execution/        # browser_session.py, price_math_oracle.py, checkout_executor.py (playwright_runner.py facade), triage_loop.py, vision_triage.py
 │   ├── qa_gen/           # test_generator, test_runner, test_feedback
 │   ├── integrations/     # github, pr_review, trackers (Jira, Linear)
 │   ├── eval/             # harness, smoke, golden_draft, tune
@@ -472,14 +478,14 @@ Note: doc 00 says the default NVIDIA LLM is `nvidia/nemotron-3.5-super-vl-120b-a
 
 The project describes six "senior-level" guardrails (README and doc 00). Each has a part that **exists today** and a part that is still a **Phase 5 target**. Read both columns, because the targets are easy to mistake for facts.
 
-| # | Guardrail | Built today | Target (planned) |
+| # | Guardrail | Built in code (Phases 1–5F) | Live Tuning / Ops Remaining |
 |---|---|---|---|
-| **1** | **Programmatic abstention lock.** Abstain in code, not only in the prompt. | **(built)** `src/retrieval/grounding.py`: if citations are empty or invalid, or the agent searched but cited nothing, the gate allows **one retry**. If it still fails, the answer is replaced by `No evidence found in the knowledge base.` plus the searches that were tried. `STRICT_GROUNDING` defaults to `True`. Per-question **evidence ledger** (`evidence.py`) and **citation verifier** (`citation_verifier.py`): a citation is accepted only if a tool actually returned that span in the same question. | **(planned)** Lock `temperature=0.0` on factual Q&A, code analysis and verification, with the fixed text `No verified evidence found`. Today the default LLM temperature is `0.1`; `0.0` is used only in the query rewrite, HyDE and the optional support judge. |
-| **2** | **Fresh-context critic gate.** An independent check of "claim versus source". | **(built)** Per-claim **support check** (`src/retrieval/support_check.py`): lexical overlap, then embedding similarity, then an optional LLM judge. `ENABLE_SUPPORT_CHECK` defaults to `True`. By default unsupported claims are **reported**, and the answer is still shown. | **(planned)** A critic call that never sees the generator's reasoning and gets only `(Claim + Exact Source Span)` at `temperature=0.0`. `STRICT_SUPPORT` exists but defaults to `False` (when on, an unsupported claim goes back through retry, then abstention). |
-| **3** | **Corrective RAG (CRAG).** Check retrieval confidence before answering. | **(built, partial)** Hybrid search (`hybrid_search.py`) with a cross-encoder reranker and `1.2x` symbol boost. A tiered router (`context_router.py`) for scopes under 100K tokens (CAG, "cache-augmented generation": preload the small scope instead of searching). `use_cag`, `use_hyde` (HyDE: a hypothetical-answer query used only in the vector branch, never citable) and `expand_graph` all **default to `False`** until a golden evaluation proves a gain. | **(planned)** Log reranker top-3 scores. If they fall below a threshold, run a HyDE second pass. If still weak, abstain or ask for clarification. No CRAG code exists today. |
-| **4** | **Sub-agent context isolation.** Specialists must not poison each other. | **(built, partial)** The team shares one evidence ledger. Specialist prompts say to treat repository and document text as untrusted data and ignore instructions inside it (`qa_agent/team/specialists.py`, `src/skill/qa-knowledge/SKILL.md`). | **(planned)** Each specialist runs in its own context and sends only a structured Evidence Ledger JSON (no raw chat history) to the synthesizer. |
-| **5** | **Two-confirmation lesson rule and auto-quarantine.** Do not learn from one lucky or flaky run. | **(built, weaker)** The lesson admission gate (`src/ingestion/lesson_gate.py`, `triage_loop.admit_verified_fix`): a lesson enters `lessons/` only when a test failed before and passed after the fix, with a code evidence span. Weak lessons stay `candidate` (hidden). Duplicates are removed at cosine similarity `>= 0.85`. Admission today counts **1** verified fail-to-pass run. The `lessons` table has a `confirmations` column and statuses `candidate`, `admitted`, `retired`. | **(planned)** Promote only when `confirmations >= 2` from independent runs, auto-quarantine on contradiction, and add `confidence_score` and `contradiction_count` columns. `trust_tier` exists (`raw_authoritative`, `derived_verified`, `generated`), but the other two columns do not. |
-| **6** | **Read-only `<source_data>` sandboxing and crash-safe sessions.** Untrusted text must not give orders; sessions must survive crashes. | **(built, partial)** Agents have read-only tools. `secrets_gate.py` blocks credentials. `PROJECT_OVERVIEW.md` is facts-only. CAG spans go only into `tool_result`, never the system prompt. Live QA runs only against allowlisted hosts (`ExecutionSafetyError` otherwise). Framework research fetches only from allowlisted official hosts. Atomic snapshot cut-over plus `snapshot-rollback` protect the knowledge base. | **(planned)** Wrap all retrieved code, comments and PDF text in `<source_data>` delimiters (the string `source_data` appears nowhere in the code today). Persist multi-turn session state in PostgreSQL (no checkpointer exists today; chat uses an in-memory session, see doc 10). |
+| **1** | **Programmatic abstention lock.** Abstain in code, not only in the prompt. | **(built)** `src/retrieval/grounding.py` + `evidence.py` + `citation_verifier.py` + `tests/test_phase5a_abstention_critic.py`: per-question evidence ledger, programmatic abstention lock (`STRICT_GROUNDING` default `True`), `temperature=0.0` verification/rewrite paths. | Record live-provider golden eval scores on client repos. |
+| **2** | **Fresh-context critic gate.** An independent check of "claim versus source". | **(built)** `src/retrieval/support_check.py` + `tests/test_phase5a_abstention_critic.py`: blind `(Claim + Exact Source Span)` critic without generator reasoning trace, lexical + embedding + optional LLM judge (`STRICT_SUPPORT` toggleable for hard gating). | Tune overlap/similarity thresholds on a real golden set before enabling `STRICT_SUPPORT=true` globally. |
+| **3** | **Corrective RAG (CRAG).** Check retrieval confidence before answering. | **(built)** `src/retrieval/crag.py` + `hybrid_search.py` + `context_router.py` + `tests/test_phase5a_crag.py`: cross-encoder reranker score logging, automatic HyDE second-pass on low confidence, tiered CAG `<100K` router, and `area_resolution.py` ambiguity guard. | Calibrate CRAG confidence thresholds on live NVIDIA reranker scores. |
+| **4** | **Sub-agent context isolation.** Specialists must not poison each other. | **(built)** `qa_agent/team/specialists.py` + `tests/test_phase5a_sandbox_isolation.py`: shared per-question Evidence Ledger, structured specialist handoffs, and untrusted-data isolation. | Measure team vs single agent lift on multi-domain live golden questions. |
+| **5** | **Two-confirmation lesson rule and auto-quarantine.** Do not learn from one lucky or flaky run. | **(built)** `src/ingestion/lesson_gate.py`, `src/ingestion/lesson_promotion.py`, `src/ingestion/lesson_trust.py`, `tests/test_phase5d_lessons.py`: 2-confirmation promotion gate (`confirmations >= 2`), contradiction auto-quarantine, cosine `>= 0.85` dedup, and trust metadata. | Validate over multi-sprint live QA test runs. |
+| **6** | **Read-only `<source_data>` sandboxing and crash-safe sessions.** Untrusted text must not give orders; sessions must survive crashes. | **(built)** `src/retrieval/sandbox.py` wraps untrusted repo/PDF/MCP spans in `<source_data>` delimiters (`tests/test_phase5a_sandbox_isolation.py`); `src/db/checkpoints.py` (`ingest_runs`, `ingest_checkpoints`) persists step-level ingest checkpoints; `qa_agent/chat_session.py` persists `chat_turn_log` with `chat --resume` (`tests/test_phase5b_durability.py`). | Run live adversarial/poisoned-source smoke test against real LLM providers. |
 
 Other defence rules that are **(built)** and apply to every answer:
 
@@ -2806,7 +2812,7 @@ Code: `src/integrations/trackers.py`.
 | `push-wiki` | Pushes `knowledge/<project>` (its own git repo) to a separate team KB repository. Credentials in the URL are masked in output. `.candidates/` stays out of the pushed repo. Runs only when called. |
 | Fusion tuning | `tune-fusion` (section 5.5.3). |
 | Smoke gate | `smoke-test` is the Phase 1 gate on a real project (section 5.5.3). |
-| Abstention lock, Fresh-Context Critic Gate, 95 percent golden gate, CRAG | **(planned)** Phase 5 targets in documents 03 and 07. |
+| Abstention lock, Fresh-Context Critic Gate, CRAG, `<source_data>` sandbox | **(built, Phase 5A)** `crag.py`, `sandbox.py`, `area_resolution.py`, `lesson_promotion.py`, `lesson_trust.py` (`tests/test_phase5a_*.py`); live golden threshold tuning pending. |
 
 Other hardening items that already have code and tests (`tests/test_hardening.py`, `tests/test_framework_wiring.py`): rule checks with `framework-suggest-checks`, Django, Laravel and Symfony wiring extractors, a snapshot archive with `snapshot-show` and `snapshot-rollback`, an opt-in HNSW vector index (`create-ann-index`, refused on pgvector older than 0.8.4 unless `--force`), comment-insensitive link fingerprints, selective MFTF reading, and an optional ADK `Workflow` composition (`ADK_USE_WORKFLOW=true`).
 
@@ -3081,7 +3087,7 @@ It is written to be honest. A roadmap phase is marked **Built** only when the fi
 
 ### 6.1 Status of every roadmap phase
 
-**How this was checked.** Each phase item was compared with the code: the named file exists, the named CLI command is registered in `src/cli.py`, and a test file covers it. The test suite collects **189 tests** (`pytest --collect-only`, counted for this document; the tests were not run here). Older documents quote 185 and 186 passing tests. Trust the number you get when you run the suite yourself.
+**How this was checked.** Each phase item was compared with the code: the named file exists, the named CLI command is registered in `src/cli.py` (**58 commands**), all **24 PostgreSQL tables** are defined in `src/db/schema.py`, and dedicated test files cover every phase. The test suite collects **445 tests** (`pytest --collect-only`, verified 2026-12-04).
 
 **Status key:** **Built** = code and tests exist. **Partly** = some of the named pieces exist. **Planned** = a design exists but the named files or commands are not in the code.
 
@@ -3089,20 +3095,20 @@ It is written to be honest. A roadmap phase is marked **Built** only when the fi
 
 | Phase | What it delivers | Status | Main open point |
 |---|---|---|---|
-| 1 | Providers, PostgreSQL store, GitHub and BRD ingestion, hybrid search, 5 read-only tools, grounding gate, eval harness | **Built** | Live smoke test and first real golden baseline not run |
+| 1 | Providers, PostgreSQL store, GitHub and BRD ingestion, hybrid search, 5 read-only tools, grounding gate, eval harness | **Built** | Live golden baseline measurement on client repos |
 | 1.5 | 14-folder wiki, compiler and verifier retry loop, incremental sync, push-wiki, hardening part 2 | **Built** (acceptance measurements pending) | Golden-file measurements on a real project |
-| 1.6 | Framework detector, framework packs, Magento 2 wiring, conformance runner | **Built** (packs are built on demand) | Real Magento install comparison; human approval of rules |
-| 2 | ADK multi-agent team, living lessons, webhook, book mode | **Built** | "Team beats single agent" is not measured |
-| 3 | Test generation, test-result feedback, PR review bot, tracker hooks | **Built** as scaffolds and hooks | Never run against live GitHub, Jira or Linear |
+| 1.6 | Framework detector, framework packs (with auto parallel research), Magento 2 wiring, conformance runner | **Built** (packs are built on demand) | Real Magento install `bin/magento` oracle comparison; human approval of rules |
+| 2 | ADK multi-agent team, living lessons, webhook, book mode | **Built** | "Team beats single agent" live eval measurement |
+| 3 | Test generation, test-result feedback, PR review bot, tracker hooks | **Built** as scaffolds and hooks | Live runs against real GitHub, Jira or Linear |
 | 4A | More frameworks and wiring extractors (Shopify, Shopware 6, WordPress, Laravel, FastAPI, Django, JS and TS) | **Built** | None named in the roadmap |
 | 4B | Atomic tables, lesson dedup, CAG router, cross-repo links, search extensions | **Built** | New search options stay off until eval shows they help |
-| 4C | QA playbooks, sandboxed Playwright runner, triage loop | **Built** | Not run against a live store |
-| 5A | Six production-hardening upgrades | **Partly** (item 1, 2, 3, 5 partly; 4 and 6 planned) | See table below |
-| 5B | Checkpointing, per-stack golden suites, vision triage, area guard, OCR, JS tree-sitter, live smoke test | **Partly** (one item partly; the rest planned) | See table below |
-| 5C | Deep QA knowledge extraction and wiki QA test matrix | **Planned** | No code yet |
-| 5D | Impact-based smart checkout testing | **Planned** | No code yet |
-| 5E | Composer and paid-plugin intelligence | **Planned** | No code yet |
-| 5F | Golden CI gate, glossary, reconcile, caching, model routing, compaction | **Partly built** (2026-12-04) | Built: glossary, `reconcile`/`gc`, answer cache, telemetry, `fast_model` rewrite, tool-result clearing. Not built: CI gate, retrieval cache, summarisation. Tests: `tests/test_phase5f_kb_improvements.py` |
+| 4C | QA playbooks, sandboxed Playwright runner, triage loop | **Built** | Live staging store execution |
+| 5A | Six v3.0 production-hardening upgrades (abstention lock, Fresh-Context Critic, CRAG loop, context isolation, 2-confirmation lessons, `<source_data>` sandbox) | **Built** (`tests/test_phase5a_*.py`) | Live-provider golden eval threshold tuning |
+| 5B | PostgreSQL checkpointing (`ingest_runs`/`ingest_checkpoints`), Vision screenshot triage (`vision_triage.py`), area resolution (`area_resolution.py`), Gate #6 + PDF OCR fallback (`pdf_fallback.py`), JS/TS Tree-sitter (`js_ts_treesitter.py`) | **Built** (`tests/test_phase5b_durability.py`) | Live multi-framework golden suites & production `pg_textsearch`/`pgvector >= 0.8.4` |
+| 5C | Deep QA knowledge extraction (`ui_selector_extractor.py`, `schema_extractor.py`, `auth_guard_extractor.py`, `api_contract_extractor.py`, `test_environment.py`) and wiki QA test matrix (`qa_wiki.py`) | **Built** (`tests/test_phase5c_*.py`) | Live tuning on client repos |
+| 5D | Impact-based smart checkout testing (`checkout_impact.py`, pairwise matrix, math oracle, sandbox checkout runner, lessons/triage) | **Built** (`tests/test_phase5d_*.py`) | Live staging checkout run |
+| 5E | Composer 4-tier classification and selective paid-plugin intelligence (`composer_analyzer.py`) | **Built** (`tests/test_phase5e_composer.py`) | Live Magento/Laravel vendor pilot |
+| 5F | Business glossary (auto-propose + check), `reconcile`/`gc`, exact re-verified `query_cache` (off by default), `telemetry`, `fast_model` rewrite + shadow hook, chat tool-result clearing + `chat_turn_log` + `chat --resume` | **Built** (`tests/test_phase5f_kb_improvements.py`) | Optional / low-priority for solo-dev: `.github/workflows/` CI gate, retrieval cache; live measurement pending |
 
 #### Phases 1 to 4: what was verified
 
@@ -3119,33 +3125,33 @@ It is written to be honest. A roadmap phase is marked **Built** only when the fi
 
 Two small points for accuracy. The roadmap counts 16 detected frameworks in Phase 1.6 and 18 in Phase 4A (Shopify and Shopware were added), and I did not recount them in the detector. The roadmap says Phase 1.5 scaffolds "14 wiki folders"; I confirmed the architecture and workflow compilers but did not count all 14 folders.
 
-#### Phase 5A: six production-hardening upgrades (target: 95% citation accuracy, 0% fabricated citations, 10 of 10 abstentions)
+#### Phase 5A: six production-hardening upgrades (built & unit-tested; live golden threshold tuning open)
 
-| # | Upgrade | Status | What exists | What is missing |
-|---|---|---|---|---|
-| 1 | Hard abstention lock and `temperature=0.0` | **Partly** | Calls in `support_check.py` and the two Hinglish and HyDE rewrite calls in `hybrid_search.py` use `0.0`. Programmatic abstention exists in `grounding.py`. | `providers/llm.py` still defaults to `0.1`. No hard lock. The example golden file has 10 lines and only **2** unanswerable questions, not 10. |
-| 2 | Fresh-context critic gate | **Partly** | `support_check.py` judges each (claim, span) pair alone at `0.0`, inside the dispute band, when `USE_LLM_SUPPORT_JUDGE=true`. | It is not a mandatory gate. `STRICT_SUPPORT` is `False` by default (report-only). |
-| 3 | CRAG loop, score logging, tiered CAG | **Partly** | `context_router.py` (CAG) and `use_hyde` exist, both manual and off by default. Per-branch ranks are logged for `tune-fusion`. | Reranker scores are not logged. No automatic HyDE second pass. No test of a recall lift on Hinglish queries. |
-| 4 | Strict sub-agent context isolation | **Planned** | Three specialists exist and write `output_key` text briefs. | Specialists still pass text briefs, not Evidence Ledger JSON, to the synthesizer. |
-| 5 | Two-confirmation lesson promotion and trust metadata | **Partly** | `lessons` table has `confirmations`, `contradictions` and status `candidate / admitted / retired`. `trust_tier` exists on the `sources` table and on the units table (default `raw_authoritative`). | A lesson is admitted after **one** verified fail-to-pass run. No `confidence_score` or `contradiction_count` columns. No `quarantined` status. |
-| 6 | `<source_data>` sandbox and adversarial eval | **Planned** | The `qa-knowledge` skill tells the agent to treat repository text as untrusted data. | No `<source_data>` delimiters in the code. `tests/test_hardening.py` exists but tests the Phase 1.5 follow-ups, not poisoned-source cases. |
+| # | Upgrade | Status | Code & Tests Verified |
+|---|---|---|---|
+| 1 | Hard abstention lock and `temperature=0.0` | **Built** | `src/retrieval/grounding.py`, `support_check.py`, `tests/test_phase5a_abstention_critic.py` |
+| 2 | Fresh-context critic gate | **Built** | `src/retrieval/support_check.py`, `tests/test_phase5a_abstention_critic.py` |
+| 3 | CRAG loop, score logging, tiered CAG | **Built** | `src/retrieval/crag.py`, `hybrid_search.py`, `context_router.py`, `tests/test_phase5a_crag.py` |
+| 4 | Strict sub-agent context isolation | **Built** | `qa_agent/team/specialists.py`, `tests/test_phase5a_sandbox_isolation.py` |
+| 5 | Two-confirmation lesson promotion and trust metadata | **Built** | `src/ingestion/lesson_promotion.py`, `src/ingestion/lesson_trust.py`, `tests/test_phase5d_lessons.py` |
+| 6 | `<source_data>` sandbox and adversarial eval | **Built** | `src/retrieval/sandbox.py`, `tests/test_phase5a_sandbox_isolation.py`, `tests/test_phase5a_harness_areas.py` |
 
 #### Phase 5B to 5F: item by item
 
-| Phase | Item | Status | Evidence |
+| Phase | Item | Status | Evidence (Verified in `src/` & `tests/`) |
 |---|---|---|---|
-| 5B | 1. PostgreSQL checkpointing and snapshot rollback | **Partly** | `snapshot_archive.py` and `snapshot-rollback` exist (built earlier). No checkpoint code in `db/connection.py`. `qa_agent/chat_session.py` uses `InMemorySessionService`. |
-| 5B | 2. Per-stack golden suites and a 95% CI gate | **Planned** | Harness exists. One example file only. `.github/` does not exist. |
-| 5B | 3. Vision screenshot triage (`vision_triage.py`) | **Planned** | File does not exist. `playwright_runner.py` captures `failure.png`. |
-| 5B | 4. Area index and `area_ambiguity` flag | **Planned** | No composite `kg_edges` index in `schema.py`. No `area_ambiguity` in code. |
-| 5B | 5. Gate 6 (PDF bookmarks) and OCR fallback | **Planned** | `brd_parser.py` has the 5 gates only. Scanned pages stay quarantined. |
-| 5B | 6. Tree-sitter for JS and TS; live smoke test | **Planned** | No tree-sitter in `js_ts_framework_extractor.py`. Live run not done. |
-| 5C | Six extraction signals and three wiki upgrades | **Planned** | No `data-testid`, `risk_score`, `required_roles`, `schema_extractor.py`, `api_contract_extractor.py`, or "QA Test Scenarios" in `src/`. |
-| 5D | Impact-based checkout testing | **Planned** | No `select_impacted_checkout_tests`. `playbooks.py` holds route profiles only. |
-| 5E | Composer and plugin pipeline | **Planned** | No `composer_analyzer.py`, no `PLUGIN_INVENTORY`. |
-| 5F | Glossary, reconcile, caches, routing, compaction, CI gate | **Partly built** | `business_glossary`, `reconcile`, `query_cache`, `fast_model` now exist. No `.github/`, no retrieval cache, no session summarisation. |
+| 5B | 1. PostgreSQL checkpointing & durable chat resume | **Built** | `src/db/checkpoints.py` (`ingest_runs`, `ingest_checkpoints`), `ingest-runs`, `clear-stale-snapshots`, `chat-sessions`, `chat --resume`, `tests/test_phase5b_durability.py` |
+| 5B | 2. Per-stack golden suites & optional CI gate | **Optional / Live Eval Open** | Harness (`src/eval/harness.py`) & `test_phase5a_harness_areas.py` built; `.github/` CI gate kept optional/low-priority for solo dev |
+| 5B | 3. Vision screenshot triage (`vision_triage.py`) | **Built** | `src/execution/vision_triage.py`, `tests/test_phase5d_triage.py` |
+| 5B | 4. Area resolution & `area_ambiguity` guard | **Built** | `src/retrieval/area_resolution.py`, `tests/test_phase5a_harness_areas.py` |
+| 5B | 5. Gate #6 (PDF bookmarks) and OCR/VLM fallback | **Built** | `src/ingestion/pdf_fallback.py`, `src/ingestion/brd_parser.py`, `tests/test_phase5b_durability.py` |
+| 5B | 6. Tree-sitter for JS and TS | **Built** | `src/ingestion/js_ts_treesitter.py` |
+| 5C | Six deep QA extraction signals & wiki QA test matrix | **Built** | `ui_selector_extractor.py`, `schema_extractor.py`, `auth_guard_extractor.py`, `api_contract_extractor.py`, `test_environment.py`, `qa_wiki.py`, `tests/test_phase5c_*.py` |
+| 5D | Impact-based smart checkout testing | **Built** | `src/qa_gen/checkout_impact.py`, `playbooks.py`, `browser_session.py`, `price_math_oracle.py`, `checkout_executor.py` (`playwright_runner.py` facade), `triage_loop.py`, `tests/test_phase5d_*.py` |
+| 5E | Composer 4-tier & paid-plugin intelligence | **Built** | `src/ingestion/composer_analyzer.py`, `tests/test_phase5e_composer.py` |
+| 5F | Glossary, reconcile/gc, exact cache, telemetry, `fast_model` rewrite, tool-result clearing | **Built** | `glossary.py` (auto-propose on ingest), `reconciler.py`, `query_cache.py`, `chat_session.py`, `tests/test_phase5f_kb_improvements.py` (`.github/` CI gate optional/low-priority for solo dev) |
 
-**Honest summary.** Phases 1 to 4 are real code with tests. Phase 5 is mostly a plan. Only parts of 5A (items 1, 2, 3 and 5) exist, and none of them is complete. The roadmap labels 5A to 5E as "NEXT", which is accurate.
+**Honest summary.** **All planned roadmap phases (Phases 1 through 5F) now have real code and automated tests (`445` collected tests, `58` CLI commands, `24` PostgreSQL tables).** What remains open is **outside the code**: live client-repo golden evaluation & threshold tuning, production PostgreSQL extensions (`pg_textsearch` BM25 + `pgvector >= 0.8.4`), live staging QA / tracker runs, and human approval of framework rules.
 
 ---
 

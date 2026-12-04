@@ -79,6 +79,15 @@ class AppSettings(BaseSettings):
     # Webhooks and integrations (all off until configured)
     webhook_secret: Optional[str] = Field(default=None, alias="WEBHOOK_SECRET")
     webhook_config_path: Path = Field(default=ROOT_DIR / "webhooks.yaml", alias="WEBHOOK_CONFIG_PATH")
+    # Nightly KB reconciliation scheduler (hosted in serve-webhook) & post-test-run auto-promotion
+    nightly_reconcile_enabled: bool = Field(default=True, alias="NIGHTLY_RECONCILE_ENABLED")
+    nightly_reconcile_interval_hours: float = Field(default=24.0, alias="NIGHTLY_RECONCILE_INTERVAL_HOURS")
+    nightly_reconcile_repair: bool = Field(default=False, alias="NIGHTLY_RECONCILE_REPAIR")
+    nightly_gc_expire: bool = Field(default=True, alias="NIGHTLY_GC_EXPIRE")
+    nightly_gc_purge: bool = Field(default=False, alias="NIGHTLY_GC_PURGE")
+    nightly_gc_retention_days: int = Field(default=14, alias="NIGHTLY_GC_RETENTION_DAYS")
+    nightly_gc_max_share: float = Field(default=0.20, alias="NIGHTLY_GC_MAX_SHARE")
+    auto_promote_lessons: bool = Field(default=True, alias="AUTO_PROMOTE_LESSONS")
     github_token: Optional[str] = Field(default=None, alias="GITHUB_TOKEN")
     jira_base_url: Optional[str] = Field(default=None, alias="JIRA_BASE_URL")
     jira_email: Optional[str] = Field(default=None, alias="JIRA_EMAIL")
@@ -124,6 +133,12 @@ class AppSettings(BaseSettings):
     ingest_embed_batch_size: int = Field(default=128, alias="INGEST_EMBED_BATCH_SIZE")
     # Units embedded and flushed per slice (memory bound only; every unit is always covered). None = module default of 5000.
     ingest_embed_flush_size: Optional[int] = Field(default=None, alias="INGEST_EMBED_FLUSH_SIZE")
+    # Vector branch of hybrid search. Turn off only to measure what the vectors add (`eval --vector-compare` does it for you).
+    enable_vector_branch: bool = Field(default=True, alias="ENABLE_VECTOR_BRANCH")
+    # `search` reports `vector_coverage_low:<ratio>` in `degraded` when fewer than this share of the units in scope has a vector
+    # (ignored for projects smaller than `vector_coverage_min_units`, where one refused chunk would be noise).
+    vector_coverage_warn: float = Field(default=0.9, alias="VECTOR_COVERAGE_WARN")
+    vector_coverage_min_units: int = Field(default=20, alias="VECTOR_COVERAGE_MIN_UNITS")
     # Optional OCR for image-only PDF pages (needs the tesseract binary + pytesseract/Pillow + a renderer; skipped if absent)
     enable_pdf_ocr: bool = Field(default=False, alias="ENABLE_PDF_OCR")
     enable_context_prefixes: bool = Field(default=False, alias="ENABLE_CONTEXT_PREFIXES")

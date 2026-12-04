@@ -112,7 +112,7 @@ def build_qa_matrix(
         for f in fields:
             for case in boundary_values({"constraints": {**f.get("constraints", {}), "type": f.get("type")}}):
                 add("form-boundary", f"`{form['name']}` field `{f['name']}`: {case['input']}", pre, "-", f"{f['name']} = {case['input']}", case["expect"],
-                    "no row written on rejection", f"`{f.get('locator') or f['name']}`", f"{form.get('source_path')}:{f.get('line') or form.get('line_start')}@{commit_sha[:10]}")
+                    "no row written on rejection", f"`{f.get('playwright') or f.get('locator') or f['name']}`", f"{form.get('source_path')}:{f.get('line') or form.get('line_start')}@{commit_sha[:10]}")
         if p.get("csrf_token") is False and (p.get("method") or "GET").upper() != "GET":
             add("form-security", f"Submit `{form['name']}` without a CSRF token", pre, "-", "token removed", "rejected (403/419) if the framework enforces CSRF",
                 "no row written", sel, _span(form, commit_sha), "INFERRED")

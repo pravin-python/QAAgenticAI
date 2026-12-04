@@ -1,0 +1,403 @@
+from __future__ import annotations
+
+"""Questions, living memory and generated-test commands. Registered on the shared Typer `app` (see src/cli_common.py); `src.cli` imports this module."""
+
+from pathlib import Path
+from typing import Optional
+
+from rich.json import JSON
+from rich.panel import Panel
+import typer
+
+from src.cli_common import app, console
+from src.config import get_settings
+from src.ingestion.living_memory import record_decision, record_lesson, record_task
+from src.retrieval.tools import list_projects as tool_list_projects
+from src.retrieval.tools import query_facts as tool_query_facts
+from src.retrieval.tools import search as tool_search
+
+
+@app.command("search")
+def cmd_search(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    query: str = typer.Argument(..., help="Search query (English or Hinglish)"),
+    scope: str = typer.Option("all", "--scope", "-s", help="all | code | brd | book | wiki | framework"),
+    top_k: int = typer.Option(6, "--top-k", "-k", help="Number of results"),
+) -> None:
+    """Test hybrid search + reranker directly without calling the chat agent."""
+    res = tool_search(project_id=project, query=query, scope=scope, top_k=top_k)
+    console.print(Panel(JSON.from_data(res), title=f"Hybrid Search ({scope})"))
+
+
+@app.command("ask")
+def cmd_ask(
+    question: str = typer.Argument(..., help="Question about the repo, BRD, or both"),
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    mode: str = typer.Option(
+        "auto",
+        "--mode",
+        help="Agent execution mode: auto (intent-routed) | single (fast) | team (parallel BA+TechLead+QA) | teach (reference book Teacher)",
+    ),
+    provider: Optional[str] = typer.Option(
+        None,
+        "--provider",
+        help="Override LLM provider dynamically (nvidia | gemini | openai | ollama)",
+    ),
+    model: Optional[str] = typer.Option(None, "--model", help="Override LLM model name"),
+    cache: Optional[bool] = typer.Option(
+        None,
+        "--cache/--no-cache",
+        help="Opt-in exact-match re-verified answer cache (default: ENABLE_QUERY_CACHE from .env, off by default)",
+    ),
+) -> None:
+    """Ask the Google ADK agent (single or parallel multi-agent team) over the project's Knowledge Base."""
+    from qa_agent.agent import ask_agent
+
+    console.print(f"[bold green]Asking Google ADK ({mode})[/bold green] (project=`{project}`)...")
+    result = ask_agent(
+        question=question,
+        project_id=project,
+        provider_name=provider,
+        model_name=model,
+        mode=mode,
+        use_cache=cache,
+    )
+    title = (
+        f"Grounded Answer [{result.get('agent_mode', mode)}]"
+        if result["grounded"]
+        else f"Answer ({result['verdict']})"
+    )
+    console.print(Panel(result["answer"], title=title))
+    meta = {
+        "agent_mode": result.get("agent_mode"),
+        "agents_invoked": result.get("agents_invoked", []),
+        "verdict": result["verdict"],
+        "verdict_reason": result["verdict_reason"],
+        "verification_mode": result["verification_mode"],
+        "cache_hit": result.get("cache_hit", False),
+        "attempts": result["attempts"],
+        "tool_calls": result["tool_calls"],
+        "searched": result["searched"],
+        "evidence": result["evidence"],
+        "valid_citations": result["valid_citations"],
+        "invalid_citations": result["invalid_citations"],
+        "timing_ms": result.get("timing_ms"),
+    }
+    console.print(Panel(JSON.from_data(meta), title="Verification & Tool Trace"))
+
+
+@app.command("record-task")
+def cmd_record_task(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    task_id: str = typer.Option(..., "--id", help="Task ID (e.g. TASK-101)"),
+    title: str = typer.Option(..., "--title", help="Task title"),
+    status: str = typer.Option("planned", "--status", help="planned | in_progress | verified | blocked"),
+    reqs: str = typer.Option("", "--reqs", help="Comma-separated REQ-* IDs"),
+    commit: Optional[str] = typer.Option(None, "--commit", help="Linked Git commit SHA"),
+    test_result: Optional[str] = typer.Option(None, "--test-result", help="QA test status/summary"),
+    notes: str = typer.Option("", "--notes", help="Additional notes"),
+) -> None:
+    """Workflow 3: Record or update a task in tasks/TASK-*.md linked to REQ-* and commits."""
+    req_list = [r.strip() for r in reqs.split(",") if r.strip()]
+    out = record_task(
+        project_id=project,
+        task_id=task_id,
+        title=title,
+        status=status,
+        req_ids=req_list,
+        commit_sha=commit,
+        test_result=test_result,
+        notes=notes,
+    )
+    console.print(Panel(JSON.from_data(out), title=f"Task Recorded: {out['task_id']}"))
+
+
+@app.command("record-lesson")
+def cmd_record_lesson(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    module: str = typer.Option(..., "--module", "-m", help="Target module slug (scoped lesson file)"),
+    symptom: str = typer.Option(..., "--symptom", help="Observed QA failure or bug symptom"),
+    root_cause: str = typer.Option(..., "--root-cause", help="Verified root cause"),
+    fix: str = typer.Option(..., "--fix", help="Verified fix"),
+    evidence: str = typer.Option("", "--evidence", help="Code evidence span, path:lines@commit"),
+    test: str = typer.Option("", "--test", help="Test that proves the fix (for example tests/test_pay.py::test_refund)"),
+    verified: bool = typer.Option(False, "--verified", help="That test failed before the fix and passes after it"),
+) -> None:
+    """Workflow 3: Record a lesson through the admission gate. Only test-confirmed fixes reach lessons/<module>.md."""
+    out = record_lesson(
+        project_id=project,
+        module_slug=module,
+        symptom=symptom,
+        root_cause=root_cause,
+        fix=fix,
+        evidence_span=evidence,
+        test_ref=test,
+        verified_by_test=verified,
+    )
+    console.print(Panel(JSON.from_data(out), title=f"Lesson {out['status']}: {out['module']}"))
+
+
+@app.command("record-decision")
+def cmd_record_decision(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    adr_id: str = typer.Option(..., "--id", help="ADR ID (e.g. ADR-001)"),
+    title: str = typer.Option(..., "--title", help="Decision title"),
+    context: str = typer.Option(..., "--context", help="Architectural context"),
+    decision: str = typer.Option(..., "--decision", help="Chosen decision"),
+    consequences: str = typer.Option("", "--consequences", help="Trade-offs and consequences"),
+) -> None:
+    """Workflow 3: Record an Architecture Decision Record in decisions/ADR-*.md."""
+    out = record_decision(
+        project_id=project,
+        adr_id=adr_id,
+        title=title,
+        context=context,
+        decision=decision,
+        consequences=consequences,
+    )
+    console.print(Panel(JSON.from_data(out), title=f"ADR Recorded: {out['adr_id']}"))
+
+
+@app.command("generate-tests")
+def cmd_generate_tests(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    reqs: str = typer.Option("", "--reqs", help="Comma-separated REQ ids (default: all)"),
+    kind: str = typer.Option("both", "--kind", help="pytest | playwright | both"),
+    allow_writes: bool = typer.Option(False, "--allow-writes", help="Also generate POST/PUT/PATCH smoke tests (they send requests that may change data; test environments only)"),
+) -> None:
+    """Traceable test plans (wiki testplans/) and pytest / Playwright files (DATA_DIR/generated_tests/) from requirements, endpoints and workflows."""
+    from src.qa_gen.test_generator import generate_tests
+
+    out = generate_tests(project, [r.strip() for r in reqs.split(",") if r.strip()] or None, kind=kind, allow_writes=allow_writes)
+    console.print(Panel(JSON.from_data(out), title="Generated tests"))
+
+
+@app.command("run-generated-tests")
+def cmd_run_generated_tests(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    base_url: str = typer.Option(..., "--base-url", help="Application under test, for example http://localhost:8000"),
+    kind: str = typer.Option("pytest", "--kind", help="pytest | playwright"),
+    timeout: int = typer.Option(600, "--timeout", help="Seconds before the run is stopped"),
+    no_record: bool = typer.Option(False, "--no-record", help="Do not feed the result back into the knowledge base"),
+) -> None:
+    """Run the generated tests against --base-url and record the JUnit result (failures mark requirements failed; verified needs promoted tests)."""
+    from src.qa_gen.test_runner import run_generated_tests
+
+    console.print(Panel(JSON.from_data(run_generated_tests(project, base_url, kind, timeout, record=not no_record)), title="Generated test run"))
+
+
+@app.command("promote-tests")
+def cmd_promote_tests(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    to: Path = typer.Option(..., "--to", help="Repository folder for the tests"),
+    overwrite: bool = typer.Option(False, "--overwrite"),
+) -> None:
+    """Copy the generated tests into the repository's tests folder (never overwrites unless --overwrite). Commit and re-ingest afterwards."""
+    from src.qa_gen.test_runner import promote_tests
+
+    console.print(Panel(JSON.from_data(promote_tests(project, to, overwrite)), title="Promote tests"))
+
+
+@app.command("record-test-run")
+def cmd_record_test_run(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    junit: Path = typer.Option(..., "--junit", help="JUnit XML report (pytest --junitxml, Playwright junit reporter)"),
+    label: str = typer.Option("", "--label", help="Run label, for example a CI build number"),
+) -> None:
+    """Feed a test run back: requirements become failed / verified, tasks get the result, failures become candidate lessons."""
+    from src.qa_gen.test_feedback import record_test_run
+
+    out = record_test_run(project, junit.read_text(encoding="utf-8"), label)
+    console.print(Panel(JSON.from_data(out), title="Test run recorded"))
+
+
+@app.command("run-qa")
+def cmd_run_qa(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    base_url: str = typer.Option(..., "--base-url", help="Allowlisted staging/localhost URL"),
+    kind: str = typer.Option("playwright", "--kind", help="playwright | pytest"),
+    playbook: str = typer.Option("", "--playbook", help="Optional e-commerce playbook: storefront_e2e | admin_api"),
+    framework: str = typer.Option("", "--framework", help="Optional framework route profile (magento2, shopify, shopware6, wordpress)"),
+    headed: bool = typer.Option(False, "--headed", help="Run Playwright headed"),
+    allow_host: str = typer.Option("", "--allow-host", help="Comma-separated extra staging hostnames beyond localhost"),
+    triage: bool = typer.Option(True, "--triage/--no-triage", help="Correlate failures against kg_edges & cross_repo_edges"),
+) -> None:
+    """Run sandboxed Playwright/Pytest suite, capture failure artifacts, feed JUnit feedback, and optionally triage failures."""
+    from src.execution.playwright_runner import ExecutionSafetyError, run_live_qa_suite
+    from src.execution.triage_loop import triage_failed_run
+
+    hosts = [h.strip() for h in allow_host.split(",") if h.strip()]
+    try:
+        summary = run_live_qa_suite(
+            project,
+            base_url,
+            runner_kind=kind,
+            playbook_id=playbook or None,
+            framework=framework or None,
+            headed=headed,
+            allow_hosts=hosts,
+        )
+    except (ExecutionSafetyError, ValueError, KeyError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+    if triage and summary.get("status") == "failed":
+        summary["triage"] = triage_failed_run(project, summary)
+    console.print(Panel(JSON.from_data(summary), title="Live QA Execution"))
+
+
+@app.command("trace-links")
+def cmd_trace_links(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    status: Optional[str] = typer.Option(None, "--status", help="active | suspect | candidate | closed"),
+) -> None:
+    """List requirement/task/commit/test links with their status (suspect = an end changed since it was accepted)."""
+    from src.db.repository import KnowledgeRepository
+
+    sql = ("SELECT link_id, src_kind, src_key, dst_kind, dst_key, link_type, origin, status, evidence_span FROM trace_links "
+           "WHERE project_id = %s AND valid_until IS NULL")
+    params = [project]
+    if status:
+        sql += " AND status = %s"
+        params.append(status)
+    with KnowledgeRepository(get_settings().database_url).connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql + " ORDER BY status, src_key LIMIT 500", params)
+            rows = list(cur.fetchall())
+    console.print(Panel(JSON.from_data({"count": len(rows), "links": rows}), title="Trace links"))
+
+
+@app.command("trace-confirm")
+def cmd_trace_confirm(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    link: str = typer.Option(..., "--link", help="link_id from trace-links"),
+    by: str = typer.Option(..., "--by", help="Name of the person who re-checked the link"),
+) -> None:
+    """A person re-validates a suspect link: its fingerprints are renewed and requirement status is recomputed."""
+    from src.db.repository import KnowledgeRepository
+    from src.ingestion.lifecycle import confirm_link, refresh_suspect_links
+
+    try:
+        with KnowledgeRepository(get_settings().database_url).connect() as conn:
+            out = confirm_link(conn, project, link, by)
+            out["refresh"] = refresh_suspect_links(conn, project)
+    except (KeyError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+    console.print(Panel(JSON.from_data(out), title="Link confirmed"))
+
+
+@app.command("chat")
+def cmd_chat(
+    project: Optional[str] = typer.Option(
+        None, "--project", "-p", help="Project slug (defaults to DEFAULT_PROJECT_SLUG from .env)"
+    ),
+    mode: str = typer.Option(
+        "auto",
+        "--mode",
+        help="Agent execution mode: auto | single | team | teach",
+    ),
+    provider: Optional[str] = typer.Option(
+        None, "--provider", help="Override LLM provider dynamically (nvidia | gemini | openai | ollama)"
+    ),
+    model: Optional[str] = typer.Option(None, "--model", help="Override LLM model name"),
+    resume: Optional[str] = typer.Option(
+        None, "--resume", help="Resume a logged chat session by id (see `chat-sessions`); evidence is NOT reused, each turn re-retrieves"
+    ),
+) -> None:
+    """Interactive multi-turn terminal Q&A chat over your Knowledge Base (with live slash commands)."""
+    from rich.markdown import Markdown
+    from qa_agent.chat_session import KnowledgeChatSession
+
+    settings = get_settings()
+    active_project = project or settings.default_project_slug
+    if resume:
+        try:
+            session = KnowledgeChatSession.resume(
+                resume, project_id=project, mode=mode, provider_name=provider, model_name=model
+            )
+        except LookupError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1)
+        console.print(f"[green]Resumed session `{resume}` with {len(session.history)} earlier turn(s) (no evidence restored).[/green]")
+    else:
+        session = KnowledgeChatSession(
+            project_id=active_project,
+            mode=mode,
+            provider_name=provider,
+            model_name=model,
+        )
+
+    console.print(
+        Panel(
+            f"[bold green]QAAgenticAI Interactive Q&A Chat[/bold green]\n"
+            f"Project: [cyan]{session.project_id}[/cyan] · Session: [cyan]{session.session_id}[/cyan] · Mode: [cyan]{session.mode}[/cyan] · "
+            f"Provider: [cyan]{session.provider_name or 'default (.env)'}[/cyan]\n"
+            f"[dim]Commands: /mode <auto|single|team|teach>  /provider <name>  /project <slug>  /projects  /status  /clear  /exit[/dim]",
+            title="Live Grounded Knowledge Base",
+        )
+    )
+
+    while True:
+        try:
+            user_input = console.input(f"\n[bold cyan]{session.project_id}[/bold cyan] [dim]({session.mode})[/dim] > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            console.print("\n[dim]Bye![/dim]")
+            break
+
+        if not user_input:
+            continue
+        low = user_input.lower()
+        if low in {"/exit", "/quit", "exit", "quit"}:
+            console.print("[dim]Chat session ended.[/dim]")
+            break
+        if low == "/clear":
+            session.reset()
+            console.print("[yellow]Started fresh conversation session.[/yellow]")
+            continue
+        if low == "/projects":
+            console.print(Panel(JSON.from_data(tool_list_projects()), title="Ingested Projects"))
+            continue
+        if low == "/status":
+            summary = tool_query_facts(project_id=session.project_id, query_type="summary")
+            console.print(Panel(JSON.from_data(summary), title=f"Status: {session.project_id}"))
+            continue
+        if low.startswith("/mode "):
+            new_mode = user_input.split(None, 1)[1].strip().lower()
+            if new_mode not in {"auto", "single", "team", "teach"}:
+                console.print("[red]Invalid mode. Use: auto | single | team | teach[/red]")
+            else:
+                session.mode = new_mode
+                console.print(f"[green]Switched mode to `{new_mode}`.[/green]")
+            continue
+        if low.startswith("/provider "):
+            new_prov = user_input.split(None, 1)[1].strip().lower()
+            session.provider_name = None if new_prov == "default" else new_prov
+            console.print(f"[green]Switched provider to `{session.provider_name or 'default'}`.[/green]")
+            continue
+        if low.startswith("/project "):
+            new_proj = user_input.split(None, 1)[1].strip()
+            session.reset(project_id=new_proj)
+            console.print(f"[green]Switched active project to `{new_proj}` (fresh session).[/green]")
+            continue
+
+        with console.status(f"[bold cyan]Searching `{session.project_id}` KB & verifying citations...[/bold cyan]"):
+            try:
+                res = session.ask(user_input)
+            except Exception as exc:
+                console.print(f"[red]Error:[/red] {type(exc).__name__}: {exc}")
+                continue
+
+        verdict = res["verdict"]
+        border = "green" if res["grounded"] else ("yellow" if verdict == "abstained" else "red")
+        console.print(
+            Panel(
+                Markdown(res["answer"]),
+                title=f"{verdict.upper()} · mode={res['agent_mode']} · tools={len(res['tool_calls'])}",
+                border_style=border,
+            )
+        )
+        cites = res.get("valid_citations") or []
+        if cites:
+            console.print("[dim]Verified Citations:[/dim] " + ", ".join(f"[cyan]{c}[/cyan]" for c in cites))
+        if res.get("invalid_citations"):
+            console.print("[red]Rejected Citations:[/red] " + str(res["invalid_citations"]))

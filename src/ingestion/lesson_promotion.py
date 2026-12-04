@@ -211,6 +211,39 @@ def apply_run_observation(project_id: str, *, test_ref: str, test_name: str = ""
             same_code = any(c.get("commit_sha") and commit_sha and c["commit_sha"] == commit_sha and c.get("run_id") != run_id for c in claims)
             if same_code:
                 kind = "passed_without_fix"
+        elif (
+            status == "passed"
+            and st["status"] == CANDIDATE
+            and st["confirmations"] >= 1
+            and bool(getattr(settings, "auto_promote_lessons", True))
+        ):
+            # Post-test-run auto-promotion hook: a fix-confirmed candidate (1/2) automatically receives
+            # an independent confirmation when a later test run on the matching test passes on a different
+            # commit or different day.
+            latest_conf = next(
+                (r for r in reversed(mine) if r.get("kind") == "confirmation" and r.get("fix") and r.get("evidence_span")),
+                None,
+            )
+            if latest_conf is not None:
+                when = observed_at or _now().isoformat(timespec="seconds")
+                cand_run = {"run_id": run_id, "commit_sha": commit_sha or lt.parse_evidence_commit(latest_conf.get("evidence_span", "")), "day": when[:10]}
+                existing_confs = [r for r in mine if r.get("kind") == "confirmation"]
+                if cand_run["run_id"] and all(lt.are_independent(cand_run, c) for c in existing_confs):
+                    promoted = hold_or_promote(
+                        project_id,
+                        module,
+                        symptom=latest_conf.get("symptom") or root,
+                        root_cause=root,
+                        fix=latest_conf["fix"],
+                        evidence_span=latest_conf["evidence_span"],
+                        test_ref=f"{test_ref or latest_conf.get('test_ref', '')} (auto-confirmed:{run_id})",
+                        run_id=run_id,
+                        commit_sha=cand_run["commit_sha"],
+                        observed_at=when,
+                        settings=settings,
+                    )
+                    actions.append({**promoted, "changed": promoted.get("status") != CANDIDATE or bool(promoted.get("promoted")), "action": "auto_promoted"})
+                    continue
         if kind:
             actions.append(record_contradiction(project_id, module, root, kind=kind, run_id=run_id, commit_sha=commit_sha, observed_at=observed_at,
                                                 test_ref=test_ref, settings=settings))

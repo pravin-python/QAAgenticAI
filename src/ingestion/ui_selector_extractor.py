@@ -350,8 +350,59 @@ def _constraints(tag: str, attrs: Dict[str, str], spreads: List[str]) -> Dict[st
     return c
 
 
-def _locators(tag: str, attrs: Dict[str, str], spreads: List[str]) -> Dict[str, Any]:
-    """Every static locator an element offers and the preferred one. Computed values are skipped."""
+LABEL_FOR = re.compile(r"<label\b([^>]*?)>(.*?)</label\s*>", re.I | re.S)
+INPUT_ROLES = {"text": "textbox", "email": "textbox", "tel": "textbox", "url": "textbox", "search": "searchbox", "number": "spinbutton",
+               "checkbox": "checkbox", "radio": "radio", "range": "slider", "button": "button", "submit": "button", "reset": "button"}
+# Playwright's preferred order, user-facing first: role+name, label, test id, placeholder, `name` attribute, then CSS (id) and a bare role.
+# A CSS class is never a locator here: themes rename classes, so a class-based test breaks on the next theme update.
+LOCATOR_PRIORITY = ("role", "label", "testid", "placeholder", "name", "id", "role-only")
+
+
+def _q(value: str) -> str:
+    """A single-quoted JS string literal."""
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ") + "'"
+
+
+def collect_labels(text: str) -> Dict[str, str]:
+    """`<label for="id">Visible text</label>` -> {id: text}. Only static text counts; nested tags are stripped."""
+    out: Dict[str, str] = {}
+    for m in LABEL_FOR.finditer(text):
+        target = parse_attrs(m.group(1))[0].get("for")
+        label = _static(html.unescape(re.sub(r"<[^>]+>", " ", m.group(2))))
+        label = re.sub(r"\s+", " ", label).strip(" *:") if label else None
+        if target and _static(target) and label:
+            out.setdefault(target.strip(), label)
+    return out
+
+
+def element_text(text: str, pos: int, tag: str) -> Optional[str]:
+    """Static visible text of `<tag ...>TEXT</tag>` starting just after the start tag (None when computed or nested markup)."""
+    end = re.search(rf"</{tag}\s*>", text[pos : pos + 400], re.I)
+    if not end:
+        return None
+    inner = text[pos : pos + end.start()]
+    if "<" in inner:
+        return None
+    value = _static(html.unescape(inner))
+    return re.sub(r"\s+", " ", value).strip() if value else None
+
+
+def _implicit_role(tag: str, attrs: Dict[str, str]) -> Optional[str]:
+    if tag == "button":
+        return "button"
+    if tag == "select":
+        return "combobox"
+    if tag == "textarea":
+        return "textbox"
+    if tag == "input":
+        return INPUT_ROLES.get((_static(attrs.get("type")) or "text").lower())  # password and hidden have no ARIA role
+    return None
+
+
+def _locators(tag: str, attrs: Dict[str, str], spreads: List[str], label: Optional[str] = None, text: Optional[str] = None) -> Dict[str, Any]:
+    """Every static locator an element offers and the preferred one. Computed values are skipped.
+
+    `label` is the text of a `<label for=...>`, `text` the visible text of a button: both are accessible names."""
     loc: Dict[str, Any] = {}
     for key in TESTID_ATTRS:
         v = _static(attrs.get(key))
@@ -367,25 +418,42 @@ def _locators(tag: str, attrs: Dict[str, str], spreads: List[str]) -> Dict[str, 
             m = REGISTER_CALL.search(spread)
             if m:
                 loc["name"] = m.group(1)
-    options: List[Dict[str, str]] = []
-    if "testid" in loc:
+    accessible = loc.get("aria_label") or _static(label) or _static(text)
+    if label and _static(label):
+        loc["label"] = label
+    if text and _static(text):
+        loc["text"] = text
+    role = loc.get("role") or _implicit_role(tag, attrs)
+    options: List[Dict[str, Any]] = []
+    if role and accessible:  # tier 1: what a user (and a screen reader) sees
+        options.append({"kind": "role", "css": f'[aria-label="{loc["aria_label"]}"]' if "aria_label" in loc else None,
+                        "playwright": f"page.getByRole({_q(role)}, {{ name: {_q(accessible)} }})"})
+    if "aria_label" in loc or "label" in loc:
+        field_label = loc.get("aria_label") or loc["label"]
+        if tag in FIELD_TAGS or "aria_label" in loc:
+            options.append({"kind": "label", "css": f'[aria-label="{loc["aria_label"]}"]' if "aria_label" in loc else None,
+                            "playwright": f"page.getByLabel({_q(field_label)})"})
+    if "testid" in loc:  # tier 2
         css = f'[{loc["testid_attr"]}="{loc["testid"]}"]'
-        pw = f"page.getByTestId('{loc['testid']}')" if loc["testid_attr"] == "data-testid" else f"page.locator('{css}')"
+        pw = f"page.getByTestId({_q(loc['testid'])})" if loc["testid_attr"] == "data-testid" else f"page.locator({_q(css)})"
         options.append({"kind": "testid", "css": css, "playwright": pw})
-    if "id" in loc:
-        options.append({"kind": "id", "css": f"#{loc['id']}", "playwright": f"page.locator('#{loc['id']}')"})
-    if "name" in loc:
+    if "placeholder" in loc and tag in FIELD_TAGS:
+        options.append({"kind": "placeholder", "css": f'{tag}[placeholder="{loc["placeholder"]}"]', "playwright": f"page.getByPlaceholder({_q(loc['placeholder'])})"})
+    if "name" in loc:  # tier 3
         css = f'{tag}[name="{loc["name"]}"]' if tag in FIELD_TAGS else f'[name="{loc["name"]}"]'
-        options.append({"kind": "name", "css": css, "playwright": f"page.locator('{css}')"})
-    if "aria_label" in loc:
-        options.append({"kind": "aria-label", "css": f'[aria-label="{loc["aria_label"]}"]', "playwright": f"page.getByLabel('{loc['aria_label']}')"})
-    if "role" in loc:
-        pw = f"page.getByRole('{loc['role']}'" + (f", {{ name: '{loc['aria_label']}' }}" if "aria_label" in loc else "") + ")"
-        options.append({"kind": "role", "css": f'[role="{loc["role"]}"]', "playwright": pw})
+        options.append({"kind": "name", "css": css, "playwright": f"page.locator({_q(css)})"})
+    if "id" in loc:  # tier 4: CSS, only when nothing above exists
+        options.append({"kind": "id", "css": f"#{loc['id']}", "playwright": f"page.locator({_q('#' + loc['id'])})"})
+    if "role" in loc and not any(o["kind"] == "role" for o in options):  # a role without a name matches several elements
+        options.append({"kind": "role-only", "css": f'[role="{loc["role"]}"]', "playwright": f"page.getByRole({_q(loc['role'])})"})
     if options:
+        for rank, opt in enumerate(options):
+            opt["tier"] = LOCATOR_PRIORITY.index(opt["kind"])
+            opt["rank"] = rank
         loc["options"] = options
-        loc["best"] = options[0]["css"]
+        loc["best_kind"] = options[0]["kind"]
         loc["best_playwright"] = options[0]["playwright"]
+        loc["best"] = next((o["css"] for o in options if o["css"]), None)  # the CSS form is only for the wiki, never preferred over the Playwright one
     return loc
 
 
@@ -587,6 +655,7 @@ def _extract_file(ctx: WiringContext, rel: str, suffix: str, raw: str, fw: Set[s
     implicit: Dict[str, Any] = {"attrs": {}, "line": 0, "fields": [], "submit": None, "implicit": True, "csrf": False}
     elements: List[Dict[str, Any]] = []
     current_select: Optional[Dict[str, Any]] = None
+    labels = collect_labels(text)
 
     for m in TAG_OPEN.finditer(text):
         closing, name = m.group(1), m.group(2)
@@ -626,10 +695,10 @@ def _extract_file(ctx: WiringContext, rel: str, suffix: str, raw: str, fw: Set[s
                 group["fields"].append({"hidden": True, "locators": _locators(low, attrs, spreads), "value": _static(attrs.get("value")), "line": line})
                 continue
             if low == "input" and input_type in {"submit", "image"}:
-                group["submit"] = group["submit"] or {"line": line, "locators": _locators(low, attrs, spreads), "label": _static(attrs.get("value"))}
+                group["submit"] = group["submit"] or {"line": line, "locators": _locators(low, attrs, spreads, text=_static(attrs.get("value"))), "label": _static(attrs.get("value"))}
                 continue
             constraints = _constraints(low if low in FIELD_TAGS else "input", attrs, spreads)
-            locs = _locators(low if low in FIELD_TAGS else "input", attrs, spreads)
+            locs = _locators(low if low in FIELD_TAGS else "input", attrs, spreads, label=labels.get((_static(attrs.get("id")) or "").strip()))
             if low not in FIELD_TAGS:
                 constraints["type"] = _static(attrs.get("type")) or f"component:{name}"
             fname = locs.get("name") or _static(attrs.get("v-model")) or _static(attrs.get("wire:model"))
@@ -644,8 +713,9 @@ def _extract_file(ctx: WiringContext, rel: str, suffix: str, raw: str, fw: Set[s
         if low == "button" or (low == "a" and attrs.get("role") == "button"):
             btn_type = (_static(attrs.get("type")) or "submit").lower()
             if low == "button" and btn_type == "submit" and stack:
-                locs = _locators(low, attrs, spreads)
-                stack[-1]["submit"] = stack[-1]["submit"] or {"line": line, "locators": locs, "label": None}
+                btn_text = element_text(text, _end, "button")
+                locs = _locators(low, attrs, spreads, text=btn_text)
+                stack[-1]["submit"] = stack[-1]["submit"] or {"line": line, "locators": locs, "label": btn_text}
         if len(elements) < MAX_ELEMENTS_PER_FILE and low not in FIELD_TAGS and low != "form":
             locs = _locators(low, attrs, spreads)
             if locs.get("testid") or locs.get("aria_label") or locs.get("role"):
@@ -738,12 +808,12 @@ def _emit_form(ctx: WiringContext, rel: str, owner: str, form: Dict[str, Any], f
         rules = {k: v for k, v in f["constraints"].items() if k not in {"type"}}
         if rules:
             rule_rows.append({"field": key, **rules})
-    selectors = [s["locator"] for s in field_summaries if s["locator"]]
+    selectors = [s["playwright"] for s in field_summaries if s["playwright"]]  # the preferred Playwright form (role / label first), not the CSS
     submit_loc = (form["submit"] or {}).get("locators", {}) if form["submit"] else {}
-    if submit_loc.get("best"):
-        selectors.append(submit_loc["best"])
-    if form_locs.get("best"):
-        selectors.insert(0, form_locs["best"])
+    if submit_loc.get("best_playwright"):
+        selectors.append(submit_loc["best_playwright"])
+    if form_locs.get("best_playwright"):
+        selectors.insert(0, form_locs["best_playwright"])
     ctx.node(
         form_id, "ui_form", form_locs.get("testid") or form_locs.get("id") or form_locs.get("name") or f"form@{rel.rsplit('/', 1)[-1]}:{line}", rel, line,
         implicit=bool(form.get("implicit")), action=action["raw"], action_path=action["path"], action_route_name=action["route_name"], method=action["method"],

@@ -617,6 +617,20 @@ class KnowledgeRepository:
                 )
         conn.commit()
 
+    def delete_embeddings(self, conn: psycopg.Connection, project_id: str, model_id: str, unit_ids: List[str]) -> int:
+        """Remove the vectors of these units for one model. Used for a unit whose new text could not be embedded at all, so
+        that it does not keep a stale vector of its OLD text while every report says it has none."""
+        if not unit_ids:
+            return 0
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM unit_embeddings WHERE project_id = %s AND model_id = %s AND unit_id = ANY(%s)",
+                (project_id, model_id, list(unit_ids)),
+            )
+            n = cur.rowcount or 0
+        conn.commit()
+        return n
+
     def insert_outline_nodes(self, conn: psycopg.Connection, nodes: List[Dict[str, Any]]) -> None:
         if not nodes:
             return

@@ -96,7 +96,9 @@ def test_magento_form_selectors_constraints_and_submit_endpoint(tmp_path):
     assert p["form_locators"]["testid"] == "acme-subscribe" and p["form_locators"]["id"] == "acme-subscribe-form"
     assert p["submit_locator"] == '[data-testid="acme-subscribe-submit"]'
     fields = {f["name"]: f for f in p["fields"]}
-    assert fields["email"]["locator"] == '[data-testid="acme-subscribe-email"]'
+    # the email input has a testid AND an aria-label: the user-facing role+name locator wins, the testid stays available
+    assert fields["email"]["playwright"] == "page.getByRole('textbox', { name: 'Email address' })"
+    assert fields["email"]["locator"] == '[aria-label="Email address"]'
     assert fields["email"]["constraints"]["maxlength"] == 64 and fields["email"]["constraints"]["validators"]["validate-email"] is True
     assert fields["qty"]["constraints"]["min"] == 1 and fields["qty"]["constraints"]["max"] == 99 and fields["qty"]["required"] is True
     assert fields["plan"]["constraints"]["options"] == ["basic", "pro"]
@@ -106,7 +108,7 @@ def test_magento_form_selectors_constraints_and_submit_endpoint(tmp_path):
     has_field = [e for e in edges if e["edge_kind"] == "has_field"]
     assert {e["properties"]["field"] for e in has_field} == {"email", "qty", "plan"}
     email_edge = next(e for e in has_field if e["properties"]["field"] == "email")
-    assert email_edge["properties"]["constraints"]["maxlength"] == 64 and email_edge["properties"]["locator"].startswith("[data-testid=")
+    assert email_edge["properties"]["constraints"]["maxlength"] == 64 and email_edge["properties"]["locator"].startswith("[aria-label=")
     submits = {(e["dst_node_id"], e["provenance_tag"]) for e in edges if e["edge_kind"] == "submits_to"}
     assert ("ui:endpoint:POST /acme/index/index", "EXTRACTED") in submits
     assert ("php:Acme\\Catalog\\Controller\\Index\\Index", "INFERRED") in submits  # the URL matches a route extracted from routes.xml
@@ -240,8 +242,8 @@ def test_react_form_register_rules_jsx_constraints_and_api_call(tmp_path):
     form = _form(res)["properties"]
     fields = {f["name"]: f for f in form["fields"]}
     assert fields["email"]["constraints"]["required"] is True and fields["email"]["constraints"]["maxlength"] == 50
-    assert fields["email"]["locator"] == '[data-testid="login-email"]'
-    assert fields["password"]["constraints"]["minlength"] == 8 and fields["password"]["locator"] == "#pw"
+    assert fields["email"]["playwright"] == "page.getByRole('textbox', { name: 'Email' })"  # aria-label beats the test id
+    assert fields["password"]["constraints"]["minlength"] == 8 and fields["password"]["locator"] == 'input[name="password"]'  # name attribute now ranks above a CSS id
     assert fields["nickname"]["constraints"]["maxlength"] == 12
     assert form["action_path"] == "/api/login" and form["method"] == "POST" and "only write call" in form["submit_basis"]
     edge = next(e for e in res.edges if e["edge_kind"] == "submits_to" and "api/login" in e["dst_node_id"])

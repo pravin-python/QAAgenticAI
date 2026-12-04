@@ -220,6 +220,7 @@ def run_eval(
     provider_name: Optional[str] = None,
     model_name: Optional[str] = None,
     mode: str = "single",
+    vector_compare: bool = False,
 ) -> Dict[str, Any]:
     from src.retrieval.tools import search
 
@@ -236,6 +237,12 @@ def run_eval(
             items, lambda q: search(project_id=project_id, query=q, scope=scope, top_k=top_k)
         ),
     }
+    try:
+        report["gold_vector_coverage"] = gold_vector_coverage(project_id, items)
+    except Exception as exc:  # information only
+        report["gold_vector_coverage"] = {"error": f"{type(exc).__name__}: {exc}"}
+    if vector_compare:
+        report["vector_paired"] = run_vector_paired(project_id, golden_file, top_k=min(3, top_k), scope=scope)
     if with_agent:
         from qa_agent.agent import ask_agent
 
@@ -525,6 +532,118 @@ def run_glossary_paired(
     out = paired_comparison(items, with_hits, without_hits)
     out["metric"] = f"top-{top_k} gold hit on business-term questions"
     out["acceptance"] = "doc 10 section 2.7: with-glossary is not lower than without; improvement is the goal, no improvement keeps the feature off"
+    return out
+
+
+def gold_vector_coverage(project_id: str, items: List[EvalItem], settings: Optional[Any] = None) -> Dict[str, Any]:
+    """
+    For every answerable item with a gold span: is there a unit that covers the span, and does it have a vector for the
+    active embedding model? A gold span whose covering units all lack a vector cannot be found by the vector branch at all
+    (lexical and trigram search still can), so this separates "retrieval is weak" from "the vector never existed".
+    """
+    from src.config import get_settings
+    from src.db.connection import get_connection
+
+    settings = settings or get_settings()
+    scored = [it for it in items if it.answerable and it.gold]
+    no_unit: List[str] = []
+    no_vector: List[str] = []
+    with get_connection(settings.database_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT active_snapshot_id, active_embed_model FROM projects WHERE project_id = %s", (project_id,))
+            proj = cur.fetchone()
+            if not proj or not proj["active_snapshot_id"]:
+                return {"gold_items": len(scored), "error": "project has no active snapshot"}
+            snap, model = int(proj["active_snapshot_id"]), proj["active_embed_model"]
+            for it in scored:
+                covering: List[str] = []
+                for g in it.gold:
+                    if g.kind == "code":
+                        cur.execute(
+                            """
+                            SELECT unit_id FROM knowledge_units
+                            WHERE project_id = %s AND snapshot_id = %s AND valid_until IS NULL
+                              AND unit_type IN ('code_symbol', 'code_file')
+                              AND (symbol_or_path = %s OR symbol_or_path LIKE %s)
+                              AND line_start <= %s AND COALESCE(line_end, line_start) >= %s
+                            """,
+                            (project_id, snap, g.key, g.key.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "::%", g.end, g.start),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            SELECT unit_id FROM knowledge_units
+                            WHERE project_id = %s AND snapshot_id = %s AND valid_until IS NULL
+                              AND (%s = '' OR source_id = %s)
+                              AND pdf_page_start <= %s AND COALESCE(pdf_page_end, pdf_page_start) >= %s
+                            """,
+                            (project_id, snap, g.key, g.key, g.end, g.start),
+                        )
+                    covering.extend(r["unit_id"] for r in cur.fetchall())
+                if not covering:
+                    no_unit.append(it.id)
+                    continue
+                cur.execute(
+                    "SELECT COUNT(*) AS c FROM unit_embeddings WHERE project_id = %s AND model_id = %s AND unit_id = ANY(%s) "
+                    "AND embed_status = 'ready' AND embedding_arr IS NOT NULL",
+                    (project_id, model, covering),
+                )
+                if int(cur.fetchone()["c"]) == 0:
+                    no_vector.append(it.id)
+    return {
+        "gold_items": len(scored),
+        "gold_without_covering_unit": no_unit,
+        "gold_without_vector": no_vector,
+        "reading": "an item listed under gold_without_vector can only be found by lexical or trigram search",
+    }
+
+
+def run_vector_paired(
+    project_id: Optional[str],
+    golden_file: Path,
+    top_k: int = 3,
+    scope: str = "all",
+    search_fn: Optional[Callable[[str, bool], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    The same questions answered twice, with and without the vector branch, scored by top-k gold hit and compared with the
+    exact McNemar test. It says what the vectors add on THIS project (with real embeddings; the offline hash embedder is not
+    semantic). `search_fn(question, vector_on)` is injectable for offline tests.
+    """
+    items = [it for it in load_items(golden_file) if it.answerable and it.gold]
+    if search_fn is None:
+        if not project_id:
+            raise ValueError("project_id is required when no search_fn is given")
+        from src.config import get_settings
+        from src.retrieval.hybrid_search import hybrid_search
+
+        base = get_settings()
+        arms = {True: base.model_copy(update={"enable_vector_branch": True}), False: base.model_copy(update={"enable_vector_branch": False})}
+
+        def search_fn(question: str, vector_on: bool) -> Dict[str, Any]:  # noqa: F811
+            return hybrid_search(project_id=project_id, query=question, scope=scope, top_k=top_k, settings=arms[vector_on])
+
+    with_hits, without_hits = {}, {}
+    vector_arm_off = 0
+    for it in items:
+        res_on = search_fn(it.question, True)
+        if (res_on.get("engines") or {}).get("vector") in ("off", "failed"):
+            vector_arm_off += 1  # the "with vector" arm did not really use vectors (mismatched embedder, failure, no model)
+        with_hits[it.id] = top_k_hit(res_on, it.gold, top_k)
+        without_hits[it.id] = top_k_hit(search_fn(it.question, False), it.gold, top_k)
+    out = paired_comparison(items, with_hits, without_hits)
+    out["vector_arm_not_run"] = vector_arm_off
+    if vector_arm_off:
+        out["reading"] = (
+            f"INVALID: the vector branch did not run for {vector_arm_off} of {len(items)} questions in the with-vector arm "
+            "(see engines/degraded in `search`); both arms were lexical-only, so a tie says nothing about the vectors"
+        )
+    out["metric"] = f"top-{top_k} gold hit, hybrid search with vs without the vector branch"
+    if project_id:
+        try:
+            out["gold_vector_coverage"] = gold_vector_coverage(project_id, load_items(golden_file))
+        except Exception as exc:  # the coverage figure is information; it must never break the comparison
+            out["gold_vector_coverage"] = {"error": f"{type(exc).__name__}: {exc}"}
     return out
 
 

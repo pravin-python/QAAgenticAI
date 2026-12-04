@@ -10,6 +10,7 @@ Only READ tools are exposed. Approving framework rules, recording lessons or ing
 CLI (`qa_kb.py`), because those are decisions for a person or for the deterministic pipeline.
 """
 
+import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -89,7 +90,13 @@ def framework_pack_status(project_id: str) -> Dict[str, Any]:
 
 
 def main(transport: Optional[str] = None) -> None:
-    server.run(transport or "stdio")
+    chosen = (transport or os.getenv("MCP_TRANSPORT") or "stdio").strip().lower()
+    if chosen == "stdio":
+        server.run("stdio")
+        return
+    host = os.getenv("MCP_HOST", "127.0.0.1")
+    port = int(os.getenv("MCP_PORT", "8000"))
+    server.run(chosen, host=host, port=port)
 
 
 if __name__ == "__main__":

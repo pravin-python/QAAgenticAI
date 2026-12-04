@@ -101,7 +101,7 @@ def test_module_article_has_frontmatter_and_qa_matrix(kb_env, tmp_path):
     assert "has_ui_selectors: true" in front and "acl:Acme_Catalog::product" in front
     assert "## QA Test Scenarios & Edge Cases [EXTRACTED]" in article
     section = article.split("## QA Test Scenarios & Edge Cases [EXTRACTED]")[1]
-    for needle in ("form-valid", "form-boundary", "db-state", "authorization", "[data-testid=\"acme-subscribe-email\"]", "email = 65 characters", "rejected (beyond maxlength)",
+    for needle in ("form-valid", "form-boundary", "db-state", "authorization", "page.getByRole('textbox', { name: 'Email address' })", "email = 65 characters", "rejected (beyond maxlength)",
                    "Duplicate `acme_item` value for unique key sku", "app/code/Acme/Catalog/view/frontend/templates/form/subscribe.phtml:"):
         assert needle in section, needle
     assert re.search(r"\| QA-Acme_Catalog-\d\d \|", section)
@@ -134,14 +134,14 @@ def test_playwright_spec_and_plan_use_extracted_selectors(tmp_path):
     req = {"req_uid": "REQ-7", "source_id": "src_brd", "pdf_page_start": 3, "title": "Newsletter subscribe", "statement": "The user shall subscribe with an email within 64 characters."}
     assert match_forms(req["statement"], "subscribe email form", forms) == forms
     spec = render_playwright(req, [], [], forms)
-    assert "page.getByTestId('acme-subscribe-email').fill('qa.user@example.com')" in spec
+    assert "page.getByRole('textbox', { name: 'Email address' }).fill('qa.user@example.com')" in spec
     assert "page.locator('input[name=\"qty\"]').fill('1')" in spec and "page.locator('select[name=\"plan\"]').selectOption('basic')" in spec
     assert "page.getByTestId('acme-subscribe-submit').click()" in spec and "POST acme/index/index" in spec
     assert "test.skip(!process.env.QA_FORM_PAGE_1" in spec  # the page that renders the form is not known to the extractor: stated, not guessed
     assert "email: 65 characters -> rejected (beyond maxlength)" in spec
     assert "#acme_email" not in spec and "xpath" not in spec.lower()
     plan = render_plan("p", req, [], [], ["a.spec.ts"], forms)
-    assert "## UI selectors extracted from the repository" in plan and "[data-testid=\"acme-subscribe-email\"]" in plan
+    assert "## UI selectors extracted from the repository" in plan and "page.getByRole('textbox', { name: 'Email address' })" in plan
     assert render_playwright(req, [], [], None) == render_playwright(req, [], [])  # no forms: unchanged behaviour
 
 

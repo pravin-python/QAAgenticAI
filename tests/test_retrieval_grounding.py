@@ -207,6 +207,9 @@ class _FakeCursor:
         return False
 
     def execute(self, sql, params=None):
+        if "COUNT(ue.unit_id)" in str(sql):  # the vector-coverage figure is not part of the scripted query sequence
+            self._current = [{"total": 1, "embedded": 1}]
+            return
         self._current = self._results.pop(0)
 
     def fetchone(self):

@@ -350,6 +350,7 @@ def reconcile_project(
                           AND NOT EXISTS (
                               SELECT 1 FROM unit_embeddings ue
                               WHERE ue.project_id = ku.project_id AND ue.unit_id = ku.unit_id AND ue.model_id = %s
+                                AND ue.embed_status = 'ready' AND ue.embedding_arr IS NOT NULL
                           )
                         GROUP BY ku.unit_type
                         """,
@@ -357,6 +358,16 @@ def reconcile_project(
                     )
                     without_by_type = {r["unit_type"]: int(r["c"]) for r in cur.fetchall()}
                     units_without_embedding = sum(without_by_type.values())
+
+                cur.execute(
+                    """
+                    SELECT COUNT(*) AS c FROM knowledge_units
+                    WHERE project_id = %s AND snapshot_id = %s AND valid_until IS NULL
+                      AND metadata ->> 'indexed_text_truncated' = 'true'
+                    """,
+                    (project_id, active_snap),
+                )
+                units_indexed_text_truncated = int(cur.fetchone()["c"])
 
                 # Non-active snapshots holding stale rows (skipping building/validating)
                 cur.execute(
@@ -434,6 +445,7 @@ def reconcile_project(
                     "total_embeddings": total_embeddings,
                     "orphan_embeddings": orphan_embeddings,
                     "units_without_embedding": units_without_embedding,
+                    "units_indexed_text_truncated": units_indexed_text_truncated,
                     "units_without_embedding_by_type": without_by_type,
                     "retired_snapshot_units": stale_other_units,
                 },
@@ -635,6 +647,7 @@ def run_gc(
 
                 purge_at = datetime.now(timezone.utc) + timedelta(days=max(0, int(retention_days)))
                 expired_ids = [int(c["snapshot_id"]) for c in candidates]
+                closed_rows = {"knowledge_units": 0, "requirements": 0, "facts": 0}
                 if expired_ids:
                     with conn.cursor() as cur:
                         cur.execute(
@@ -646,12 +659,27 @@ def run_gc(
                             """,
                             (purge_at, project_id, expired_ids),
                         )
+                        # Close bi-temporal validity strictly on retired, non-active snapshots
+                        for tbl in ("knowledge_units", "requirements", "facts"):
+                            cur.execute(
+                                f"""
+                                UPDATE {tbl}
+                                SET valid_until = now()
+                                WHERE project_id = %s
+                                  AND snapshot_id = ANY(%s)
+                                  AND snapshot_id <> %s
+                                  AND valid_until IS NULL
+                                """,
+                                (project_id, expired_ids, active_snap or -1),
+                            )
+                            closed_rows[tbl] = cur.rowcount or 0
                     conn.commit()
                 result = {
                     "project_id": project_id,
                     "action": "expire",
                     "status": "ok",
                     "expired_snapshots": expired_ids,
+                    "expired_valid_until_rows": closed_rows,
                     "candidate_units": cand_units,
                     "candidate_share": round(share, 4),
                     "purge_after": purge_at.isoformat() if expired_ids else None,
@@ -772,3 +800,72 @@ def run_gc(
             return result
         finally:
             _release_project_lock(conn, project_id)
+
+
+def reconcile_all_projects(
+    *,
+    repair: bool = False,
+    gc_expire: bool = True,
+    gc_purge: bool = False,
+    retention_days: int = 14,
+    max_share: float = 0.20,
+    skip_framework_packs: bool = True,
+    settings: Optional[AppSettings] = None,
+) -> Dict[str, Any]:
+    """
+    Nightly batch entrypoint: runs deterministic reconciliation (report-only by default,
+    plus optional capped GC expire/purge with automatic `valid_until` closure on retired
+    snapshots) across all ingested user projects.
+    """
+    settings = settings or get_settings()
+    fw_prefix = "_fw"
+    with get_connection(settings.database_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT project_id FROM projects ORDER BY project_id")
+            project_ids = [r["project_id"] for r in cur.fetchall()]
+
+    if skip_framework_packs:
+        project_ids = [pid for pid in project_ids if not pid.startswith(fw_prefix)]
+
+    results: Dict[str, Any] = {}
+    errors: Dict[str, str] = {}
+    for pid in project_ids:
+        try:
+            rep = reconcile_project(pid, repair=repair, settings=settings)
+            entry: Dict[str, Any] = {
+                "status": rep.get("status"),
+                "issues": rep.get("issues", []),
+                "orphan_embeddings": (rep.get("counts") or {}).get("orphan_embeddings", 0),
+                "report_path": rep.get("report_path"),
+            }
+            if rep.get("repair_result"):
+                entry["repair_result"] = rep["repair_result"]
+            if gc_expire:
+                entry["gc_expire"] = run_gc(
+                    pid,
+                    action="expire",
+                    retention_days=retention_days,
+                    max_share=max_share,
+                    settings=settings,
+                )
+            if gc_purge:
+                entry["gc_purge"] = run_gc(
+                    pid,
+                    action="purge",
+                    retention_days=retention_days,
+                    max_share=max_share,
+                    settings=settings,
+                )
+            results[pid] = entry
+        except Exception as exc:
+            errors[pid] = f"{type(exc).__name__}: {exc}"
+
+    return {
+        "ran_at": datetime.now(timezone.utc).isoformat(),
+        "projects_checked": len(project_ids),
+        "repair": repair,
+        "gc_expire": gc_expire,
+        "gc_purge": gc_purge,
+        "projects": results,
+        "errors": errors,
+    }

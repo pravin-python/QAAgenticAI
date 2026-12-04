@@ -26,41 +26,20 @@ logger = logging.getLogger(__name__)
 
 
 # Units are embedded and flushed to Postgres in slices of this size so vectors are released incrementally instead of
-# accumulating in memory for the whole repository (merged from origin/master 75b73fd).
+# accumulating in memory for the whole repository (merged from origin/master 75b73fd). The slice size is only a memory
+# bound: every unit is always covered, including a project smaller than one slice and a last partial slice.
 EMBED_FLUSH_SIZE = 5000
 
-# Generated/minified/fixture assets carry no QA signal and are the dominant source of provider content-safety
-# rejections, each of which costs a full bisection retry chain.
-_SKIP_EMBED_PATH_RE = re.compile(
-    r"(\.min\.(?:js|css)$|/i18n/[^/]+\.csv$|/dev/tests/_files/)",
-    re.IGNORECASE,
-)
-_BASE64_BLOB_RE = re.compile(r"[A-Za-z0-9+/=]{512,}")
 
-# Hand-written source wraps its lines; anything wider is a generated data dump (AWS SDK api-2.json.php reaches 1.19M
-# chars on one line, emojiimages.js 410K). Applied to CODE units only: a long BRD paragraph, book passage, wiki page or
-# framework doc table row is real prose and must stay searchable by vector (merged from origin/master e064cd7, narrowed).
-_MAX_SOURCE_LINE = 5000
-_CODE_UNIT_TYPES = {"code_symbol", "code_file"}
+def count_capped_units(units: List[Dict[str, Any]]) -> int:
+    """Units whose searchable copy (`indexed_text`) will be capped at insert (see `cap_indexed_text`); reported in the stats."""
+    from src.db.repository import MAX_INDEXED_TEXT_CHARS
 
-
-def _not_embeddable_reason(unit: Dict[str, Any]) -> Optional[str]:
-    """Why a unit must never reach the embedding API, or None when it may be embedded. The unit itself is still stored and
-    stays searchable through the lexical and trigram branches; only the vector branch cannot see it."""
-    path = (unit.get("symbol_or_path") or "").replace("\\", "/")
-    if _SKIP_EMBED_PATH_RE.search("/" + path.lstrip("/")):
-        return "generated_asset_path"
-    text = unit.get("indexed_text") or ""
-    if unit.get("unit_type") in _CODE_UNIT_TYPES and any(len(line) > _MAX_SOURCE_LINE for line in text.split("\n")):
-        return "long_line"
-    if _BASE64_BLOB_RE.search(text):
-        return "encoded_blob"
-    return None
-
-
-def _is_embeddable(unit: Dict[str, Any]) -> bool:
-    """False for generated assets, over-long code lines and encoded blobs that should never reach the embedding API."""
-    return _not_embeddable_reason(unit) is None
+    # a unit reloaded on a resumed ingest already carries the capped text, so its metadata flag counts too
+    return sum(
+        1 for u in units
+        if len(u.get("indexed_text") or "") > MAX_INDEXED_TEXT_CHARS or (u.get("metadata") or {}).get("indexed_text_truncated")
+    )
 
 
 def _embed_units_with_cache(
@@ -76,25 +55,29 @@ def _embed_units_with_cache(
     flush_size: Optional[int] = None,
 ) -> Tuple[str, int, int]:
     """
-    Embed units using the active dynamic embedding provider with SHA-256 content-hash caching.
+    Embed units using the active dynamic embedding provider with a content-addressed vector cache.
     Returns (model_id, newly_embedded_count, cache_hit_count).
 
-    Work is streamed in EMBED_FLUSH_SIZE slices: each slice is looked up in the cache, embedded, written to Postgres, then
-    dropped. The cache is keyed on content_sha256 and read back from unit_embeddings, so duplicate chunks flushed by an
-    earlier slice are still reused by later slices, and an already-cached unit is never skipped by the filter.
+    What is embedded (`src/ingestion/embed_text.py`): a unit is embedded as its full text, or, when that cannot work, as a
+    REDUCED text (header plus a bounded excerpt for an over-long code unit, header only for generated assets, encoded
+    blobs replaced by a marker). A unit the provider refuses (content-safety 400/422) is retried with the first half of its
+    text and then with its header alone. Nothing is skipped; `unit_embeddings.content_sha256` holds the hash of the text
+    that was actually embedded, so two files with the same content but different paths get their own vector.
 
-    With `run` (an `IngestRun`, Phase 5B) the new vectors inside a slice are embedded in batches of `batch_size` and each
-    batch is committed before the next starts, so an interrupted ingest keeps every finished batch: the resumed run finds
-    them in the content-hash cache.
+    Work is streamed in slices (`flush_size`, else INGEST_EMBED_FLUSH_SIZE, else EMBED_FLUSH_SIZE). With `run` (an
+    `IngestRun`, Phase 5B) the new vectors are embedded in batches of `batch_size` and each batch is committed, so an
+    interrupted ingest keeps every finished batch and the resumed run finds them in the cache.
 
-    Units the filter refuses are counted, never hidden: when `skip_report` is given it receives
-    `{"count": n, "reasons": {reason: n}, "examples": [first few units]}`, and a warning is logged.
+    Every unit that is not embedded as its full text is counted, never hidden. `skip_report` receives
+    `{"count": reduced + missing, "reduced": n, "missing": n, "reasons": {reason: n}, "examples": [...]}`; `missing` units
+    have no vector at all (they stay searchable through the lexical and trigram branches), `reduced` units have a vector of
+    their reduced text. A warning is logged when `count` is not zero.
     """
+    from src.ingestion.embed_text import PROVIDER_REJECTED, embed_key, plan_embed_text, retry_plans
+
     embedder = registry.get_embedder(allow_offline_fallback=allow_offline_fallback)
     caps = detect_capabilities(conn)
 
-    # Slice size: explicit argument, else INGEST_EMBED_FLUSH_SIZE, else the module default. It only bounds memory: the
-    # loop always covers every unit, including a last partial slice and a project smaller than one slice.
     if flush_size is None:
         try:
             flush_size = get_settings().ingest_embed_flush_size
@@ -104,12 +87,15 @@ def _embed_units_with_cache(
 
     new_count = 0
     cache_hits = 0
-    registered = False
-    skipped: Dict[str, Any] = {"count": 0, "reasons": {}, "examples": []}
+    registered_id: Optional[str] = None
+    report: Dict[str, Any] = {"count": 0, "reduced": 0, "missing": 0, "reasons": {}, "examples": []}
 
     def _register() -> None:
         # Registered lazily: embed_texts settles the true vector width on its first call and model_id embeds that
-        # width, so this must run after it and before the foreign-key insert of the first vectors.
+        # width, so this must run after it and before the foreign-key insert of the first vectors. It runs again whenever
+        # the id has changed since (the width settled after an earlier, fully cached slice).
+        nonlocal registered_id
+        registered_id = embedder.model_id
         repo.register_embedding_model(
             conn,
             model_id=embedder.model_id,
@@ -118,102 +104,127 @@ def _embed_units_with_cache(
             dimensions=embedder.dimensions,
         )
 
+    def _note(u: Dict[str, Any], reason: str, missing: bool) -> None:
+        report["count"] += 1
+        report["missing" if missing else "reduced"] += 1
+        report["reasons"][reason] = report["reasons"].get(reason, 0) + 1
+        if len(report["examples"]) < 5:
+            report["examples"].append(
+                {"unit_id": u.get("unit_id"), "path": u.get("symbol_or_path"), "unit_type": u.get("unit_type"), "reason": reason}
+            )
+
     for start in range(0, len(units), flush):
         slice_units = units[start : start + flush]
-        cached = repo.get_cached_embeddings(
-            conn, project_id, embedder.model_id, [u["content_sha256"] for u in slice_units]
-        )
+        plans = [plan_embed_text(u) for u in slice_units]
+        keys = [embed_key(pl.text) for pl in plans]
+        cached = repo.get_cached_embeddings(conn, project_id, embedder.model_id, keys)
+        vec_by_key: Dict[str, List[float]] = dict(cached)
 
-        # Deduplicate identical hashes inside this slice and drop non-embeddable assets (counted, not hidden).
-        unique_map: Dict[str, str] = {}
-        slice_skips: List[Tuple[Dict[str, Any], str]] = []
-        for u in slice_units:
-            chash = u["content_sha256"]
-            if chash in cached:
-                continue
-            reason = _not_embeddable_reason(u)
-            if reason:
-                slice_skips.append((u, reason))
-                continue
-            unique_map.setdefault(chash, u["indexed_text"])
+        units_by_key: Dict[str, List[Dict[str, Any]]] = {}
+        text_by_key: Dict[str, str] = {}
+        for u, pl, k in zip(slice_units, plans, keys):
+            units_by_key.setdefault(k, []).append(u)
+            if k not in vec_by_key:
+                text_by_key.setdefault(k, pl.text)
 
-        new_vectors_by_hash: Dict[str, List[float]] = {}
-        if unique_map:
-            hash_list = list(unique_map.keys())
-            step = max(1, int(batch_size)) if (run is not None and batch_size) else max(1, len(hash_list))
-            for b in range(0, len(hash_list), step):
-                chunk = hash_list[b : b + step]
-                vecs = embedder.embed_texts([unique_map[h] for h in chunk], input_type="passage")
-                fresh = {h: v for h, v in zip(chunk, vecs) if v}
-                new_vectors_by_hash.update(fresh)
-                if run is not None and fresh:
-                    if not registered:
-                        _register()
-                        registered = True
-                    by_hash: Dict[str, List[Dict[str, Any]]] = {}
-                    for u in slice_units:
-                        if u["content_sha256"] in fresh:
-                            by_hash.setdefault(u["content_sha256"], []).append(u)
-                    repo.upsert_embeddings(
-                        conn,
-                        [(project_id, u["unit_id"], embedder.model_id, h, fresh[h]) for h, us in by_hash.items() for u in us],
-                        caps=caps,
-                    )
-                    run.progress("embed", {"vectors_committed": new_count + len(new_vectors_by_hash), "slice_start": start})
-            new_count += len(new_vectors_by_hash)
-
-        def _account(u: Dict[str, Any], reason: str) -> None:
-            skipped["count"] += 1
-            skipped["reasons"][reason] = skipped["reasons"].get(reason, 0) + 1
-            if len(skipped["examples"]) < 5:
-                skipped["examples"].append(
-                    {"unit_id": u.get("unit_id"), "path": u.get("symbol_or_path"), "unit_type": u.get("unit_type"), "reason": reason}
+        # ---- main pass: every uncached text once, batched (and committed per batch in resumable mode)
+        pending = list(text_by_key.keys())
+        step = max(1, int(batch_size)) if (run is not None and batch_size) else max(1, len(pending))
+        for b in range(0, len(pending), step):
+            chunk = pending[b : b + step]
+            vecs = embedder.embed_texts([text_by_key[k] for k in chunk], input_type="passage")
+            if len(vecs) != len(chunk):  # a short reply must never shift vectors onto the wrong texts: fail the whole batch
+                logger.error("Embedder returned %d vector(s) for %d text(s); the batch is treated as refused.", len(vecs), len(chunk))
+                vecs = [None] * len(chunk)
+            fresh = {k: v for k, v in zip(chunk, vecs) if v}
+            vec_by_key.update(fresh)
+            new_count += len(fresh)
+            if run is not None and fresh:
+                if registered_id != embedder.model_id:
+                    _register()
+                repo.upsert_embeddings(
+                    conn,
+                    [(project_id, u["unit_id"], embedder.model_id, k, fresh[k]) for k in fresh for u in units_by_key[k]],
+                    caps=caps,
                 )
+                run.progress("embed", {"vectors_committed": new_count, "slice_start": start})
 
+        # ---- retry pass: texts the provider refused are retried reduced (first half, then header only)
+        retried: Dict[str, Tuple[str, List[float], str]] = {}  # refused key -> (retry key, vector, reason)
+        refused = [k for k in text_by_key if k not in vec_by_key]
+        if refused:
+            from src.ingestion.embed_text import EmbedPlan
+
+            ladders = {k: retry_plans(EmbedPlan(text_by_key[k])) for k in refused}
+            for stage in range(2):
+                todo = {k: ladders[k][stage] for k in refused if k not in retried and len(ladders[k]) > stage}
+                if not todo:
+                    continue
+                rkeys = {k: embed_key(rt) for k, (_reason, rt) in todo.items()}
+                rcached = repo.get_cached_embeddings(conn, project_id, embedder.model_id, list(rkeys.values()))
+                need = {rk: todo[k][1] for k, rk in rkeys.items() if rk not in rcached}
+                rfresh: Dict[str, List[float]] = {}
+                if need:
+                    order = list(need.keys())
+                    rvecs = embedder.embed_texts([need[rk] for rk in order], input_type="passage")
+                    if len(rvecs) != len(order):
+                        rvecs = [None] * len(order)
+                    rfresh = {rk: v for rk, v in zip(order, rvecs) if v}
+                    new_count += len(rfresh)
+                for k, rk in rkeys.items():
+                    vec = rcached.get(rk) or rfresh.get(rk)
+                    if vec:
+                        retried[k] = (rk, vec, todo[k][0])
+
+        # ---- store one row per unit and account for every unit that is not embedded as its full text
         rows = []
-        for u in slice_units:
-            chash = u["content_sha256"]
-            if chash in cached:
-                vec = cached[chash]
-                cache_hits += 1
-            elif chash in new_vectors_by_hash:
-                vec = new_vectors_by_hash[chash]
+        missing_ids: List[str] = []
+        for u, pl, k in zip(slice_units, plans, keys):
+            if k in vec_by_key:
+                if k in cached:
+                    cache_hits += 1
+                rows.append((project_id, u["unit_id"], embedder.model_id, k, vec_by_key[k]))
+                if pl.reason:
+                    _note(u, pl.reason, missing=False)
+            elif k in retried:
+                rk, vec, reason = retried[k]
+                rows.append((project_id, u["unit_id"], embedder.model_id, rk, vec))
+                _note(u, reason, missing=False)
             else:
-                continue
-            rows.append((project_id, u["unit_id"], embedder.model_id, chash, vec))
+                _note(u, PROVIDER_REJECTED, missing=True)
+                missing_ids.append(u["unit_id"])
 
-        # Every unit that ends this slice without a vector is accounted for: filtered by rule, or refused by the
-        # provider (content-safety 400/422, empty vector). A unit whose twin (same content hash) was embedded is fine.
-        for u, reason in slice_skips:
-            if u["content_sha256"] not in new_vectors_by_hash:
-                _account(u, reason)
-        filtered_ids = {id(u) for u, _ in slice_skips}
-        for u in slice_units:
-            chash = u["content_sha256"]
-            if id(u) in filtered_ids or chash in cached or chash in new_vectors_by_hash:
-                continue
-            _account(u, "provider_rejected")
-
-        if not rows:
-            continue
-        if not registered:
+        if registered_id != embedder.model_id and (rows or missing_ids):
             _register()
-            registered = True
-        repo.upsert_embeddings(conn, rows, caps=caps)
+        if rows:
+            repo.upsert_embeddings(conn, rows, caps=caps)
+        if missing_ids:
+            # unit ids are stable across snapshots: a changed unit that can no longer be embedded must not keep the vector
+            # of its old text (search, coverage and reconcile would count it as embedded while the report says it is not)
+            repo.delete_embeddings(conn, project_id, embedder.model_id, missing_ids)
 
-    if not registered:
+    if registered_id is None:
         _register()
 
-    if skipped["count"]:
+    if report["count"]:
         logger.warning(
-            "%d unit(s) have no vector (%s); they stay searchable through the lexical and trigram branches only. Examples: %s",
-            skipped["count"],
-            ", ".join(f"{k}={v}" for k, v in sorted(skipped["reasons"].items())),
-            "; ".join(str(e.get("path") or e.get("unit_id")) for e in skipped["examples"]),
+            "%d unit(s) were not embedded as their full text (%d reduced, %d with no vector: %s). Examples: %s",
+            report["count"],
+            report["reduced"],
+            report["missing"],
+            ", ".join(f"{k}={v}" for k, v in sorted(report["reasons"].items())),
+            "; ".join(str(e.get("path") or e.get("unit_id")) for e in report["examples"]),
+        )
+    if units and len(units) >= 10 and report["missing"] / len(units) > 0.5:
+        # a wrong model name, an auth problem or an oversized request refuses (nearly) everything: say so loudly
+        report["systemic_failure"] = True
+        logger.error(
+            "%d of %d units have NO vector. This looks systemic (model name, credentials, request size), not content: check the "
+            "embedding provider before trusting vector search on this project.", report["missing"], len(units),
         )
     if skip_report is not None:
         skip_report.clear()
-        skip_report.update(skipped)
+        skip_report.update(report)
     return embedder.model_id, new_count, cache_hits
 
 
@@ -527,6 +538,7 @@ def ingest_repository(
                 "new_embeddings": new_embs,
                 "cached_embeddings": cache_hits,
                 "embedding_skipped": embed_skips,
+                "indexed_text_truncated": count_capped_units(all_units),
                 "frameworks": framework_dicts,
                 "wiring_findings": wiring_findings_count,
                 "analysis_warnings": analysis_warnings,
@@ -804,6 +816,7 @@ def ingest_brd(
                 "new_embeddings": new_embs,
                 "cached_embeddings": cache_hits,
                 "embedding_skipped": embed_skips,
+                "indexed_text_truncated": count_capped_units(brd_units),
                 "run": run.report(),
             }
             repo_db.publish_snapshot(
@@ -1124,6 +1137,7 @@ def ingest_project(
                 "new_embeddings": new_embs,
                 "cached_embeddings": cache_hits,
                 "embedding_skipped": embed_skips,
+                "indexed_text_truncated": count_capped_units(all_units),
                 "wiki_commit": wiki_commit,
                 "run": run.report(),
             }

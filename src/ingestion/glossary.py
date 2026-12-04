@@ -441,16 +441,41 @@ def check_glossary(
             conn.close()
 
 
+def _humanize_identifier(raw: str) -> str:
+    """Convert CamelCase / snake_case / kebab-case / Vendor_Module identifiers into normalized domain phrases."""
+    s = (raw or "").strip()
+    if "/" in s:
+        s = s.rsplit("/", 1)[-1]
+    if "\\" in s:
+        s = s.rsplit("\\", 1)[-1]
+    s = re.sub(r"^(?:module|plugin|magento2?)[_-]", "", s, flags=re.I)
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", s)
+    s = re.sub(r"[_.-]+", " ", s)
+    return normalize_term(s)
+
+
+def _strip_heading_number(title: str) -> str:
+    cleaned = re.sub(r"^\s*(?:\d+(?:\.\d+)*|[A-Z]\.\d+)\s*[-:.)]?\s*", "", (title or "").strip())
+    return normalize_term(cleaned)
+
+
 def propose_glossary_entries(
     project_id: str,
-    limit: int = 20,
+    limit: int = 40,
     conn: Any = None,
     snapshot_id: Optional[int] = None,
     settings: Optional[AppSettings] = None,
 ) -> Dict[str, Any]:
     """
-    Deterministically propose candidate glossary entries from BRD requirements and code symbols.
-    Proposals are inserted with `status='proposed'` and NEVER activated without human approval.
+    Deterministically auto-draft candidate glossary entries during ingestion to eliminate cold-start
+    gaps. Pulls candidates from:
+      1. `composer_analyzer.py` facts (`composer_package`: custom_module, paid_plugin, free_plugin)
+      2. `schema_extractor.py` facts & nodes (`db_table`, `state_machine`, `validation_rules`)
+      3. BRD headings (`outline_nodes`) & requirements (`requirements`)
+      4. AST code symbols (`kg_nodes`: class, model, module, function)
+
+    Every proposal is validated against the active snapshot (`validate_maps_to`), inserted with
+    `status='proposed'`, and NEVER activated without human approval (`glossary-approve`).
     Safe to run automatically after every repo/BRD ingest (`ON CONFLICT DO NOTHING`, zero LLM calls).
     """
     settings = settings or get_settings()
@@ -468,9 +493,9 @@ def propose_glossary_entries(
                 SELECT name, node_kind, source_path
                 FROM kg_nodes
                 WHERE project_id = %s AND snapshot_id = %s
-                  AND node_kind IN ('class', 'model', 'module', 'function')
+                  AND node_kind IN ('class', 'model', 'module', 'function', 'db_table', 'mg_db_table', 'state_machine')
                 ORDER BY node_kind, name
-                LIMIT 200
+                LIMIT 250
                 """,
                 (project_id, snap_id),
             )
@@ -478,77 +503,234 @@ def propose_glossary_entries(
 
             cur.execute(
                 """
-                SELECT req_uid, title
+                SELECT fact_type, subject_key, predicate, object_value, evidence_span
+                FROM facts
+                WHERE project_id = %s AND snapshot_id = %s AND valid_until IS NULL
+                  AND fact_type IN ('composer_package', 'db_table', 'state_machine', 'validation_rules')
+                ORDER BY fact_type, subject_key
+                LIMIT 250
+                """,
+                (project_id, snap_id),
+            )
+            rich_facts = list(cur.fetchall())
+
+            cur.execute(
+                """
+                SELECT req_uid, title, section_anchor
                 FROM requirements
                 WHERE project_id = %s AND snapshot_id = %s AND valid_until IS NULL
                 ORDER BY req_uid
-                LIMIT 100
+                LIMIT 120
                 """,
                 (project_id, snap_id),
             )
             reqs = list(cur.fetchall())
 
-        proposals: List[Tuple[str, List[Dict[str, str]], str]] = []
+            cur.execute(
+                """
+                SELECT node_id, title, section_number, level
+                FROM outline_nodes
+                WHERE project_id = %s AND snapshot_id = %s AND is_generated = FALSE
+                  AND level <= 3
+                ORDER BY COALESCE(page_start, 0), node_id
+                LIMIT 120
+                """,
+                (project_id, snap_id),
+            )
+            headings = list(cur.fetchall())
+
+        # Index known tables/symbols by token for cross-linking BRD headings to code targets
+        token_targets: Dict[str, List[Dict[str, str]]] = {}
+        for f in rich_facts:
+            if f["fact_type"] in {"db_table", "state_machine"}:
+                tbl = (f.get("subject_key") or "").strip()
+                kind = "table" if f["fact_type"] == "db_table" else "symbol"
+                for tok in _humanize_identifier(tbl).split():
+                    if len(tok) >= 4 and tok not in GENERIC_TERM_STOPLIST:
+                        token_targets.setdefault(tok, []).append({"kind": kind, "value": tbl})
+        for n in nodes:
+            nm = (n.get("name") or "").strip()
+            for tok in _humanize_identifier(nm).split():
+                if len(tok) >= 4 and tok not in GENERIC_TERM_STOPLIST:
+                    token_targets.setdefault(tok, []).append({"kind": "symbol", "value": nm})
+
+        proposals: List[Tuple[str, str, List[Dict[str, str]], List[str], str]] = []
         seen_terms = set()
 
-        # 1. CamelCase / snake_case domain classes & models -> readable business term proposal
-        for n in nodes:
-            name = (n.get("name") or "").strip()
-            if not name or name.startswith("_") or len(name) < 4:
-                continue
-            spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name).replace("_", " ")
-            term = normalize_term(spaced)
+        def _queue(src_tag: str, term: str, maps: List[Dict[str, str]], aliases: List[str], note: str) -> None:
             if (
                 not term
                 or term in seen_terms
                 or term in GENERIC_TERM_STOPLIST
-                or len(term.split()) < 2
+                or len(term) < 4
+                or len(term) > 70
             ):
+                return
+            seen_terms.add(term)
+            clean_aliases = sorted({normalize_term(a) for a in aliases if normalize_term(a) and normalize_term(a) != term})
+            proposals.append((src_tag, term, maps, clean_aliases, note))
+
+        # 1. Composer packages & custom modules (custom_module, paid_plugin, free_plugin)
+        for f in rich_facts:
+            if f["fact_type"] != "composer_package":
                 continue
-            maps: List[Dict[str, str]] = [{"kind": "symbol", "value": name}]
+            pred = (f.get("predicate") or "").strip().lower()
+            if pred not in {"custom_module", "paid_plugin", "free_plugin"}:
+                continue
+            obj = f.get("object_value") if isinstance(f.get("object_value"), dict) else {}
+            mod_name = str(obj.get("module") or f.get("subject_key") or "").strip()
+            term = _humanize_identifier(mod_name)
+            if len(term.split()) < 2:
+                continue
+            maps: List[Dict[str, str]] = []
+            span_path = str(f.get("evidence_span") or "").split(":", 1)[0].split("@", 1)[0].strip()
+            if obj.get("path"):
+                maps.append({"kind": "path", "value": str(obj["path"])})
+            elif span_path:
+                maps.append({"kind": "path", "value": span_path})
+            if obj.get("module"):
+                maps.append({"kind": "symbol", "value": str(obj["module"])})
+            if maps:
+                _queue(
+                    "composer",
+                    term,
+                    maps,
+                    [mod_name.lower(), str(f.get("subject_key") or "").lower()],
+                    f"Auto-drafted from Composer {pred} `{f['subject_key']}`",
+                )
+
+        # 2. Schema Extractor DB tables & state machines
+        for f in rich_facts:
+            if f["fact_type"] not in {"db_table", "state_machine"}:
+                continue
+            subj = (f.get("subject_key") or "").strip()
+            obj = f.get("object_value") if isinstance(f.get("object_value"), dict) else {}
+            t_raw = str(obj.get("table") or subj).strip()
+            term = _humanize_identifier(t_raw)
+            if len(term.split()) < 2:
+                continue
+            kind = "table" if f["fact_type"] == "db_table" else "symbol"
+            maps = [{"kind": kind, "value": t_raw}]
+            span_path = str(f.get("evidence_span") or "").split(":", 1)[0].split("@", 1)[0].strip()
+            if span_path:
+                maps.append({"kind": "path", "value": span_path})
+            _queue(
+                "schema",
+                term,
+                maps,
+                [t_raw.lower()],
+                f"Auto-drafted from schema {f['fact_type']} `{t_raw}`",
+            )
+
+        # 3. BRD headings (outline_nodes) + BRD requirements (REQ-*)
+        req_by_anchor: Dict[str, List[str]] = {}
+        for req in reqs:
+            anc = normalize_term(req.get("section_anchor") or "")
+            if anc:
+                req_by_anchor.setdefault(anc, []).append(req["req_uid"])
+
+        for h in headings:
+            hterm = _strip_heading_number(h.get("title") or "")
+            if not hterm or len(hterm.split()) < 2:
+                continue
+            maps = []
+            # Link to matching requirement by section anchor/number first
+            sec_num = normalize_term(h.get("section_number") or "")
+            for uid in req_by_anchor.get(hterm, [])[:2]:
+                maps.append({"kind": "req", "value": uid})
+            if not maps and sec_num:
+                for req in reqs:
+                    if sec_num in normalize_term(req.get("section_anchor") or ""):
+                        maps.append({"kind": "req", "value": req["req_uid"]})
+                        break
+            # Cross-link distinctive heading tokens to code symbols / DB tables
+            for tok in hterm.split():
+                if len(tok) >= 4 and tok not in GENERIC_TERM_STOPLIST and tok in token_targets:
+                    for tgt in token_targets[tok][:2]:
+                        if tgt not in maps:
+                            maps.append(tgt)
+            if maps:
+                _queue(
+                    "brd",
+                    hterm,
+                    maps[:4],
+                    [],
+                    f"Auto-drafted from BRD heading `{h.get('title', '').strip()[:60]}`",
+                )
+
+        for req in reqs:
+            title = normalize_term(req.get("title") or "")
+            if len(title.split()) >= 2:
+                _queue(
+                    "brd",
+                    title,
+                    [{"kind": "req", "value": req["req_uid"]}],
+                    [],
+                    f"Auto-proposed from BRD {req['req_uid']}",
+                )
+
+        # 4. AST code symbols & classes
+        for n in nodes:
+            name = (n.get("name") or "").strip()
+            if not name or name.startswith("_") or len(name) < 4:
+                continue
+            term = _humanize_identifier(name)
+            if len(term.split()) < 2:
+                continue
+            kind = "table" if n["node_kind"] in {"db_table", "mg_db_table"} else "symbol"
+            maps = [{"kind": kind, "value": name}]
             if n.get("source_path"):
                 maps.append({"kind": "path", "value": n["source_path"]})
-            seen_terms.add(term)
-            proposals.append((term, maps, f"Auto-proposed from {n['node_kind']} `{name}`"))
-            if len(proposals) >= limit:
-                break
-
-        # 2. BRD requirements -> proposal mapped to req_uid
-        if len(proposals) < limit:
-            for req in reqs:
-                title = normalize_term(req.get("title") or "")
-                if not title or title in seen_terms or len(title) > 60 or title in GENERIC_TERM_STOPLIST:
-                    continue
-                seen_terms.add(title)
-                proposals.append(
-                    (title, [{"kind": "req", "value": req["req_uid"]}], f"Auto-proposed from BRD {req['req_uid']}")
-                )
-                if len(proposals) >= limit:
-                    break
+            _queue(
+                "code",
+                term,
+                maps,
+                [],
+                f"Auto-proposed from {n['node_kind']} `{name}`",
+            )
 
         inserted = 0
         skipped_existing = 0
+        by_source: Dict[str, int] = {"composer": 0, "schema": 0, "brd": 0, "code": 0}
         with conn.cursor() as cur:
-            for term, maps, note in proposals:
+            for src_tag, term, maps, aliases, note in proposals:
+                if inserted + skipped_existing >= limit:
+                    break
                 ok, _ = validate_maps_to(conn, project_id, snap_id, maps)
                 if not ok:
-                    continue
+                    # Retry with just targets that individually resolve
+                    valid_subset = []
+                    for m in maps:
+                        m_ok, _ = validate_maps_to(conn, project_id, snap_id, [m])
+                        if m_ok:
+                            valid_subset.append(m)
+                    if not valid_subset:
+                        continue
+                    maps = valid_subset
                 cur.execute(
                     """
                     INSERT INTO business_glossary (
                         project_id, term, aliases, maps_to, false_friends, note,
                         status, approved_by, validated_snapshot_id, created_at, updated_at
                     )
-                    VALUES (%s, %s, '{}', %s::jsonb, '{}', %s, 'proposed', NULL, %s, now(), now())
+                    VALUES (%s, %s, %s, %s::jsonb, '{}', %s, 'proposed', NULL, %s, now(), now())
                     ON CONFLICT (project_id, term) DO NOTHING
                     RETURNING term
                     """,
-                    (project_id, term, json.dumps(maps), note, snap_id),
+                    (project_id, term, aliases, json.dumps(maps), note, snap_id),
                 )
                 if cur.fetchone():
                     inserted += 1
+                    by_source[src_tag] = by_source.get(src_tag, 0) + 1
                 else:
                     skipped_existing += 1
+        review_sheet: Dict[str, Any] = {}
+        try:  # glossary_candidates.md: one page to review every auto-drafted term (best effort)
+            from src.ingestion.glossary_review import write_glossary_candidates
+
+            review_sheet = write_glossary_candidates(project_id, settings, conn=conn)
+        except Exception as exc:  # pragma: no cover
+            review_sheet = {"error": f"{type(exc).__name__}: {exc}"}
         if owns_conn:
             conn.commit()
         return {
@@ -556,6 +738,8 @@ def propose_glossary_entries(
             "snapshot_id": snap_id,
             "proposed_added": inserted,
             "skipped_existing": skipped_existing,
+            "by_source": by_source,
+            "review_sheet": review_sheet,
             "note": "Proposals stay inactive (status='proposed') until approved by a person via `glossary-approve`.",
         }
     finally:
@@ -636,7 +820,14 @@ def sync_glossary_wiki(
             lines.append(f"| **{r['term']}** | {aliases} | {targets} | {ff} | {approver} | {note} |")
 
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return {"project_id": project_id, "approved_count": len(rows), "path": str(out_path)}
+    result: Dict[str, Any] = {"project_id": project_id, "approved_count": len(rows), "path": str(out_path)}
+    try:  # review sheet for the auto-drafted terms; best effort, never blocks the sync
+        from src.ingestion.glossary_review import write_glossary_candidates
+
+        result["candidates"] = write_glossary_candidates(project_id, settings)
+    except Exception as exc:  # pragma: no cover
+        result["candidates_error"] = f"{type(exc).__name__}: {exc}"
+    return result
 
 
 def get_glossary_version(conn: Any, project_id: str) -> str:

@@ -78,13 +78,21 @@ class OpenAICompatibleEmbedder(BaseEmbedder):
 
         try:
             resp = client.embeddings.create(**kwargs)
-            ordered = sorted(resp.data, key=lambda item: item.index)
-            vecs: List[Optional[List[float]]] = []
-            for item in ordered:
+            # Map every vector to its input by the item's own index, so a reply that drops or reorders an item can never
+            # shift the surviving vectors onto the wrong texts; a gap is a None (the caller retries and reports it).
+            vecs: List[Optional[List[float]]] = [None] * len(batch)
+            for item in resp.data:
                 vec = list(item.embedding)
                 if len(vec) != self.dimensions:
                     self.dimensions = len(vec)
-                vecs.append(vec)
+                idx = int(item.index)
+                if 0 <= idx < len(batch):
+                    vecs[idx] = vec
+            if any(v is None for v in vecs):
+                logger.warning(
+                    "Embedding provider %s returned %d vector(s) for %d input(s); the missing ones are retried and reported.",
+                    self.provider_name, len(resp.data), len(batch),
+                )
             return vecs
         except Exception as exc:
             status = getattr(exc, "status_code", None)
@@ -165,6 +173,8 @@ class GeminiEmbedder(BaseEmbedder):
                     output_dimensionality=self.dimensions,
                 ),
             )
+            if len(resp.embeddings) != len(batch):  # never let a short reply shift vectors onto the wrong texts
+                raise RuntimeError(f"Gemini returned {len(resp.embeddings)} embeddings for {len(batch)} inputs")
             for emb in resp.embeddings:
                 vec = list(emb.values)
                 if len(vec) != self.dimensions:

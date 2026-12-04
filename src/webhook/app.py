@@ -25,8 +25,10 @@ processed once. Work runs in the background so the sender gets its answer at onc
 import hashlib
 import hmac
 import json
+import logging
 import threading
 from collections import OrderedDict, defaultdict
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
@@ -35,6 +37,8 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 
 from src.config import AppSettings, get_settings
 from src.integrations.github import pull_request_files, post_comment, verify_signature
+
+logger = logging.getLogger(__name__)
 
 REVIEW_ACTIONS = {"opened", "synchronize", "reopened", "ready_for_review"}
 
@@ -106,13 +110,89 @@ class Runner:
             self._remember(delivery, {"action": "review", "ok": False, "error": f"{type(exc).__name__}: {exc}"})
 
 
+class NightlyReconcileScheduler:
+    """
+    Lightweight background cron loop hosted inside `serve-webhook`.
+    Periodically runs `reconcile_all_projects` (report-only by default + optional capped GC
+    expire/`valid_until` cleanup) without requiring an external crontab daemon.
+    """
+
+    def __init__(
+        self,
+        settings: AppSettings,
+        reconcile_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+    ) -> None:
+        self.settings = settings
+        self._reconcile_fn = reconcile_fn
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self.last_run: Optional[Dict[str, Any]] = None
+
+    @property
+    def enabled(self) -> bool:
+        return bool(getattr(self.settings, "nightly_reconcile_enabled", False))
+
+    @property
+    def interval_seconds(self) -> float:
+        hours = float(getattr(self.settings, "nightly_reconcile_interval_hours", 24.0) or 24.0)
+        return max(60.0, hours * 3600.0)
+
+    def run_once(self, *, repair: Optional[bool] = None, gc_expire: Optional[bool] = None, gc_purge: Optional[bool] = None) -> Dict[str, Any]:
+        fn = self._reconcile_fn
+        if fn is None:
+            from src.ingestion.reconciler import reconcile_all_projects
+
+            fn = reconcile_all_projects
+        out = fn(
+            repair=bool(getattr(self.settings, "nightly_reconcile_repair", False) if repair is None else repair),
+            gc_expire=bool(getattr(self.settings, "nightly_gc_expire", True) if gc_expire is None else gc_expire),
+            gc_purge=bool(getattr(self.settings, "nightly_gc_purge", False) if gc_purge is None else gc_purge),
+            retention_days=int(getattr(self.settings, "nightly_gc_retention_days", 14)),
+            max_share=float(getattr(self.settings, "nightly_gc_max_share", 0.20)),
+            settings=self.settings,
+        )
+        self.last_run = out
+        return out
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.interval_seconds):
+            try:
+                self.run_once()
+            except Exception as exc:
+                logger.warning("Nightly reconciliation scheduler run failed: %s", exc)
+                self.last_run = {"error": f"{type(exc).__name__}: {exc}"}
+
+    def start(self) -> None:
+        if not self.enabled or (self._thread and self._thread.is_alive()):
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="qa-nightly-reconcile", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
+
+
 def create_app(settings: Optional[AppSettings] = None, hooks: Optional[Dict[str, Dict[str, Any]]] = None, runner: Optional[Any] = None,
-               tracker_handler: Optional[Callable[..., Dict[str, Any]]] = None) -> FastAPI:
+               tracker_handler: Optional[Callable[..., Dict[str, Any]]] = None,
+               reconcile_fn: Optional[Callable[..., Dict[str, Any]]] = None) -> FastAPI:
     settings = settings or get_settings()
     hooks = hooks if hooks is not None else load_hooks(settings=settings)
     runner = runner or Runner(settings)
+    scheduler = NightlyReconcileScheduler(settings, reconcile_fn=reconcile_fn)
     seen: "OrderedDict[str, bool]" = OrderedDict()
-    app = FastAPI(title="QAAgenticAI webhooks", docs_url=None, redoc_url=None)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        scheduler.start()
+        try:
+            yield
+        finally:
+            scheduler.stop()
+
+    app = FastAPI(title="QAAgenticAI webhooks", docs_url=None, redoc_url=None, lifespan=lifespan)
 
     def _secret() -> str:
         if not settings.webhook_secret:
@@ -147,7 +227,23 @@ def create_app(settings: Optional[AppSettings] = None, hooks: Optional[Dict[str,
 
     @app.get("/health")
     def health() -> Dict[str, Any]:
-        return {"status": "ok", "repositories": sorted(hooks), "secret_configured": bool(settings.webhook_secret)}
+        return {
+            "status": "ok",
+            "repositories": sorted(hooks),
+            "secret_configured": bool(settings.webhook_secret),
+            "scheduler": {
+                "enabled": scheduler.enabled,
+                "interval_hours": round(scheduler.interval_seconds / 3600.0, 2),
+                "last_run": scheduler.last_run,
+            },
+        }
+
+    @app.post("/maintenance/reconcile", status_code=200)
+    async def maintenance_reconcile(request: Request, repair: Optional[bool] = None, gc_expire: Optional[bool] = None, gc_purge: Optional[bool] = None) -> Dict[str, Any]:
+        secret = _secret()
+        if not hmac.compare_digest(request.headers.get("x-webhook-token", ""), secret):
+            raise HTTPException(401, "bad token")
+        return scheduler.run_once(repair=repair, gc_expire=gc_expire, gc_purge=gc_purge)
 
     @app.post("/webhook/github", status_code=202)
     async def github(request: Request, background: BackgroundTasks) -> Dict[str, Any]:

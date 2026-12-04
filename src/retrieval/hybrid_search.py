@@ -283,6 +283,76 @@ def _symbol_search(
     return sorted(best_scores.items(), key=lambda x: x[1], reverse=True)[:limit]
 
 
+class _EmbedderMismatch(Exception):
+    """The embedder that would encode the query is not the one that built the project's vectors."""
+
+
+def _model_dims(model_id: str) -> Optional[int]:
+    """Vector width recorded in a model id (`provider:model:dims`), or None when it carries none."""
+    tail = (model_id or "").rsplit(":", 1)[-1]
+    return int(tail) if tail.isdigit() else None
+
+
+_COVERAGE_CACHE: Dict[Tuple[Any, ...], Tuple[float, Dict[str, Any]]] = {}
+_COVERAGE_TTL_S = 60.0
+
+
+def clear_vector_coverage_cache() -> None:
+    _COVERAGE_CACHE.clear()
+
+
+def _vector_coverage(
+    conn: Any,
+    project_id: str,
+    snapshot_id: int,
+    model_id: str,
+    unit_types: Optional[List[str]],
+    source_ids: Optional[List[str]],
+) -> Optional[Dict[str, Any]]:
+    """Share of the units in scope that have a vector for the active model: {"units", "embedded", "ratio"}. Cached for
+    a minute per (project, snapshot, model, scope). Returns None if it cannot be computed (never breaks a search)."""
+    key = (project_id, snapshot_id, model_id, tuple(sorted(unit_types or [])), tuple(sorted(source_ids or [])))
+    now = time.monotonic()
+    hit = _COVERAGE_CACHE.get(key)
+    if hit and now - hit[0] < _COVERAGE_TTL_S:
+        return dict(hit[1])
+    clauses = ["ku.project_id = %s", "ku.snapshot_id = %s", "ku.valid_until IS NULL"]
+    params: List[Any] = [model_id, project_id, snapshot_id]
+    if unit_types:
+        clauses.append("ku.unit_type = ANY(%s)")
+        params.append(unit_types)
+    if source_ids:
+        clauses.append("ku.source_id = ANY(%s)")
+        params.append(source_ids)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                SELECT COUNT(*) AS total, COUNT(ue.unit_id) AS embedded
+                FROM knowledge_units ku
+                LEFT JOIN unit_embeddings ue
+                  ON ue.project_id = ku.project_id AND ue.unit_id = ku.unit_id AND ue.model_id = %s
+                 AND ue.embed_status = 'ready' AND ue.embedding_arr IS NOT NULL
+                WHERE {' AND '.join(clauses)}
+                """,
+                params,
+            )
+            row = cur.fetchone()
+        total = int(row["total"] or 0)
+        embedded = int(row["embedded"] or 0)
+    except Exception:  # an odd cursor or a failed query: coverage is information and must never break a search
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return None
+    info = {"units": total, "embedded": embedded, "ratio": round(embedded / total, 4) if total else 1.0}
+    if len(_COVERAGE_CACHE) > 256:
+        _COVERAGE_CACHE.clear()
+    _COVERAGE_CACHE[key] = (now, info)
+    return dict(info)
+
+
 def _vector_search(
     conn: Any,
     caps: PostgresCapabilities,
@@ -641,16 +711,28 @@ def _hybrid_search_core(
                 branch_ranks[uid][f"symbol_q{q_idx}"] = rank
 
         # Vector branch (matched to the snapshot's active embedding model)
-        if active_model_id:
+        vector_enabled = bool(getattr(settings, "enable_vector_branch", True))
+        if active_model_id and vector_enabled:
             try:
                 embed_provider = active_model_id.split(":")[0]
                 embedder = registry.get_embedder(
                     provider_name=embed_provider,
                     allow_offline_fallback=True,
                 )
+                # A query encoded by a different model than the index is meaningless (cosine over unrelated spaces, or a
+                # width mismatch): with no API key the registry falls back to the offline hash embedder. Never search with it.
+                if getattr(embedder, "provider_name", embed_provider) != embed_provider:
+                    raise _EmbedderMismatch(f"embedder_mismatch:{embedder.provider_name}_for_{embed_provider}_index")
+                model_name = getattr(embedder, "model_name", None)
+                if model_name and not active_model_id.startswith(f"{embed_provider}:{model_name}:"):
+                    # e.g. ACTIVE_EMBED_MODEL was changed after the index was built: same provider, unrelated vector space
+                    raise _EmbedderMismatch(f"embedder_model_mismatch:{model_name}_for_{active_model_id}_index")
+                expected_dims = _model_dims(active_model_id)
                 vec_queries = list(queries) + ([hyde_snippet] if hyde_snippet else [])
                 for q_idx, qtext in enumerate(vec_queries):
                     qvec = embedder.embed_query(qtext)
+                    if expected_dims and len(qvec) != expected_dims:
+                        raise _EmbedderMismatch(f"dimension_mismatch:query_{len(qvec)}_index_{expected_dims}")
                     vec_hits, vec_engine = _vector_search(
                         conn, caps, project_id, snapshot_id, active_model_id, qvec, unit_types, limit=40, source_ids=source_ids
                     )
@@ -658,6 +740,10 @@ def _hybrid_search_core(
                     for rank, (uid, _score) in enumerate(vec_hits, start=1):
                         rrf_scores[uid] += 1.0 / (rrf_k + rank)
                         branch_ranks[uid][f"vector_q{q_idx}"] = rank
+            except _EmbedderMismatch as exc:
+                engines["vector"] = "off"
+                degraded.append(f"vector_branch_off:{exc}")
+                logger.warning("Vector branch off for project %s: %s", project_id, exc)
             except Exception as exc:
                 try:
                     conn.rollback()
@@ -666,8 +752,21 @@ def _hybrid_search_core(
                 engines["vector"] = "failed"
                 degraded.append(f"vector_branch_failed:{type(exc).__name__}")
                 logger.warning("Vector branch failed for project %s: %s", project_id, exc)
+        elif active_model_id:
+            degraded.append("vector_branch_off:disabled_by_setting")
         else:
             degraded.append("vector_branch_off:no_embedding_model")
+
+        # Units without a vector are invisible to the vector branch (lexical and trigram still find them). Say how many.
+        vector_coverage = None
+        if active_model_id and vector_enabled and engines.get("vector") not in (None, "off", "failed"):
+            vector_coverage = _vector_coverage(conn, project_id, snapshot_id, active_model_id, unit_types, source_ids)
+            if (
+                vector_coverage
+                and vector_coverage["units"] >= int(getattr(settings, "vector_coverage_min_units", 20))
+                and vector_coverage["ratio"] < float(getattr(settings, "vector_coverage_warn", 0.9))
+            ):
+                degraded.append(f"vector_coverage_low:{vector_coverage['ratio']}")
         search_ms = round((time.perf_counter() - t_search) * 1000.0, 2)
 
         if engines["lexical"] == "fts_or":
@@ -687,6 +786,7 @@ def _hybrid_search_core(
                 "rerank_scores": [],
                 "engines": engines,
                 "degraded": degraded,
+                "vector_coverage": vector_coverage,
                 "results": [],
                 "message": "No matching units found.",
             }
@@ -827,6 +927,7 @@ def _hybrid_search_core(
             "engines": engines,
             "degraded": degraded,
             "glossary_version": glossary_info.get("glossary_version", "v0"),
+            "vector_coverage": vector_coverage,
             "timing_ms": {
                 "rewrite_ms": rewrite_ms,
                 "search_ms": search_ms,

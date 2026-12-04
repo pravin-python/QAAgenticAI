@@ -148,18 +148,44 @@ def record_test_run(project_id: str, junit_xml: str, label: str = "", settings: 
                                      root_cause="unconfirmed: the root cause of this failing test is not determined yet", fix="", settings=settings,
                                      test_ref=f"{c['classname']}::{c['name']}", run_id=label, commit_sha=commit_sha)["status"])
 
-    # Phase 5A item 5: a finished run can disprove a lesson (quarantine / retire). Best effort, never fails the run.
+    # Phase 5A item 5 + auto-promotion: a finished run can both promote waiting fix-confirmed
+    # candidates (1/2 -> 2/2) AND disprove contradicted lessons (quarantine / retire).
     contradictions: List[Dict[str, Any]] = []
+    promotions: List[Dict[str, Any]] = []
     try:
         from src.ingestion.lesson_promotion import apply_run_observation
 
         for c in cases:
             if c["status"] in {"passed", "failed"} and label:
-                contradictions += [a for a in apply_run_observation(project_id, test_ref=f"{c['classname']}::{c['name']}", test_name=c["name"], status=c["status"],
-                                                                     run_id=label, commit_sha=commit_sha, settings=settings) if a.get("changed")]
+                obs = apply_run_observation(
+                    project_id,
+                    test_ref=f"{c['classname']}::{c['name']}",
+                    test_name=c["name"],
+                    status=c["status"],
+                    run_id=label,
+                    commit_sha=commit_sha,
+                    settings=settings,
+                )
+                for a in obs:
+                    if not a.get("changed"):
+                        continue
+                    if a.get("action") == "auto_promoted" or a.get("promoted"):
+                        promotions.append(a)
+                    else:
+                        contradictions.append(a)
     except Exception:
         pass
 
-    return {"project_id": project_id, "run": label, "totals": totals, "lesson_contradictions": contradictions, "requirements": {r: {k: v for k, v in b.items() if k != "tests"} for r, b in per_req.items()},
-            "status_changes": changes, "tasks": task_updates, "unmapped_tests": unmapped, "candidate_lessons": lessons.count("candidate"),
-            "note": "Skipped tests verify nothing; `verified` needs an active marker link (a committed test that names the requirement)."}
+    return {
+        "project_id": project_id,
+        "run": label,
+        "totals": totals,
+        "lesson_promotions": promotions,
+        "lesson_contradictions": contradictions,
+        "requirements": {r: {k: v for k, v in b.items() if k != "tests"} for r, b in per_req.items()},
+        "status_changes": changes,
+        "tasks": task_updates,
+        "unmapped_tests": unmapped,
+        "candidate_lessons": lessons.count("candidate"),
+        "note": "Skipped tests verify nothing; `verified` needs an active marker link (a committed test that names the requirement).",
+    }
