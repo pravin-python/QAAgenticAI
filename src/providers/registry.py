@@ -153,6 +153,41 @@ class ProviderRegistry:
             default_max_tokens=spec.llm.max_tokens,
         )
 
+    def resolve_llm_model(
+        self,
+        provider_name: Optional[str] = None,
+        model_name: Optional[str] = None,
+        fast: bool = False,
+    ) -> tuple[str, str]:
+        """Return `(provider_name, resolved_model_id)` for default or fast LLM tier."""
+        pname = provider_name or self.active_llm_provider
+        spec = self._get_spec(pname)
+        if fast:
+            env_fast = (
+                getattr(self.settings, "active_fast_llm_model", None)
+                if pname == self.active_llm_provider
+                else ""
+            )
+            env_default = self.settings.active_llm_model if pname == self.active_llm_provider else ""
+            mname = model_name or env_fast or spec.llm.fast_model or env_default or spec.llm.default_model
+        else:
+            env_override = self.settings.active_llm_model if pname == self.active_llm_provider else ""
+            mname = model_name or env_override or spec.llm.default_model
+        if not mname:
+            raise ValueError(f"No LLM model configured for provider '{pname}'.")
+        return pname, mname
+
+    def get_fast_llm_client(
+        self,
+        provider_name: Optional[str] = None,
+        model_name: Optional[str] = None,
+    ) -> BaseLLMClient:
+        """Fast/small model tier (doc 10 §5.3a): used first for Hinglish query rewrite only."""
+        pname, mname = self.resolve_llm_model(
+            provider_name=provider_name, model_name=model_name, fast=True
+        )
+        return self.get_llm_client(provider_name=pname, model_name=mname)
+
     # ------------------------------------------------------------------
     # 3. Embedder Factory
     # ------------------------------------------------------------------

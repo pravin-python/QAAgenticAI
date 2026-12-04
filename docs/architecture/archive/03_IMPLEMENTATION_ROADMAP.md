@@ -75,7 +75,7 @@ This roadmap sequences the full Tri-Store + 10-Agent architecture into clean, in
 
 ## Phase 1.6 — Framework Detection, Framework Packs & Framework Wiring
 
-**Goal:** Make the graph and the knowledge base understand the framework a repository is built on. Design: [04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md) and, for Magento 2, [05_MAGENTO2_WIRING_EXTRACTOR.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/05_MAGENTO2_WIRING_EXTRACTOR.md).
+**Goal:** Make the graph and the knowledge base understand the framework a repository is built on. Design: [04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/archive/04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md) and, for Magento 2, [05_MAGENTO2_WIRING_EXTRACTOR.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/archive/05_MAGENTO2_WIRING_EXTRACTOR.md).
 
 **Status:** built and covered by the automated suite (186 tests on a throwaway PostgreSQL 17, offline providers, counted 2026-12-04): tasks 1 to 6, dedicated skills for all 10 ADK agents (`src/skill_loader.py` + `src/skill/`), and the `customizations/` wiki pages. No framework pack ships in the repository; packs are built on demand with `qa_kb.py framework-research`. The live path was run once for Magento 2.4 (real model, real official pages): 109 pages stored, 15 of 20 proposed rules and all 11 articles verified, the rest quarantined by the verifier; see the run notes in doc 04, section 12.
 

@@ -10,6 +10,7 @@ ProviderKind = Literal["openai_compatible", "google_gemini"]
 
 class LLMConfig(BaseModel):
     default_model: Optional[str] = None
+    fast_model: Optional[str] = None
     models: List[str] = Field(default_factory=list)
     temperature: float = 0.1
     max_tokens: int = 4096

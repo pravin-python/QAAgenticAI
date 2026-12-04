@@ -308,12 +308,92 @@ CREATE TABLE IF NOT EXISTS test_runs (
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_test_runs_proj ON test_runs (project_id, created_at DESC);
+
+-- 16. Project Business Glossary (Phase 5F, doc 10 §2): human-approved domain terms -> code/DB/REQ targets
+CREATE TABLE IF NOT EXISTS business_glossary (
+    project_id            TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    term                  TEXT NOT NULL,
+    aliases               TEXT[] NOT NULL DEFAULT '{}',
+    maps_to               JSONB NOT NULL DEFAULT '[]'::jsonb,
+    false_friends         TEXT[] NOT NULL DEFAULT '{}',
+    note                  TEXT,
+    status                TEXT NOT NULL DEFAULT 'proposed' CHECK (status IN ('proposed','approved','rejected','broken')),
+    approved_by           TEXT,
+    validated_snapshot_id BIGINT,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (project_id, term)
+);
+CREATE INDEX IF NOT EXISTS idx_glossary_status ON business_glossary (project_id, status);
+
+-- 17. Exact-Match Snapshot-Pinned Answer Cache (Phase 5F, doc 10 §4; off by default, grounded-only)
+CREATE TABLE IF NOT EXISTS query_cache (
+    cache_key             TEXT PRIMARY KEY,
+    project_id            TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    snapshot_id           BIGINT NOT NULL,
+    normalised_question   TEXT NOT NULL,
+    key_components        JSONB NOT NULL DEFAULT '{}'::jsonb,
+    answer                TEXT NOT NULL,
+    verdict               TEXT NOT NULL CHECK (verdict = 'grounded'),
+    citations             JSONB NOT NULL DEFAULT '[]'::jsonb,
+    metadata              JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_query_cache_proj ON query_cache (project_id, snapshot_id);
+
+-- 18. Span Timing & Repeat-Rate Telemetry (Phase 5F, doc 10 §4.5 & §6.3; hashed question only)
+CREATE TABLE IF NOT EXISTS query_telemetry (
+    telemetry_id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    project_id            TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    snapshot_id           BIGINT,
+    question_sha256       TEXT NOT NULL,
+    agent_mode            TEXT,
+    provider              TEXT,
+    model_id              TEXT,
+    verdict               TEXT,
+    cache_hit             BOOLEAN NOT NULL DEFAULT FALSE,
+    rewrite_ms            DOUBLE PRECISION,
+    search_ms             DOUBLE PRECISION,
+    rerank_ms             DOUBLE PRECISION,
+    generation_ms         DOUBLE PRECISION,
+    verification_ms       DOUBLE PRECISION,
+    total_ms              DOUBLE PRECISION,
+    prompt_tokens_est     INT,
+    completion_tokens_est INT,
+    turn_no               INT,
+    session_id            TEXT,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_query_telemetry_proj ON query_telemetry (project_id, snapshot_id, created_at DESC);
+
+-- 19. Minimal Durable Multi-Turn Chat Log (Phase 5F, doc 10 §6.3; independent of ADK internals)
+CREATE TABLE IF NOT EXISTS chat_turn_log (
+    turn_id               BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    session_id            TEXT NOT NULL,
+    project_id            TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    turn_no               INT NOT NULL,
+    question              TEXT NOT NULL,
+    answer                TEXT NOT NULL,
+    verdict               TEXT NOT NULL,
+    citations             JSONB NOT NULL DEFAULT '[]'::jsonb,
+    prompt_tokens_est     INT NOT NULL DEFAULT 0,
+    tool_results_cleared  BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_chat_turn_log_sess ON chat_turn_log (session_id, turn_no);
 """
 
 # Brings a database created by an earlier version up to date. Safe to run on every init.
 MIGRATIONS_SQL = """
 DO $$
 BEGIN
+    IF to_regclass('snapshots') IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'snapshots' AND column_name = 'expired_at'
+    ) THEN
+        ALTER TABLE snapshots ADD COLUMN expired_at TIMESTAMPTZ;
+        ALTER TABLE snapshots ADD COLUMN purge_after TIMESTAMPTZ;
+    END IF;
     IF to_regclass('kg_edges') IS NOT NULL AND NOT EXISTS (
         SELECT 1 FROM information_schema.columns
         WHERE table_schema = current_schema() AND table_name = 'kg_edges' AND column_name = 'scope'

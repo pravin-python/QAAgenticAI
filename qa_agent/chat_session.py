@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from qa_agent.agent import (
     MAX_GROUNDING_RETRIES,
@@ -15,6 +17,8 @@ from qa_agent.team.orchestrator import (
     classify_query_complexity,
 )
 from src.config import get_settings
+from src.db.connection import get_connection
+from src.providers.registry import get_provider_registry
 from src.retrieval.citation_verifier import verify_answer_citations
 from src.retrieval.evidence import clear_ledger, start_ledger, summarize_ledger
 from src.retrieval.grounding import (
@@ -26,6 +30,7 @@ from src.retrieval.grounding import (
     build_retry_prompt,
     decide_grounding,
 )
+from src.retrieval.query_cache import estimate_tokens, record_query_telemetry
 from src.retrieval.support_check import support_retry_prompt
 
 
@@ -77,6 +82,128 @@ class KnowledgeChatSession:
         self._session_service = None
         self._session_created = False
 
+    async def _get_live_session(self) -> Any:
+        """Return the mutable in-memory session object (avoiding deepcopy on InMemorySessionService)."""
+        if self._session_service is None or not self._session_created:
+            return None
+        sessions_map = getattr(self._session_service, "sessions", None)
+        if isinstance(sessions_map, dict):
+            live = sessions_map.get(self.app_name, {}).get(self.user_id, {}).get(self.session_id)
+            if live is not None:
+                return live
+        return await self._session_service.get_session(
+            app_name=self.app_name,
+            user_id=self.user_id,
+            session_id=self.session_id,
+        )
+
+    async def estimate_session_tokens_async(self) -> int:
+        """Estimate prompt tokens currently held in the active ADK session history (Doc 10 §6.3)."""
+        if self._session_service is None or not self._session_created:
+            return 0
+        try:
+            sess = await self._get_live_session()
+            if not sess or not getattr(sess, "events", None):
+                return 0
+            total_chars = 0
+            for ev in sess.events:
+                content = getattr(ev, "content", None)
+                if not content or not getattr(content, "parts", None):
+                    continue
+                for part in content.parts:
+                    if getattr(part, "text", None):
+                        total_chars += len(part.text)
+                    fn_resp = getattr(part, "function_response", None)
+                    if fn_resp is not None:
+                        resp_data = getattr(fn_resp, "response", None)
+                        total_chars += len(json.dumps(resp_data, default=str))
+            return max(0, total_chars // 4)
+        except Exception:
+            return 0
+
+    async def clear_old_tool_results_async(self, token_trigger: Optional[int] = None) -> Tuple[int, int, int]:
+        """
+        Doc 10 §6.3 Step 1: Tool-result clearing before any summarisation.
+        Drops verbose old `search`/`read_source`/`graph` tool payloads from earlier turns
+        while keeping all user questions and final answers intact (never puts evidence spans
+        inside a summary; future turns re-retrieve fresh evidence into a fresh ledger).
+        Returns `(cleared_parts_count, tokens_before, tokens_after)`.
+        """
+        settings = get_settings()
+        trigger = token_trigger if token_trigger is not None else settings.session_clear_tools_tokens
+        before = await self.estimate_session_tokens_async()
+        if before <= trigger or self._session_service is None or not self._session_created:
+            return 0, before, before
+
+        cleared = 0
+        try:
+            sess = await self._get_live_session()
+            if not sess or not getattr(sess, "events", None):
+                return 0, before, before
+            # Preserve the most recent 2 events untouched; clear older tool responses
+            cutoff = max(0, len(sess.events) - 2)
+            for ev in sess.events[:cutoff]:
+                content = getattr(ev, "content", None)
+                if not content or not getattr(content, "parts", None):
+                    continue
+                for part in content.parts:
+                    fn_resp = getattr(part, "function_response", None)
+                    if fn_resp is not None:
+                        resp_data = getattr(fn_resp, "response", None)
+                        if isinstance(resp_data, dict) and resp_data.get("_tool_result_cleared"):
+                            continue
+                        fn_resp.response = {
+                            "_tool_result_cleared": True,
+                            "note": "Earlier tool output cleared to reduce prompt tokens; re-run tool if evidence is needed.",
+                        }
+                        cleared += 1
+        except Exception:
+            return cleared, before, before
+
+        after = await self.estimate_session_tokens_async()
+        return cleared, before, after
+
+    def _log_chat_turn(
+        self,
+        turn_no: int,
+        question: str,
+        answer: str,
+        verdict: str,
+        citations: List[str],
+        prompt_tokens_est: int,
+        tool_results_cleared: bool,
+    ) -> None:
+        """Persist minimal turn log in PostgreSQL independent of ADK internals (Doc 10 §6.3)."""
+        settings = get_settings()
+        if not settings.enable_chat_turn_log or not self.project_id:
+            return
+        try:
+            with get_connection(settings.database_url) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO chat_turn_log (
+                            session_id, project_id, turn_no, question, answer,
+                            verdict, citations, prompt_tokens_est, tool_results_cleared
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)
+                        """,
+                        (
+                            self.session_id,
+                            self.project_id,
+                            turn_no,
+                            question,
+                            answer,
+                            verdict,
+                            json.dumps(citations),
+                            int(prompt_tokens_est),
+                            bool(tool_results_cleared),
+                        ),
+                    )
+                conn.commit()
+        except Exception:
+            pass
+
     def _build_agents(self, resolved_mode: str):
         if resolved_mode == "teach":
             from qa_agent.team.teacher import build_teacher_agent
@@ -126,6 +253,7 @@ class KnowledgeChatSession:
                 f"Unsupported mode '{requested_mode}'. Choose auto, single, team, or teach."
             )
 
+        t_start = time.perf_counter()
         settings = get_settings()
         if self._session_service is None:
             self._session_service = InMemorySessionService()
@@ -136,6 +264,9 @@ class KnowledgeChatSession:
                 session_id=self.session_id,
             )
             self._session_created = True
+
+        cleared_count, _tok_before, session_tokens_after = await self.clear_old_tool_results_async()
+        turn_no = len(self.history) + 1
 
         agent, retry_agent = self._build_agents(resolved_mode)
         runner = Runner(
@@ -243,9 +374,14 @@ class KnowledgeChatSession:
                     rejected_draft = final_answer
                     final_answer = abstention_answer(reason, citation_check, ledger)
 
+            total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+            prompt_tokens_est = session_tokens_after + estimate_tokens(prompt_text)
+            completion_tokens_est = estimate_tokens(final_answer)
+
             result = {
                 "session_id": self.session_id,
                 "project_id": self.project_id,
+                "turn_no": turn_no,
                 "question": question,
                 "answer": final_answer,
                 "agent_mode": resolved_mode,
@@ -263,15 +399,52 @@ class KnowledgeChatSession:
                 "searched": list(ledger.searches),
                 "support": support_report,
                 "rejected_draft": rejected_draft,
+                "prompt_tokens_est": prompt_tokens_est,
+                "tool_results_cleared": cleared_count,
+                "timing_ms": {"total_ms": total_ms},
             }
             self.history.append(
                 {
+                    "turn_no": turn_no,
                     "question": question,
                     "answer": final_answer,
                     "verdict": verdict,
                     "valid_citations": citation_check.valid_citations,
                     "agent_mode": resolved_mode,
+                    "prompt_tokens_est": prompt_tokens_est,
                 }
+            )
+            self._log_chat_turn(
+                turn_no=turn_no,
+                question=question,
+                answer=final_answer,
+                verdict=verdict,
+                citations=citation_check.valid_citations,
+                prompt_tokens_est=prompt_tokens_est,
+                tool_results_cleared=cleared_count > 0,
+            )
+            try:
+                reg = get_provider_registry()
+                prov, mod = reg.resolve_llm_model(
+                    provider_name=self.provider_name, model_name=self.model_name, fast=False
+                )
+            except Exception:
+                prov = self.provider_name or "default"
+                mod = self.model_name or "default"
+            record_query_telemetry(
+                project_id=self.project_id,
+                question=question,
+                agent_mode=resolved_mode,
+                provider=prov,
+                model_id=mod,
+                verdict=verdict,
+                cache_hit=False,
+                total_ms=total_ms,
+                prompt_tokens_est=prompt_tokens_est,
+                completion_tokens_est=completion_tokens_est,
+                turn_no=turn_no,
+                session_id=self.session_id,
+                settings=settings,
             )
             return result
         finally:

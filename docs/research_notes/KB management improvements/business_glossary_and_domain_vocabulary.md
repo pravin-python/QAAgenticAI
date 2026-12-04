@@ -2,6 +2,8 @@
 
 Evidence tags: `official` = vendor/project documentation, `paper` = arXiv / peer-reviewed / conference, `vendor-blog` = company engineering blog or marketing, `community` = individual practitioner blog. Research date: 2026-12-04. About 30 tool calls; several PDFs could not be parsed, so some numbers come from abstract pages or HTML versions only (flagged below).
 
+> **Correction added by the coordinator, 2026-12-04:** the Q1 conclusion below ("no primary source") is **wrong**. The researcher did not have access to the project's earlier notes. The figure appears in `docs/research_notes/Agent knowledge base improvements/requirements_traceability_and_spec_workflows.md` (lines 43-45), citing arXiv 2511.02434: weighted F1 **0.06 for direct RAG (LiSSA)** versus **0.86 for ExArch**, which uses LLM-extracted component names, on **documentation-to-code traceability** (a different task from question answering). The same paper reports that naming divergence cut precision from 0.81 to 0.49 on one project. Read Q1 as "not found by web search"; the paper itself was not read in this research round.
+
 ## Q1. Does the "F1 about 0.06 -> about 0.86 from adding a glossary to a legacy-codebase retrieval system" claim exist in a primary source? What was measured?
 
 ### Takeaway

@@ -7,7 +7,7 @@ GraphQL resolvers, and the plugin/event/route resolution that follows from them.
 Layout, templates, RequireJS and Knockout are handled in magento_frontend.py.
 
 Rules come from Adobe's documentation and the magento/magento2 source (see
-docs/architecture/05_MAGENTO2_WIRING_EXTRACTOR.md). Everything here is static: it reports what
+docs/architecture/archive/05_MAGENTO2_WIRING_EXTRACTOR.md). Everything here is static: it reports what
 files declare, tags convention-based links as INFERRED, and never claims the effective runtime
 configuration. No LLM is used.
 """

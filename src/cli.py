@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 import typer
 from dotenv import load_dotenv
@@ -199,6 +199,11 @@ def cmd_ask(
         help="Override LLM provider dynamically (nvidia | gemini | openai | ollama)",
     ),
     model: Optional[str] = typer.Option(None, "--model", help="Override LLM model name"),
+    cache: Optional[bool] = typer.Option(
+        None,
+        "--cache/--no-cache",
+        help="Opt-in exact-match re-verified answer cache (default: ENABLE_QUERY_CACHE from .env, off by default)",
+    ),
 ) -> None:
     """Ask the Google ADK agent (single or parallel multi-agent team) over the project's Knowledge Base."""
     from qa_agent.agent import ask_agent
@@ -210,6 +215,7 @@ def cmd_ask(
         provider_name=provider,
         model_name=model,
         mode=mode,
+        use_cache=cache,
     )
     title = (
         f"Grounded Answer [{result.get('agent_mode', mode)}]"
@@ -223,12 +229,14 @@ def cmd_ask(
         "verdict": result["verdict"],
         "verdict_reason": result["verdict_reason"],
         "verification_mode": result["verification_mode"],
+        "cache_hit": result.get("cache_hit", False),
         "attempts": result["attempts"],
         "tool_calls": result["tool_calls"],
         "searched": result["searched"],
         "evidence": result["evidence"],
         "valid_citations": result["valid_citations"],
         "invalid_citations": result["invalid_citations"],
+        "timing_ms": result.get("timing_ms"),
     }
     console.print(Panel(JSON.from_data(meta), title="Verification & Tool Trace"))
 
@@ -335,7 +343,7 @@ def cmd_eval(
 
 
 # ----------------------------------------------------------------------
-# Framework knowledge (Framework Knowledge Agent, see docs/architecture/04)
+# Framework knowledge (Framework Knowledge Agent, see docs/architecture/archive/04)
 # ----------------------------------------------------------------------
 @app.command("framework-detect")
 def cmd_framework_detect(
@@ -1004,6 +1012,161 @@ def cmd_chat(
             console.print("[dim]Verified Citations:[/dim] " + ", ".join(f"[cyan]{c}[/cyan]" for c in cites))
         if res.get("invalid_citations"):
             console.print("[red]Rejected Citations:[/red] " + str(res["invalid_citations"]))
+
+
+@app.command("glossary-propose")
+def cmd_glossary_propose(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    limit: int = typer.Option(20, "--limit", "-n", help="Max candidate entries to propose"),
+) -> None:
+    """Propose candidate business glossary terms from BRD & code symbols (status='proposed', never active until human-approved)."""
+    from src.ingestion.glossary import propose_glossary_entries
+
+    init_database(get_settings().database_url)
+    out = propose_glossary_entries(project_id=project, limit=limit)
+    console.print(Panel(JSON.from_data(out), title=f"Glossary Proposals: {project}"))
+
+
+@app.command("glossary-add")
+def cmd_glossary_add(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    term: str = typer.Option(..., "--term", "-t", help="Client/domain term (e.g. 'COD Wallet')"),
+    maps_to: List[str] = typer.Option(
+        ..., "--maps-to", "-m", help="Target in kind:value form (symbol:..., path:..., table:..., req:...); repeatable"
+    ),
+    alias: List[str] = typer.Option([], "--alias", "-a", help="Alias / Hinglish spelling (repeatable)"),
+    false_friend: List[str] = typer.Option([], "--false-friend", help="Unrelated lookalike symbol (repeatable)"),
+    note: str = typer.Option("", "--note", help="Short explanation or disambiguation note"),
+    approve_by: Optional[str] = typer.Option(
+        None, "--approve-by", help="Optionally approve immediately as this person (human-only)"
+    ),
+) -> None:
+    """Add a human-authored business glossary entry, validated immediately against the active snapshot."""
+    from src.ingestion.glossary import add_glossary_entry, parse_maps_to_specs
+
+    init_database(get_settings().database_url)
+    try:
+        parsed_targets = parse_maps_to_specs(maps_to)
+        out = add_glossary_entry(
+            project_id=project,
+            term=term,
+            maps_to=parsed_targets,
+            aliases=alias,
+            false_friends=false_friend,
+            note=note,
+            approved_by=approve_by,
+        )
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+    console.print(Panel(JSON.from_data(out), title=f"Glossary Entry ({out['status']}): {out['term']}"))
+
+
+@app.command("glossary-approve")
+def cmd_glossary_approve(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    term: str = typer.Argument(..., help="Glossary term to approve or reject"),
+    by: str = typer.Option(..., "--by", help="Name of the person approving/rejecting"),
+    reject: bool = typer.Option(False, "--reject", help="Reject instead of approve"),
+) -> None:
+    """Human-only approval (or rejection) of a business glossary entry after active-snapshot validation."""
+    from src.ingestion.glossary import approve_glossary_entry
+
+    init_database(get_settings().database_url)
+    try:
+        out = approve_glossary_entry(project_id=project, term=term, approved_by=by, reject=reject)
+    except (KeyError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+    console.print(Panel(JSON.from_data(out), title=f"Glossary {out['status']}: {out['term']}"))
+
+
+@app.command("glossary-check")
+def cmd_glossary_check(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+) -> None:
+    """Re-validate all approved glossary entries against the active snapshot; mark unresolved entries 'broken'."""
+    from src.ingestion.glossary import check_glossary
+
+    init_database(get_settings().database_url)
+    out = check_glossary(project_id=project)
+    console.print(Panel(JSON.from_data(out), title=f"Glossary Check: {project}"))
+
+
+@app.command("glossary-sync")
+def cmd_glossary_sync(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+) -> None:
+    """Regenerate data/wiki/<project>/glossary.md from approved PostgreSQL business_glossary rows."""
+    from src.ingestion.glossary import sync_glossary_wiki
+
+    init_database(get_settings().database_url)
+    out = sync_glossary_wiki(project_id=project)
+    console.print(Panel(JSON.from_data(out), title=f"Glossary Wiki Synced: {project}"))
+
+
+@app.command("glossary-list")
+def cmd_glossary_list(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    status: Optional[str] = typer.Option(None, "--status", help="proposed | approved | rejected | broken"),
+) -> None:
+    """List business glossary entries for a project."""
+    from src.ingestion.glossary import list_glossary_entries
+
+    init_database(get_settings().database_url)
+    rows = list_glossary_entries(project_id=project, status=status)
+    console.print(Panel(JSON.from_data({"count": len(rows), "entries": rows}), title=f"Glossary: {project}"))
+
+
+@app.command("reconcile")
+def cmd_reconcile(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    repair: bool = typer.Option(
+        False, "--repair", help="Rebuild derived state into a NEW atomic snapshot when drift is detected"
+    ),
+    skip_embeddings: bool = typer.Option(False, "--skip-embeddings", help="Skip embeddings during --repair"),
+) -> None:
+    """Deterministic KB Reconciler (Doc 10 §3): report-only by default; Pass B --repair builds a new snapshot."""
+    from src.ingestion.reconciler import reconcile_project
+
+    init_database(get_settings().database_url)
+    try:
+        out = reconcile_project(project_id=project, repair=repair, skip_embeddings=skip_embeddings)
+    except KeyError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+    console.print(Panel(JSON.from_data(out), title=f"Reconcile [{out.get('status')}]: {project}"))
+
+
+@app.command("gc")
+def cmd_gc(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    action: str = typer.Option("expire", "--action", "-a", help="expire | purge (separate capped runs)"),
+    retention_days: int = typer.Option(14, "--retention-days", help="Retention grace period before purge"),
+    max_share: float = typer.Option(0.20, "--max-share", help="Refuse if candidate share exceeds this fraction (default 0.20)"),
+) -> None:
+    """Capped Garbage Collection (Doc 10 §3 Pass C): expire retired snapshots first, purge only after retention."""
+    from src.ingestion.reconciler import run_gc
+
+    init_database(get_settings().database_url)
+    try:
+        out = run_gc(project_id=project, action=action, retention_days=retention_days, max_share=max_share)
+    except (KeyError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+    console.print(Panel(JSON.from_data(out), title=f"GC ({action}): {project}"))
+
+
+@app.command("telemetry")
+def cmd_telemetry(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+) -> None:
+    """Show exact repeat rate, span timing breakdown, and session token stats (Doc 10 §4.5 & §6.3)."""
+    from src.retrieval.query_cache import summarize_telemetry
+
+    init_database(get_settings().database_url)
+    out = summarize_telemetry(project_id=project)
+    console.print(Panel(JSON.from_data(out), title=f"Query Telemetry: {project}"))
 
 
 def main() -> None:

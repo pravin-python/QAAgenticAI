@@ -137,6 +137,7 @@ def kb_env(pg_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("ACTIVE_RERANK_PROVIDER", "noop")
     monkeypatch.setenv("ENABLE_HINGLISH_REWRITE", "false")
     monkeypatch.setenv("ENABLE_WIKI_LLM_COMPILE", "false")
+    monkeypatch.setenv("AUTO_FRAMEWORK_RESEARCH", "false")
     monkeypatch.setenv("NVIDIA_API_KEY", "")
     monkeypatch.setenv("OPENAI_API_KEY", "")
     monkeypatch.setenv("GEMINI_API_KEY", "")

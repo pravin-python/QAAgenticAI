@@ -40,7 +40,7 @@ class Topic:
     key_questions: List[str]
 
 
-# One researcher per topic, all in a single parallel batch (see docs/architecture/04).
+# One researcher per topic, all in a single parallel batch (see docs/architecture/archive/04).
 TOPICS: List[Topic] = [
     Topic("architecture", "Architecture, request lifecycle, areas/scopes, module anatomy", ["architecture/"], [
         "What is the folder and module structure of a project or module in this framework?",

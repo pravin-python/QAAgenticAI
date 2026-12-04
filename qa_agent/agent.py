@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -27,6 +29,12 @@ from src.retrieval.grounding import (
     decide_grounding,
 )
 from src.retrieval.tools import graph, list_projects, query_facts, read_source, search
+from src.retrieval.query_cache import (
+    estimate_tokens,
+    lookup_verified_cache,
+    record_query_telemetry,
+    store_grounded_answer,
+)
 from src.retrieval.support_check import check_support, default_span_reader, embedding_similarity, llm_judge, support_retry_prompt
 from src.skill_loader import load_skill
 
@@ -85,6 +93,8 @@ async def ask_agent_async(
     model_name: Optional[str] = None,
     session_id: str = "cli-session",
     mode: str = "single",
+    use_cache: Optional[bool] = None,
+    _is_shadow: bool = False,
 ) -> Dict[str, Any]:
     """
     Run a single grounded Q&A turn via Google ADK Runner and run programmatic citation verification.
@@ -98,12 +108,48 @@ async def ask_agent_async(
     from google.adk.sessions import InMemorySessionService
     from google.genai import types
 
+    t_start = time.perf_counter()
     settings = get_settings()
     resolved_mode = mode.strip().lower()
     if resolved_mode == "auto":
         resolved_mode = classify_query_complexity(question)
     if resolved_mode not in {"single", "team", "teach"}:
         raise ValueError(f"Unsupported agent mode '{mode}'. Choose single, team, teach, or auto.")
+
+    registry = get_provider_registry()
+    try:
+        resolved_provider, resolved_model = registry.resolve_llm_model(
+            provider_name=provider_name, model_name=model_name, fast=False
+        )
+    except Exception:
+        resolved_provider = provider_name or settings.active_llm_provider or "default"
+        resolved_model = model_name or settings.active_llm_model or "default"
+
+    cache_enabled = settings.enable_query_cache if use_cache is None else bool(use_cache)
+    if cache_enabled and project_id and not _is_shadow:
+        cached = lookup_verified_cache(
+            project_id=project_id,
+            question=question,
+            agent_mode=resolved_mode,
+            provider=resolved_provider,
+            model_id=resolved_model,
+            settings=settings,
+        )
+        if cached is not None:
+            total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+            record_query_telemetry(
+                project_id=project_id,
+                question=question,
+                agent_mode=resolved_mode,
+                provider=resolved_provider,
+                model_id=resolved_model,
+                verdict="grounded",
+                cache_hit=True,
+                total_ms=total_ms,
+                session_id=session_id,
+                settings=settings,
+            )
+            return cached
 
     if resolved_mode == "teach":
         from qa_agent.team.teacher import build_teacher_agent
@@ -197,7 +243,10 @@ async def ask_agent_async(
             return verify_answer_citations(answer, repo_dir=repo_dir), "bounds_only"
 
         prompt_text = f"[project_id: {project_id}]\n{question}" if project_id else question
+        t_gen = time.perf_counter()
         final_answer = await _run_turn(prompt_text, runner)
+        t_ver = time.perf_counter()
+        generation_ms = round((t_ver - t_gen) * 1000.0, 2)
         citation_check, verification_mode = _verify(final_answer)
         verdict, reason = decide_grounding(final_answer, citation_check, tool_calls_used)
 
@@ -223,6 +272,7 @@ async def ask_agent_async(
                 if verdict != GROUNDED or not support_report["passed"]:
                     verdict, reason = NEEDS_RETRY, "unsupported_claims"
 
+        verification_ms = round((time.perf_counter() - t_ver) * 1000.0, 2)
         rejected_draft: Optional[str] = None
         if verdict == NEEDS_RETRY:
             verdict = REJECTED
@@ -230,7 +280,8 @@ async def ask_agent_async(
                 rejected_draft = final_answer
                 final_answer = abstention_answer(reason, citation_check, ledger)
 
-        return {
+        total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+        out: Dict[str, Any] = {
             "answer": final_answer,
             "agent_mode": resolved_mode,
             "agents_invoked": agents_invoked,
@@ -238,6 +289,7 @@ async def ask_agent_async(
             "verdict": verdict,
             "verdict_reason": reason,
             "verification_mode": verification_mode,
+            "cache_hit": False,
             "attempts": attempts,
             "tool_calls": tool_calls_used,
             "citations_valid": citation_check.passed,
@@ -247,7 +299,84 @@ async def ask_agent_async(
             "searched": list(ledger.searches),
             "support": support_report,
             "rejected_draft": rejected_draft,
+            "timing_ms": {
+                "generation_ms": generation_ms,
+                "verification_ms": verification_ms,
+                "total_ms": total_ms,
+            },
         }
+        if project_id and not _is_shadow:
+            if cache_enabled and verdict == GROUNDED:
+                store_grounded_answer(
+                    project_id=project_id,
+                    question=question,
+                    agent_mode=resolved_mode,
+                    provider=resolved_provider,
+                    model_id=resolved_model,
+                    result=out,
+                    settings=settings,
+                )
+            record_query_telemetry(
+                project_id=project_id,
+                question=question,
+                agent_mode=resolved_mode,
+                provider=resolved_provider,
+                model_id=resolved_model,
+                verdict=verdict,
+                cache_hit=False,
+                generation_ms=generation_ms,
+                verification_ms=verification_ms,
+                total_ms=total_ms,
+                prompt_tokens_est=estimate_tokens(prompt_text),
+                completion_tokens_est=estimate_tokens(final_answer),
+                session_id=session_id,
+                settings=settings,
+            )
+            # Doc 10 §5.4: Opt-in shadow mode for fast_model on single mode (never returned to user)
+            if settings.enable_fast_model_shadow and resolved_mode == "single" and not model_name:
+                try:
+                    _, fast_model = registry.resolve_llm_model(provider_name=resolved_provider, fast=True)
+                    if fast_model != resolved_model:
+                        shadow_res = await ask_agent_async(
+                            question=question,
+                            project_id=project_id,
+                            provider_name=resolved_provider,
+                            model_name=fast_model,
+                            session_id=f"shadow-{session_id}",
+                            mode="single",
+                            use_cache=False,
+                            _is_shadow=True,
+                        )
+                        from src.db.connection import get_connection
+
+                        with get_connection(settings.database_url) as conn:
+                            with conn.cursor() as cur:
+                                cur.execute(
+                                    """
+                                    INSERT INTO events (project_id, event_type, subject_key, payload)
+                                    VALUES (%s, 'fast_model_shadow', %s, %s::jsonb)
+                                    """,
+                                    (
+                                        project_id,
+                                        resolved_provider,
+                                        json.dumps(
+                                            {
+                                                "default_model": resolved_model,
+                                                "fast_model": fast_model,
+                                                "default_verdict": out["verdict"],
+                                                "fast_verdict": shadow_res.get("verdict"),
+                                                "default_citations": len(out.get("valid_citations") or []),
+                                                "fast_citations": len(shadow_res.get("valid_citations") or []),
+                                                "default_ms": total_ms,
+                                                "fast_ms": (shadow_res.get("timing_ms") or {}).get("total_ms"),
+                                            }
+                                        ),
+                                    ),
+                                )
+                            conn.commit()
+                except Exception:
+                    pass
+        return out
     finally:
         clear_ledger()
         # Allow async HTTP/SSL transports (litellm/httpx) to drain cleanly on Windows ProactorEventLoop
@@ -274,6 +403,7 @@ def ask_agent(
     provider_name: Optional[str] = None,
     model_name: Optional[str] = None,
     mode: str = "single",
+    use_cache: Optional[bool] = None,
 ) -> Dict[str, Any]:
     return asyncio.run(
         ask_agent_async(
@@ -282,6 +412,7 @@ def ask_agent(
             provider_name=provider_name,
             model_name=model_name,
             mode=mode,
+            use_cache=use_cache,
         )
     )
 

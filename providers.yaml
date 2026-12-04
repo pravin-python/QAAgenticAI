@@ -14,6 +14,7 @@ providers:
     api_key_env: NVIDIA_API_KEY
     llm:
       default_model: meta/llama-3.3-70b-instruct
+      fast_model: meta/llama-3.1-8b-instruct
       models:
         - nvidia/nemotron-3.5-super-vl-120b-a12b
         - meta/llama-3.3-70b-instruct
@@ -36,6 +37,7 @@ providers:
     api_key_env: GEMINI_API_KEY
     llm:
       default_model: gemini-2.5-flash
+      fast_model: gemini-2.5-flash-lite
       models:
         - gemini-2.5-flash
         - gemini-2.5-pro
@@ -53,6 +55,7 @@ providers:
     api_key_env: OPENAI_API_KEY
     llm:
       default_model: gpt-4.1-mini
+      fast_model: gpt-4.1-nano
       models:
         - gpt-4.1-mini
         - gpt-4.1
@@ -72,6 +75,7 @@ providers:
     api_key_optional: true
     llm:
       default_model: qwen2.5-coder:14b
+      fast_model: llama3.1:8b
       models:
         - qwen2.5-coder:14b
         - llama3.1:8b

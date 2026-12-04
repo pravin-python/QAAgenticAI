@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -10,6 +11,7 @@ import numpy as np
 
 from src.config import AppSettings, get_settings
 from src.db.connection import PostgresCapabilities, detect_capabilities, get_connection
+from src.ingestion.glossary import expand_query_with_glossary
 from src.providers.registry import ProviderRegistry, get_provider_registry
 from src.retrieval.evidence import code_citation, doc_citation, get_ledger
 
@@ -40,11 +42,17 @@ def maybe_rewrite_hinglish_query(
     settings: AppSettings,
     registry: ProviderRegistry,
 ) -> Optional[str]:
-    """Rewrite Hinglish/code-switched queries into plain English while keeping code identifiers verbatim."""
+    """Rewrite Hinglish/code-switched queries into plain English while keeping code identifiers verbatim.
+    Uses `fast_model` when configured (doc 10 §5.3a: rewrite output is never cited; original query always runs).
+    """
     if not settings.enable_hinglish_rewrite or not _looks_hinglish(query):
         return None
     try:
-        llm = registry.get_llm_client()
+        llm = (
+            registry.get_fast_llm_client()
+            if hasattr(registry, "get_fast_llm_client")
+            else registry.get_llm_client()
+        )
         rewritten = llm.complete(
             prompt=(
                 "Restate the following user query in concise plain English for technical search. "
@@ -566,12 +574,34 @@ def _hybrid_search_core(
         snapshot_id = int(proj["active_snapshot_id"])
         active_model_id = proj.get("active_embed_model")
 
+        t_total_start = time.perf_counter()
         ledger = get_ledger()
         if ledger is not None:
             ledger.note_search(query)
 
+        t_rw = time.perf_counter()
         rewritten = maybe_rewrite_hinglish_query(query, settings, registry)
+        rewrite_ms = round((time.perf_counter() - t_rw) * 1000.0, 2)
         queries = [query] + ([rewritten] if rewritten else [])
+
+        # Doc 10 §2.4: Project Business Glossary expansion (lexical & symbol branches ONLY;
+        # original query still runs on every branch; vector branch keeps original wording).
+        glossary_info: Dict[str, Any] = {
+            "identifiers": [],
+            "matched_entries": [],
+            "broken_count": 0,
+            "glossary_version": "v0",
+        }
+        if getattr(settings, "enable_glossary_expansion", False):
+            glossary_info = expand_query_with_glossary(
+                conn,
+                project_id,
+                query,
+                rewritten_query=rewritten,
+                max_identifiers=getattr(settings, "glossary_max_identifiers", 8),
+            )
+        glossary_ids: List[str] = glossary_info["identifiers"]
+
         hyde_snippet = maybe_generate_hyde_snippet(rewritten or query, registry) if use_hyde else None
 
         rrf_scores: Dict[str, float] = defaultdict(float)
@@ -580,10 +610,18 @@ def _hybrid_search_core(
         engines: Dict[str, str] = {"lexical": "none", "vector": "off", "reranker": "none"}
         if hyde_snippet:
             engines["hyde"] = "active"
+        if glossary_ids:
+            engines["glossary"] = "expanded"
         degraded: List[str] = []
+        if glossary_info.get("broken_count", 0) > 0:
+            degraded.append(f"glossary_broken:{glossary_info['broken_count']}")
 
-        # Lexical & Symbol branches
-        for q_idx, qtext in enumerate(queries):
+        t_search = time.perf_counter()
+        # Lexical & Symbol branches (original/rewritten queries + optional glossary-expanded identifiers)
+        lex_sym_queries = list(queries)
+        if glossary_ids:
+            lex_sym_queries.append(" ".join(glossary_ids))
+        for q_idx, qtext in enumerate(lex_sym_queries):
             lex_hits, lex_engine = _lexical_search(
                 conn, caps, project_id, snapshot_id, qtext, unit_types, limit=40, source_ids=source_ids
             )
@@ -628,6 +666,7 @@ def _hybrid_search_core(
                 logger.warning("Vector branch failed for project %s: %s", project_id, exc)
         else:
             degraded.append("vector_branch_off:no_embedding_model")
+        search_ms = round((time.perf_counter() - t_search) * 1000.0, 2)
 
         if engines["lexical"] == "fts_or":
             degraded.append("lexical_fallback:builtin_fts_ranking")
@@ -662,6 +701,7 @@ def _hybrid_search_core(
         ordered_units = [by_id[uid] for uid in fused_ids if uid in by_id]
 
         # Cross-Encoder Reranking over top candidates
+        t_rerank = time.perf_counter()
         reranker = registry.get_reranker()
         rerank_query = rewritten or query
         rerank_used = f"{reranker.provider_name}:{reranker.model_name}"
@@ -680,6 +720,7 @@ def _hybrid_search_core(
             degraded.append(f"rerank_failed:{type(exc).__name__}")
             logger.warning("Reranker failed, using RRF order: %s", exc)
             ranked_pairs = [(u, rrf_scores[u["unit_id"]]) for u in ordered_units[:rerank_pool]]
+        rerank_ms = round((time.perf_counter() - t_rerank) * 1000.0, 2)
         engines["reranker"] = rerank_used
         final_pairs = _select_with_wiki_cap(ranked_pairs, top_k, cap_wiki)
 
@@ -759,6 +800,7 @@ def _hybrid_search_core(
                 }
             )
 
+        total_ms = round((time.perf_counter() - t_total_start) * 1000.0, 2)
         out: Dict[str, Any] = {
             "project_id": project_id,
             "snapshot_id": snapshot_id,
@@ -766,9 +808,18 @@ def _hybrid_search_core(
             "reranker": rerank_used,
             "engines": engines,
             "degraded": degraded,
+            "glossary_version": glossary_info.get("glossary_version", "v0"),
+            "timing_ms": {
+                "rewrite_ms": rewrite_ms,
+                "search_ms": search_ms,
+                "rerank_ms": rerank_ms,
+                "total_ms": total_ms,
+            },
             "citation_rule": "Copy a result's `citation` string verbatim inside [ ]. Only results with citable=true are evidence.",
             "results": results,
         }
+        if glossary_info.get("matched_entries"):
+            out["glossary_matches"] = glossary_info["matched_entries"]
         if expand_graph:
             out["graph_context"] = _one_hop_graph_context(conn, project_id, snapshot_id, results)
         return out

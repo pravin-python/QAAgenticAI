@@ -75,6 +75,7 @@ class AppSettings(BaseSettings):
 
     # Optional model overrides
     active_llm_model: Optional[str] = Field(default=None, alias="ACTIVE_LLM_MODEL")
+    active_fast_llm_model: Optional[str] = Field(default=None, alias="ACTIVE_FAST_LLM_MODEL")
     active_embed_model: Optional[str] = Field(default=None, alias="ACTIVE_EMBED_MODEL")
     active_rerank_model: Optional[str] = Field(default=None, alias="ACTIVE_RERANK_MODEL")
 
@@ -84,6 +85,16 @@ class AppSettings(BaseSettings):
 
     # Feature toggles
     enable_hinglish_rewrite: bool = Field(default=True, alias="ENABLE_HINGLISH_REWRITE")
+    enable_glossary_expansion: bool = Field(default=True, alias="ENABLE_GLOSSARY_EXPANSION")
+    auto_glossary_propose: bool = Field(default=True, alias="AUTO_GLOSSARY_PROPOSE")
+    glossary_max_identifiers: int = Field(default=8, alias="GLOSSARY_MAX_IDENTIFIERS")
+    # Exact-match re-verified answer cache (doc 10 §4): OFF by default
+    enable_query_cache: bool = Field(default=False, alias="ENABLE_QUERY_CACHE")
+    # Shadow-mode paired comparison for fast_model on single mode (doc 10 §5.4): OFF by default
+    enable_fast_model_shadow: bool = Field(default=False, alias="ENABLE_FAST_MODEL_SHADOW")
+    # Multi-turn session tool-result clearing threshold (doc 10 §6.3)
+    session_clear_tools_tokens: int = Field(default=32000, alias="SESSION_CLEAR_TOOLS_TOKENS")
+    enable_chat_turn_log: bool = Field(default=True, alias="ENABLE_CHAT_TURN_LOG")
     enable_context_prefixes: bool = Field(default=False, alias="ENABLE_CONTEXT_PREFIXES")
     enable_wiki_llm_compile: bool = Field(default=True, alias="ENABLE_WIKI_LLM_COMPILE")
     # Automatically trigger Google ADK parallel framework research during ingest-repo / ingest-project

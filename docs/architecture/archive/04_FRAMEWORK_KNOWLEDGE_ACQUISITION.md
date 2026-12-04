@@ -2,7 +2,7 @@
 
 > **Status:** Built in `src/frameworks/` and `qa_agent/framework_team/` (18 detected frameworks including Shopify & Shopware 6, Magento 2.4 live run: 109 pages, 15/20 rules verified; see section 12; multi-framework wiring extractors + e-commerce QA playbooks in `src/frameworks/playbooks.py` built in Phase 4). Phase 5 adds multi-framework golden eval suites (`>=95%`), SQL area composite indexing + `area_ambiguity` enforcement, and live client pilots.
 > **Why it exists:** A repository only makes sense against its framework. Whether a customization is "proper", where wiring lives, and which files matter are all defined by the framework, not by the project's own code. This flow identifies the framework of an ingested repository, gathers that framework's official knowledge with parallel research agents, verifies it, and stores it as a reusable **framework pack** that project analysis and agents can cite.
-> **Worked example:** Magento 2 — see [05_MAGENTO2_WIRING_EXTRACTOR.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/05_MAGENTO2_WIRING_EXTRACTOR.md).
+> **Worked example:** Magento 2 — see [05_MAGENTO2_WIRING_EXTRACTOR.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/archive/05_MAGENTO2_WIRING_EXTRACTOR.md).
 
 ---
 

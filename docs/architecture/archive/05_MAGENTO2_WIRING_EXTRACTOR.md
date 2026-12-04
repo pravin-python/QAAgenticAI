@@ -1,7 +1,7 @@
 # QAAgenticAI — Magento 2 Framework Wiring: Problem, Research & Extractor Design
 
 > **Status:** Built and tested (see the implementation status below). The design was backed by research on 2026-12-03. Facts come from reading Adobe's developer documentation, the `magento/magento2` source (`2.4-develop`), the Graphify `v8` source and the listed tools' own pages; nothing was executed. Items marked **unverified** were not confirmed from a primary source.
-> **Parent flow:** [04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md). This document is the Magento 2 instance of that flow's `wiring_spec` and framework extractor.
+> **Parent flow:** [04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md](file:///e:/Django_project/internal/QAAgenticAI/docs/architecture/archive/04_FRAMEWORK_KNOWLEDGE_ACQUISITION.md). This document is the Magento 2 instance of that flow's `wiring_spec` and framework extractor.
 
 ---
 

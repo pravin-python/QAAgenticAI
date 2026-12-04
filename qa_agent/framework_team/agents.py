@@ -148,10 +148,10 @@ def build_framework_research_pipeline(
     writer_model_name: Optional[str] = None,
     model_override: Any = None,
     topics: Optional[List[str]] = None,
-    max_parallel_researchers: int = 5,
+    max_parallel_researchers: int = 0,
 ) -> SequentialAgent:
     """
-    Coordinator topology from docs/architecture/04: parallel researchers (optionally wave-batched
+    Coordinator topology from docs/architecture/archive/04: parallel researchers (optionally wave-batched
     by `max_parallel_researchers` to avoid provider 429 rate-limit bursts), then report writer,
     then pack synthesizer.
     """

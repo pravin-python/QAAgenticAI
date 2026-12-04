@@ -4,14 +4,14 @@
 > This document records, for each one: **what research says, what we decided, how the flow works in this codebase, how it can fail, and how we will know it worked.**
 > It is the design and evidence companion of **Phase 5F** in [03_IMPLEMENTATION_ROADMAP.md](03_IMPLEMENTATION_ROADMAP.md). Where earlier documents (00, 02, 03, 08, 09, README) state numbers or behaviours that this document corrects, the correction is listed in section 9.
 >
-> **Status: design only. No code in this document exists yet** unless it is explicitly marked *Built*. Dated 2026-12-04.
+> **Status (2026-12-04): Sections 2–6 are BUILT & TESTED** (`src/ingestion/glossary.py`, `src/ingestion/reconciler.py`, `src/retrieval/query_cache.py`, `providers.yaml` `fast_model`, `qa_agent/chat_session.py` tool-result clearing & `chat_turn_log`, verified by `tests/test_phase5f_kb_improvements.py`). **Section 7 (Golden dataset + GitHub Actions CI gate) is intentionally skipped/deferred per user direction.**
 >
 > **Research notes (sources, with `official` / `paper` / `vendor-blog` / `community` tags and listed gaps):**
-> [glossary](../research_notes/KB%20management%20improvements/business_glossary_and_domain_vocabulary.md) ·
-> [reconciliation](../research_notes/KB%20management%20improvements/index_reconciliation_and_garbage_collection.md) ·
-> [routing and caching](../research_notes/KB%20management%20improvements/model_routing_and_caching.md) ·
-> [compaction](../research_notes/KB%20management%20improvements/session_compaction_and_checkpointing.md) ·
-> [golden set and CI gate](../research_notes/KB%20management%20improvements/golden_dataset_and_ci_gate.md)
+> [glossary](../../research_notes/KB%20management%20improvements/business_glossary_and_domain_vocabulary.md) ·
+> [reconciliation](../../research_notes/KB%20management%20improvements/index_reconciliation_and_garbage_collection.md) ·
+> [routing and caching](../../research_notes/KB%20management%20improvements/model_routing_and_caching.md) ·
+> [compaction](../../research_notes/KB%20management%20improvements/session_compaction_and_checkpointing.md) ·
+> [golden set and CI gate](../../research_notes/KB%20management%20improvements/golden_dataset_and_ci_gate.md)
 
 ---
 
@@ -20,7 +20,7 @@
 | # | Change | Decision | Why, in one line | Order |
 |---|---|---|---|---|
 | 6 | Golden dataset + CI regression gate | **Build first** | Every other change needs a baseline to be judged against; today there is no CI at all (`.github/` does not exist). | 1 |
-| 1 | Business glossary | **Build, human-authored** | Real gains are reported for curated term lookup, but the headline claim is unverified (section 2.1). Entries must be checked against the code. | 2 |
+| 1 | Business glossary | **Build, human-authored** | Real gains are reported for curated term lookup, but the headline F1 0.06 to 0.86 comes from a different task (traceability, section 2.1). Entries must be checked against the code. | 2 |
 | 2 | Reconciliation / GC | **Build, report-only first** | Drift is real (missed webhooks, force-push), but the cleanup must never delete in the same run that detects. | 3 |
 | 4a | Embedding cache | **Already built** (`get_cached_embeddings`) | Keyed by content hash; nothing to add. | — |
 | 4b | Retrieval-result cache | **Build later, behind a flag, after measuring** | Pinned to snapshot ids, so it cannot go stale. Benefit depends on where latency really is (unmeasured here). | 4 |
@@ -37,7 +37,7 @@
 
 ### 2.1 What the research says (and what it does not)
 
-- **The claim "adding a glossary raised F1 from 0.06 to 0.86" is unverified (*apramanit*).** About six searches found no paper, vendor page or blog containing it. A baseline of 0.06 suggests a broken baseline, a different task, or a glossary built from the test answers. **We do not use that number anywhere as a target or a promise.**
+- **The claim "adding a glossary raised F1 from 0.06 to 0.86" exists, but it measures a different task, so it is not a prediction for us.** It traces to arXiv 2511.02434 (found in our own earlier research notes, `requirements_traceability_and_spec_workflows.md`; the web search for this document missed it). There, **0.06 is the weighted F1 of direct RAG (LiSSA)** and **0.86 is ExArch**, which uses **LLM-extracted component names** from the documentation (0.85 with GPT-4o mini). The task is **documentation-to-code traceability** (which code files implement a documented component), not question answering with citations. The same paper reports failure modes: components not named in the documentation are missed, and **naming divergence for one concept cut precision from 0.81 to 0.49 on one project**. The earlier research note also records that direct retrieval collapses on large projects (best recall at top-40 of 0.027 and 0.061) because one sentence can map to hundreds of files. **We therefore do not use 0.86 as a target or a promise.**
 - Verified effects are smaller and mostly not on code:
   - curated synonym queries: 67% correct vs 11% for plain queries, **35 questions** (`paper`, shop-floor terminology);
   - jargon lookup before retrieval: about 35% better than plain RAG, **58 questions**, one grader (`paper`);
@@ -447,7 +447,7 @@ flowchart LR
 | `query_cache` keyed by `(project_id, snapshot_id, agent_mode, query_hash)` (00, 02, 03, 08) | Misses framework-pack snapshot, glossary version, model, prompt, settings | Key in section 4.3; exact match; re-verify on hit; off by default |
 | "`<50 ms`" and "50–70% lower LLM cost" for cached answers (03, 08) | Unmeasured projections | Removed as targets; measure first (4.5) |
 | "~40–50% lower latency and token cost" for `fast_model` routing (08) | Unmeasured; research shows saving depends on the model-pair gap | Rewrite first; answer routing in shadow mode (section 5) |
-| "Massive recall and precision lift" from the glossary (08) | No verified source; headline 0.06→0.86 claim has no primary source | Hedged; measured on our own golden set (2.7) |
+| "Massive recall and precision lift" from the glossary (08) | No verified effect on code Q&A; the 0.06→0.86 figure is from a different task (documentation-to-code traceability, arXiv 2511.02434, LLM-extracted component names) | Hedged; measured on our own golden set (2.7) |
 | `reconcile --fix` "expires orphan rows (`valid_until = NOW()`)" (02, 03, 09) | Detect and delete in one run; no cap; row-level on vector tables unverified | Report-only default, repair into a new snapshot, expire then purge later with a cap (section 3) |
 | `ask_loop.py` multi-turn loop listed under "already built" (03) | True, but it runs on `InMemorySessionService`: no durable sessions, no compaction | Section 6.2 and 6.3 |
 | Glossary populated by LLM (implied in 08) | A wrong entry hurts retrieval | Human approval; validation against the snapshot (2.2) |
@@ -456,7 +456,7 @@ flowchart LR
 
 ## 10. What research could not settle (carried forward honestly)
 
-- The origin and meaning of "F1 0.06 → 0.86". No primary source found.
+- Whether the "F1 0.06 → 0.86" result (arXiv 2511.02434, traceability task) transfers to question answering over code. It was measured on a different task with LLM-extracted component names, not a human-approved glossary.
 - Any measurement of a **human-curated glossary mapped to code** for code Q&A.
 - False-positive rates of caches on **grounded** RAG; where time goes in a BM25 + pgvector + reranker + verifier stack.
 - Routing results on **citation-verified** RAG; production router drift.

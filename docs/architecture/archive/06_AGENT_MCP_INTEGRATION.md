@@ -4,8 +4,8 @@ Two directions, kept separate:
 
 | Direction | What | Where |
 |---|---|---|
-| **Our knowledge base as an MCP server** (for Claude Code and other clients) | Read-only tools: `list_projects`, `search`, `read_source`, `graph`, `query_facts`, `framework_pack_status` | Code: [mcp_servers/knowledge_mcp/server.py](../../mcp_servers/knowledge_mcp/server.py). Registered for Claude Code in [.mcp.json](../../.mcp.json). Plugin: [.claude-plugin/plugin.json](../../.claude-plugin/plugin.json) |
-| **External MCP servers used by our ADK agents** | Any MCP server you want an agent to call (docs, issue tracker, filesystem) | Config: [agent_mcp.yaml](../../agent_mcp.yaml). Code: [src/mcp_config.py](../../src/mcp_config.py) |
+| **Our knowledge base as an MCP server** (for Claude Code and other clients) | Read-only tools: `list_projects`, `search`, `read_source`, `graph`, `query_facts`, `framework_pack_status` | Code: [mcp_servers/knowledge_mcp/server.py](../../../mcp_servers/knowledge_mcp/server.py). Registered for Claude Code in [.mcp.json](../../../.mcp.json). Plugin: [.claude-plugin/plugin.json](../../../.claude-plugin/plugin.json) |
+| **External MCP servers used by our ADK agents** | Any MCP server you want an agent to call (docs, issue tracker, filesystem) | Config: [agent_mcp.yaml](../../../agent_mcp.yaml). Code: [src/mcp_config.py](../../../src/mcp_config.py) |
 
 The rest of this page is about the second row.
 

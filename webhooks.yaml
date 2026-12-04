@@ -1,4 +1,4 @@
-# Repositories served by `qa_kb.py serve-webhook` (see src/webhook/app.py and docs/architecture/07_PHASE2_PHASE3_INTEGRATIONS.md).
+# Repositories served by `qa_kb.py serve-webhook` (see src/webhook/app.py and docs/architecture/archive/07_PHASE2_PHASE3_INTEGRATIONS.md).
 # Nothing is processed until WEBHOOK_SECRET is set in .env and a repository is listed here.
 #
 # GitHub: Settings -> Webhooks -> payload URL  https://<host>/webhook/github , content type application/json,

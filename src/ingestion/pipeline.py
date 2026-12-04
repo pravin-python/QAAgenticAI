@@ -330,6 +330,19 @@ def ingest_repository(
                 replaced_source_type="github_repo",
             )
             stats["lifecycle"] = record_publish(conn, project_id, "repo", stats)
+            try:
+                from src.ingestion.glossary import check_glossary, propose_glossary_entries
+
+                stats["glossary_check"] = check_glossary(
+                    project_id, conn=conn, snapshot_id=snapshot_id, settings=settings
+                )
+                if getattr(settings, "auto_glossary_propose", True):
+                    stats["glossary_proposals"] = propose_glossary_entries(
+                        project_id, conn=conn, snapshot_id=snapshot_id, settings=settings
+                    )
+                conn.commit()
+            except Exception as exc:
+                stats["glossary_check"] = {"error": f"{type(exc).__name__}: {exc}"}
             fw_research = _auto_framework_research(
                 analysis.frameworks,
                 mirror.repo_dir,
@@ -522,6 +535,19 @@ def ingest_brd(
                 replaced_source_type="brd",
             )
             stats["lifecycle"] = record_publish(conn, project_id, "brd", stats)
+            try:
+                from src.ingestion.glossary import check_glossary, propose_glossary_entries
+
+                stats["glossary_check"] = check_glossary(
+                    project_id, conn=conn, snapshot_id=snapshot_id, settings=settings
+                )
+                if getattr(settings, "auto_glossary_propose", True):
+                    stats["glossary_proposals"] = propose_glossary_entries(
+                        project_id, conn=conn, snapshot_id=snapshot_id, settings=settings
+                    )
+                conn.commit()
+            except Exception as exc:
+                stats["glossary_check"] = {"error": f"{type(exc).__name__}: {exc}"}
 
             sources, facts, req_count, mod_count = _fetch_project_overview_inputs(conn, project_id, snapshot_id)
             compiler.append_log(
@@ -755,6 +781,19 @@ def ingest_project(
             }
             repo_db.publish_snapshot(conn, project_id, snapshot_id, model_id, wiki_commit, stats)
             stats["lifecycle"] = record_publish(conn, project_id, "project", stats)
+            try:
+                from src.ingestion.glossary import check_glossary, propose_glossary_entries
+
+                stats["glossary_check"] = check_glossary(
+                    project_id, conn=conn, snapshot_id=snapshot_id, settings=settings
+                )
+                if getattr(settings, "auto_glossary_propose", True):
+                    stats["glossary_proposals"] = propose_glossary_entries(
+                        project_id, conn=conn, snapshot_id=snapshot_id, settings=settings
+                    )
+                conn.commit()
+            except Exception as exc:
+                stats["glossary_check"] = {"error": f"{type(exc).__name__}: {exc}"}
             fw_research = _auto_framework_research(
                 analysis.frameworks,
                 mirror.repo_dir,
