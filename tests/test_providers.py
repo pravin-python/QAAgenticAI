@@ -17,8 +17,13 @@ from src.providers.models import LLMConfig, ProviderSpec
 from src.providers.registry import ProviderRegistry
 
 
-def test_default_provider_is_nvidia():
-    registry = ProviderRegistry()
+def test_default_provider_is_nvidia(monkeypatch):
+    """The defaults come from providers.yaml, not from the developer's own `.env` (which may select another provider)."""
+    from src.config import AppSettings
+
+    for var in ("ACTIVE_LLM_PROVIDER", "ACTIVE_EMBED_PROVIDER", "ACTIVE_RERANK_PROVIDER"):
+        monkeypatch.delenv(var, raising=False)
+    registry = ProviderRegistry(settings=AppSettings(_env_file=None))
     assert registry.active_llm_provider == "nvidia"
     assert registry.active_embed_provider == "nvidia"
     assert registry.active_rerank_provider == "nvidia"

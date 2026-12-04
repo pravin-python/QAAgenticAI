@@ -363,6 +363,9 @@ def ingest_repository(
     wiki_dir = settings.wiki_dir / project_id
 
     mirror = sync_git_repository(repo_source, mirror_dir, branch=branch)
+    repo_source = mirror.remote_uri  # from here on only the URL WITHOUT credentials: it is stored, hashed, logged and printed
+    if mirror.checkout_warnings:
+        logger.warning("%d file(s) could not be written into the mirror's working tree (%s ...); they stay in the git objects", len(mirror.checkout_warnings), mirror.checkout_warnings[0])
     source_id = f"src_repo_{hashlib.sha256(f'{project_id}:{repo_source}'.encode()).hexdigest()[:12]}"
 
     with repo_db.connect() as conn:
@@ -546,6 +549,7 @@ def ingest_repository(
                 "new_embeddings": new_embs,
                 "cached_embeddings": cache_hits,
                 "embedding_skipped": embed_skips,
+                "mirror_warnings": mirror.checkout_warnings[:20],
                 "indexed_text_truncated": count_capped_units(all_units),
                 "frameworks": framework_dicts,
                 "wiring_findings": wiring_findings_count,
@@ -915,6 +919,9 @@ def ingest_project(
 
     # Step 1: Sequential raw store lock
     mirror = sync_git_repository(repo_source, mirror_dir, branch=branch)
+    repo_source = mirror.remote_uri  # from here on only the URL WITHOUT credentials: it is stored, hashed, logged and printed
+    if mirror.checkout_warnings:
+        logger.warning("%d file(s) could not be written into the mirror's working tree (%s ...); they stay in the git objects", len(mirror.checkout_warnings), mirror.checkout_warnings[0])
     repo_source_id = f"src_repo_{hashlib.sha256(f'{project_id}:{repo_source}'.encode()).hexdigest()[:12]}"
     brd_source_id = f"src_brd_{hashlib.sha256(f'{project_id}:{brd_file.name}:{version_label}'.encode()).hexdigest()[:12]}"
 
@@ -1145,6 +1152,7 @@ def ingest_project(
                 "new_embeddings": new_embs,
                 "cached_embeddings": cache_hits,
                 "embedding_skipped": embed_skips,
+                "mirror_warnings": mirror.checkout_warnings[:20],
                 "indexed_text_truncated": count_capped_units(all_units),
                 "wiki_commit": wiki_commit,
                 "run": run.report(),

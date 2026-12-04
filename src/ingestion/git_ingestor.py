@@ -7,7 +7,7 @@ import re
 import shutil
 import stat
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -29,22 +29,117 @@ class RepoMirrorResult:
     repo_dir: Path
     commit_sha: str
     branch: str
-    remote_uri: str
+    remote_uri: str  # always without credentials
     tree_sha256: str
+    # files git could not write into the working tree on this OS (path too long, invalid name); they stay in the git objects
+    checkout_warnings: List[str] = field(default_factory=list)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# URLs that carry credentials (https://x-access-token:<token>@github.com/org/repo.git)
+# ----------------------------------------------------------------------------------------------------------------------
+_CRED_RE = re.compile(r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.\-]*://)(?P<userinfo>[^/@\s]+)@")
+
+
+def redact_url(text: str) -> str:
+    """Hide the credentials of every URL in `text`: a clone URL with a token, or a git error message that quotes it.
+    `https://x-access-token:ghp_abc@github.com/o/r.git` -> `https://x-access-token:***@github.com/o/r.git`."""
+
+    def _mask(m: "re.Match[str]") -> str:
+        user = m.group("userinfo")
+        name = user.split(":", 1)[0] if ":" in user else ""  # keep a user name, never the secret (a bare token is all secret)
+        return f"{m.group('scheme')}{name + ':' if name else ''}***@"
+
+    return _CRED_RE.sub(_mask, text or "")
+
+
+def has_credentials(url: str) -> bool:
+    return bool(_CRED_RE.search(url or ""))
+
+
+def strip_credentials(url: str) -> str:
+    """`url` without any user info at all: what is safe to leave in `.git/config` (a masked `***` password would be sent to the
+    server as a real, wrong password and turn an anonymous read of a public repository into a 401)."""
+    return _CRED_RE.sub(lambda m: m.group("scheme"), url or "")
+
+
+def _github_token() -> Optional[str]:
+    token = os.environ.get("GITHUB_TOKEN")
+    if not token:
+        try:
+            from src.config import get_settings
+
+            token = get_settings().github_token
+        except Exception:
+            token = None
+    token = (token or "").strip()
+    return token or None
+
+
+def authenticated_url(repo_source: str, token: Optional[str] = None) -> str:
+    """`repo_source` with a token in it, when it has none and is a https github.com URL and a token is configured
+    (GITHUB_TOKEN in the environment or `.env`). Otherwise `repo_source` unchanged."""
+    if has_credentials(repo_source):
+        return repo_source
+    tok = token if token is not None else _github_token()
+    if tok and re.match(r"^https://(www\.)?github\.com/", repo_source or ""):
+        return repo_source.replace("https://", f"https://x-access-token:{tok}@", 1)
+    return repo_source
 
 
 def _run_git(args: List[str], cwd: Optional[Path] = None) -> str:
+    # core.longpaths: Windows refuses paths over 260 characters unless git is told to use the long-path API (a Magento tree with
+    # vendor/ has many). GIT_TERMINAL_PROMPT=0: a pipeline must fail with a message, never wait for a password on a terminal.
     proc = subprocess.run(
-        ["git", *args],
+        ["git", "-c", "core.longpaths=true", *args],
         cwd=str(cwd) if cwd else None,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
+        # the command line and git's own message both quote the URL: never let a token reach a log, a traceback or the database
+        raise RuntimeError(redact_url(f"git {' '.join(args)} failed: {proc.stderr.strip()}"))
     return proc.stdout.strip()
+
+
+_CHECKOUT_ERROR_RE = re.compile(r"error: (unable to create file|invalid path|cannot create|unable to checkout)[^\n]*", re.IGNORECASE)
+
+
+def _checkout_warnings(stderr_text: str) -> List[str]:
+    return [m.group(0).strip()[:600] for m in _CHECKOUT_ERROR_RE.finditer(stderr_text or "")]
+
+
+def _clone(url: str, branch: Optional[str], target_dir: Path) -> List[str]:
+    """`git clone --depth 50`. If the clone itself succeeded but git could not write some files into the working tree (the
+    classic Windows case), keep the clone, retry the checkout once, and return what could still not be written."""
+    cmd = ["clone", "--depth", "50"]
+    if branch:
+        cmd.extend(["--branch", branch])
+    cmd.extend([url, str(target_dir)])
+    try:
+        _run_git(cmd)
+        return []
+    except RuntimeError as exc:
+        cloned = (target_dir / ".git").exists()
+        problems = _checkout_warnings(str(exc))
+        if not (cloned and problems):
+            raise
+    # the objects are all there; only the working tree is incomplete
+    try:
+        _run_git(["checkout", "-f", "HEAD"], cwd=target_dir)
+        return []
+    except RuntimeError as exc:
+        return _checkout_warnings(str(exc)) or problems
+
+
+def _set_origin(target_dir: Path, url: str) -> None:
+    try:
+        _run_git(["remote", "set-url", "origin", url], cwd=target_dir)
+    except RuntimeError:
+        pass
 
 
 def sync_git_repository(
@@ -55,10 +150,16 @@ def sync_git_repository(
     """
     Clone or update a GitHub URL or local Git directory into immutable storage
     (data/raw/<project_id>/git_mirror/) and return the pinned commit SHA.
+
+    Credentials: a URL may carry a token (`https://x-access-token:<token>@github.com/o/r.git`), and a plain github.com URL
+    falls back to GITHUB_TOKEN when it cannot be read anonymously. The token is used only for the git command: it is removed
+    from the mirror's `origin` afterwards, never returned in `remote_uri`, and redacted in every error message.
     """
     target_dir.parent.mkdir(parents=True, exist_ok=True)
     source_path = Path(repo_source)
     is_local_dir = source_path.exists() and source_path.is_dir()
+    safe_source = redact_url(repo_source)
+    warnings: List[str] = []
 
     if is_local_dir and not (source_path / ".git").exists():
         # Plain local folder (not yet a git repo): mirror cleanly and init local git commit for deterministic @commit provenance
@@ -75,32 +176,59 @@ def sync_git_repository(
         _run_git(["add", "."], cwd=target_dir)
         _run_git(["commit", "-m", "Initial immutable snapshot"], cwd=target_dir)
     else:
-        if (target_dir / ".git").exists():
-            _run_git(["fetch", "--all", "--prune"], cwd=target_dir)
-            if branch:
-                _run_git(["checkout", branch], cwd=target_dir)
-                _run_git(["pull", "--ff-only", "origin", branch], cwd=target_dir)
-            else:
-                _run_git(["pull", "--ff-only"], cwd=target_dir)
-        else:
-            if target_dir.exists():
-                _rmtree_force(target_dir)
-            cmd = ["clone", "--depth", "50"]
-            if branch:
-                cmd.extend(["--branch", branch])
-            cmd.extend([repo_source, str(target_dir)])
-            _run_git(cmd)
+        # candidate URLs, in order: as given, then (a plain github.com URL only) with the configured token
+        candidates = [repo_source]
+        auth = authenticated_url(repo_source)
+        if auth != repo_source:
+            candidates.append(auth)
+
+        def _update(url: str) -> None:
+            carries_secret = has_credentials(url)
+            if carries_secret:
+                _set_origin(target_dir, url)  # present only while git runs
+            try:
+                _run_git(["fetch", "--all", "--prune"], cwd=target_dir)
+                if branch:
+                    _run_git(["checkout", branch], cwd=target_dir)
+                    _run_git(["pull", "--ff-only", "origin", branch], cwd=target_dir)
+                else:
+                    _run_git(["pull", "--ff-only"], cwd=target_dir)
+            finally:
+                if carries_secret:
+                    _set_origin(target_dir, strip_credentials(url))
+
+        last_error: Optional[Exception] = None
+        for url in candidates:
+            fresh_clone = not (target_dir / ".git").exists()
+            try:
+                if fresh_clone:
+                    if target_dir.exists():
+                        _rmtree_force(target_dir)
+                    warnings = _clone(url, branch, target_dir)
+                    if has_credentials(url):
+                        _set_origin(target_dir, strip_credentials(url))  # the token never stays in .git/config
+                else:
+                    _update(url)
+                last_error = None
+                break
+            except RuntimeError as exc:
+                last_error = exc
+                if fresh_clone and target_dir.exists():
+                    _rmtree_force(target_dir)  # a failed first attempt must not look like a mirror to the next one
+        if last_error is not None:
+            raise last_error
 
     commit_sha = _run_git(["rev-parse", "HEAD"], cwd=target_dir)
     active_branch = branch or _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=target_dir)
-    tree_sha256 = hashlib.sha256(f"{repo_source}:{commit_sha}".encode("utf-8")).hexdigest()
+    tree_sha256 = hashlib.sha256(f"{safe_source}:{commit_sha}".encode("utf-8")).hexdigest()
 
     return RepoMirrorResult(
         repo_dir=target_dir,
         commit_sha=commit_sha,
         branch=active_branch,
-        remote_uri=repo_source,
+        remote_uri=safe_source,
         tree_sha256=tree_sha256,
+        checkout_warnings=warnings,
     )
 
 

@@ -64,7 +64,9 @@ def cmd_ingest_repo(
     ),
 ) -> None:
     """Clone/update a GitHub repo, build AST code graph, compile wiki, embed chunks, and publish snapshot."""
-    console.print(f"[bold cyan]Ingesting repository[/bold cyan] `{repo}` into project `{project}`...")
+    from src.ingestion.git_ingestor import redact_url
+
+    console.print(f"[bold cyan]Ingesting repository[/bold cyan] `{redact_url(repo)}` into project `{project}`...")
     stats = ingest_repository(
         project_id=project,
         repo_source=repo,
