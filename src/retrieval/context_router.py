@@ -153,3 +153,49 @@ def build_cag_tool_results(
         "citation_rule": "Copy a result's `citation` string verbatim inside [ ]. Only results with citable=true are evidence.",
         "results": results,
     }
+
+
+def should_use_cag(
+    project_id: str,
+    scope: str = "all",
+    source_ids: Optional[List[str]] = None,
+    settings: Optional[AppSettings] = None,
+) -> bool:
+    """
+    Tier decision (Phase 5A item 3, eval-gated, OFF unless ENABLE_CAG_TIER): preload a scope with CAG only when it is ONE
+    source (a single module / repo) and fits under CAG_TOKEN_THRESHOLD tokens. A scope with several sources (multi-repo)
+    always goes to hybrid search (with the CRAG loop when that is on). Any error means "no": retrieval keeps working.
+    """
+    settings = settings or get_settings()
+    if not getattr(settings, "enable_cag_tier", False):
+        return False
+    from src.retrieval.hybrid_search import _scope_unit_types
+
+    try:
+        unit_types = _scope_unit_types(scope)
+        with get_connection(settings.database_url) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT active_snapshot_id FROM projects WHERE project_id = %s", (project_id,))
+                proj = cur.fetchone()
+                if not proj or not proj["active_snapshot_id"]:
+                    return False
+                clauses = ["project_id = %s", "snapshot_id = %s", "valid_until IS NULL", "is_generated = FALSE"]
+                params: List[Any] = [project_id, int(proj["active_snapshot_id"])]
+                if unit_types:
+                    clauses.append("unit_type = ANY(%s)")
+                    params.append(unit_types)
+                if source_ids:
+                    clauses.append("source_id = ANY(%s)")
+                    params.append(source_ids)
+                cur.execute(
+                    f"SELECT COUNT(DISTINCT source_id) AS sources, COALESCE(SUM(LENGTH(content)), 0) AS chars "
+                    f"FROM knowledge_units WHERE {' AND '.join(clauses)}",
+                    params,
+                )
+                row = cur.fetchone() or {}
+        if int(row.get("sources") or 0) != 1:
+            return False
+        tokens = estimate_tokens_from_chars(int(row.get("chars") or 0))
+        return choose_retrieval_mode(tokens, cag_enabled=True, threshold=int(getattr(settings, "cag_token_threshold", DEFAULT_CAG_TOKEN_THRESHOLD))) == "cag"
+    except Exception:
+        return False

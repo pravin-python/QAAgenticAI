@@ -13,6 +13,32 @@ from src.db.schema import ensure_project_partitions
 logger = logging.getLogger(__name__)
 
 
+# `indexed_text` feeds a GIN `to_tsvector` index (or BM25). PostgreSQL refuses a tsvector above 1,048,575 bytes
+# ("string is too long for tsvector"), and that error aborts the whole ingest at INSERT. A single generated line can be
+# over a million characters (AWS SDK api-2.json.php), so the searchable copy is capped. 100,000 characters can never
+# exceed the limit (worst case about 7 bytes per two-character word). `content` is NOT capped and stays verbatim, and
+# citations are always checked against git or the PDF page, never against `indexed_text`.
+MAX_INDEXED_TEXT_CHARS = 100_000
+
+
+def cap_indexed_text(text: Optional[str], limit: int = MAX_INDEXED_TEXT_CHARS) -> Optional[str]:
+    """Return `text` unchanged when it fits, otherwise its first `limit` characters."""
+    if text is None or len(text) <= limit:
+        return text
+    return text[:limit]
+
+
+def _with_capped_index(unit: Dict[str, Any]) -> Dict[str, Any]:
+    """Copy of `unit` whose `indexed_text` is capped; a capped unit is flagged in its metadata (never silent)."""
+    text = unit.get("indexed_text")
+    if text is None or len(text) <= MAX_INDEXED_TEXT_CHARS:
+        return unit
+    meta = dict(unit.get("metadata") or {})
+    meta["indexed_text_truncated"] = True
+    meta["indexed_text_original_chars"] = len(text)
+    return {**unit, "indexed_text": cap_indexed_text(text), "metadata": meta}
+
+
 class KnowledgeRepository:
     """Transactional data access layer over PostgreSQL for QAAgenticAI Phase 1."""
 
@@ -131,24 +157,34 @@ class KnowledgeRepository:
 
             cur.execute(
                 """
-                UPDATE knowledge_units
+                UPDATE knowledge_units ku
                 SET snapshot_id = %s
-                WHERE project_id = %s
-                  AND snapshot_id = %s
-                  AND source_id = ANY(%s)
-                  AND valid_until IS NULL
+                WHERE ku.project_id = %s
+                  AND ku.snapshot_id = %s
+                  AND ku.source_id = ANY(%s)
+                  AND ku.valid_until IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM knowledge_units dup
+                      WHERE dup.project_id = ku.project_id
+                        AND dup.snapshot_id = %s
+                        AND dup.unit_id = ku.unit_id
+                  )
                 """,
-                (new_snapshot_id, project_id, prev_snapshot_id, keep_ids),
+                (new_snapshot_id, project_id, prev_snapshot_id, keep_ids, new_snapshot_id),
             )
             cur.execute(
                 """
-                UPDATE outline_nodes
+                UPDATE outline_nodes o
                 SET snapshot_id = %s
-                WHERE project_id = %s
-                  AND snapshot_id = %s
-                  AND source_id = ANY(%s)
+                WHERE o.project_id = %s
+                  AND o.snapshot_id = %s
+                  AND o.source_id = ANY(%s)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM outline_nodes dup
+                      WHERE dup.snapshot_id = %s AND dup.node_id = o.node_id
+                  )
                 """,
-                (new_snapshot_id, project_id, prev_snapshot_id, keep_ids),
+                (new_snapshot_id, project_id, prev_snapshot_id, keep_ids, new_snapshot_id),
             )
             cur.execute(
                 """
@@ -163,18 +199,25 @@ class KnowledgeRepository:
             )
             cur.execute(
                 """
-                UPDATE facts
+                UPDATE facts f
                 SET snapshot_id = %s
-                WHERE project_id = %s
-                  AND snapshot_id = %s
-                  AND valid_until IS NULL
-                  AND fact_type <> %s
+                WHERE f.project_id = %s
+                  AND f.snapshot_id = %s
+                  AND f.valid_until IS NULL
+                  AND f.fact_type <> %s
+                  AND NOT EXISTS (
+                      SELECT 1 FROM facts dup
+                      WHERE dup.project_id = f.project_id
+                        AND dup.snapshot_id = %s
+                        AND dup.fact_id = f.fact_id
+                  )
                 """,
                 (
                     new_snapshot_id,
                     project_id,
                     prev_snapshot_id,
                     "repo_fact" if replaced_source_type == "github_repo" else "brd_fact",
+                    new_snapshot_id,
                 ),
             )
             if replaced_source_type != "github_repo":
@@ -348,6 +391,22 @@ class KnowledgeRepository:
                 """,
                 (snapshot_id, active_embed_model, project_id),
             )
+            # Retire superseded rows of the previous snapshot inside this SAME atomic commit
+            # (prev_snapshot_id was archived to disk before the build started; untouched sources
+            # were already carried forward above, so only replaced rows remain on prev_snapshot_id).
+            if prev_snapshot_id and int(prev_snapshot_id) != int(snapshot_id):
+                cur.execute(
+                    "DELETE FROM knowledge_units WHERE project_id = %s AND snapshot_id = %s",
+                    (project_id, prev_snapshot_id),
+                )
+                cur.execute(
+                    "DELETE FROM outline_nodes WHERE project_id = %s AND snapshot_id = %s",
+                    (project_id, prev_snapshot_id),
+                )
+                cur.execute(
+                    "DELETE FROM facts WHERE project_id = %s AND snapshot_id = %s",
+                    (project_id, prev_snapshot_id),
+                )
         conn.commit()
 
     def mark_snapshot_failed(self, conn: psycopg.Connection, snapshot_id: int, error: str) -> None:
@@ -362,7 +421,7 @@ class KnowledgeRepository:
                 UPDATE snapshots
                 SET status = 'failed',
                     stats_json = jsonb_set(stats_json, '{error}', to_jsonb(%s::text))
-                WHERE snapshot_id = %s
+                WHERE snapshot_id = %s AND status <> 'published'
                 """,
                 (error[:1000], snapshot_id),
             )
@@ -426,6 +485,7 @@ class KnowledgeRepository:
     def insert_units(self, conn: psycopg.Connection, units: List[Dict[str, Any]]) -> None:
         if not units:
             return
+        units = [_with_capped_index(u) for u in units]
         with conn.cursor() as cur:
             cur.executemany(
                 """
@@ -444,12 +504,13 @@ class KnowledgeRepository:
                     %(printed_page_label)s, %(bbox_json)s::jsonb, %(parser_version)s, %(is_generated)s,
                     %(trust_tier)s, %(scope)s, %(metadata)s::jsonb
                 )
-                ON CONFLICT (project_id, unit_id) DO UPDATE SET
-                    snapshot_id = EXCLUDED.snapshot_id,
+                ON CONFLICT (project_id, snapshot_id, unit_id) DO UPDATE SET
                     content = EXCLUDED.content,
                     context_prefix = EXCLUDED.context_prefix,
                     indexed_text = EXCLUDED.indexed_text,
                     content_sha256 = EXCLUDED.content_sha256,
+                    trust_tier = EXCLUDED.trust_tier,
+                    metadata = EXCLUDED.metadata,
                     valid_until = NULL
                 """,
                 [
@@ -571,8 +632,7 @@ class KnowledgeRepository:
                     %(section_number)s, %(title)s, %(level)s, %(page_start)s, %(page_end)s,
                     %(printed_page_label)s, %(summary)s, %(is_generated)s
                 )
-                ON CONFLICT (node_id) DO UPDATE SET
-                    snapshot_id = EXCLUDED.snapshot_id,
+                ON CONFLICT (snapshot_id, node_id) DO UPDATE SET
                     title = EXCLUDED.title,
                     page_start = EXCLUDED.page_start,
                     page_end = EXCLUDED.page_end,
@@ -665,10 +725,64 @@ class KnowledgeRepository:
                     %(predicate)s, %(object_value)s::jsonb, %(evidence_unit_id)s, %(evidence_span)s,
                     %(confidence_tag)s, %(scope)s
                 )
-                ON CONFLICT (project_id, fact_id) DO UPDATE SET
-                    snapshot_id = EXCLUDED.snapshot_id,
+                ON CONFLICT (project_id, snapshot_id, fact_id) DO UPDATE SET
                     object_value = EXCLUDED.object_value
                 """,
                 [{**f, "object_value": json.dumps(f.get("object_value"))} for f in facts],
             )
         conn.commit()
+
+    def get_snapshot_units(
+        self,
+        conn: psycopg.Connection,
+        project_id: str,
+        snapshot_id: int,
+    ) -> List[Dict[str, Any]]:
+        """Fetch persisted knowledge_units for a staging/active snapshot (used when resuming after the units step)."""
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT unit_id, source_id, unit_type, symbol_or_path, heading_path,
+                       content, context_prefix, indexed_text, content_sha256,
+                       pdf_page_start, pdf_page_end, is_generated, trust_tier, metadata
+                FROM knowledge_units
+                WHERE project_id = %s AND snapshot_id = %s AND valid_until IS NULL
+                ORDER BY unit_id
+                """,
+                (project_id, snapshot_id),
+            )
+            return [dict(r) for r in cur.fetchall()]
+
+    def get_snapshot_brd_state(
+        self,
+        conn: psycopg.Connection,
+        project_id: str,
+        snapshot_id: int,
+        source_id: str,
+    ) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Fetch persisted source, outline_nodes, and requirements for a staged BRD snapshot on resume."""
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT * FROM sources WHERE project_id = %s AND source_id = %s",
+                (project_id, source_id),
+            )
+            src = cur.fetchone()
+            cur.execute(
+                """
+                SELECT * FROM outline_nodes
+                WHERE project_id = %s AND snapshot_id = %s AND source_id = %s
+                ORDER BY page_start, node_id
+                """,
+                (project_id, snapshot_id, source_id),
+            )
+            outline = [dict(r) for r in cur.fetchall()]
+            cur.execute(
+                """
+                SELECT * FROM requirements
+                WHERE project_id = %s AND snapshot_id = %s AND source_id = %s AND valid_until IS NULL
+                ORDER BY req_uid
+                """,
+                (project_id, snapshot_id, source_id),
+            )
+            reqs = [dict(r) for r in cur.fetchall()]
+        return (dict(src) if src else None), outline, reqs

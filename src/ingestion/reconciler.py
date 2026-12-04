@@ -337,6 +337,27 @@ def reconcile_project(
                 )
                 orphan_embeddings = int(cur.fetchone()["c"])
 
+                # Embedding coverage: active units that have no vector for the active model. Informational, never drift:
+                # filtered assets and provider-refused chunks legitimately stay lexical-only, but they must be visible.
+                units_without_embedding = 0
+                without_by_type: Dict[str, int] = {}
+                if proj.get("active_embed_model"):
+                    cur.execute(
+                        """
+                        SELECT ku.unit_type, COUNT(*) AS c
+                        FROM knowledge_units ku
+                        WHERE ku.project_id = %s AND ku.snapshot_id = %s AND ku.valid_until IS NULL
+                          AND NOT EXISTS (
+                              SELECT 1 FROM unit_embeddings ue
+                              WHERE ue.project_id = ku.project_id AND ue.unit_id = ku.unit_id AND ue.model_id = %s
+                          )
+                        GROUP BY ku.unit_type
+                        """,
+                        (project_id, active_snap, proj["active_embed_model"]),
+                    )
+                    without_by_type = {r["unit_type"]: int(r["c"]) for r in cur.fetchall()}
+                    units_without_embedding = sum(without_by_type.values())
+
                 # Non-active snapshots holding stale rows (skipping building/validating)
                 cur.execute(
                     """
@@ -412,6 +433,8 @@ def reconcile_project(
                     "kg_edges": kg_edge_count,
                     "total_embeddings": total_embeddings,
                     "orphan_embeddings": orphan_embeddings,
+                    "units_without_embedding": units_without_embedding,
+                    "units_without_embedding_by_type": without_by_type,
                     "retired_snapshot_units": stale_other_units,
                 },
                 "git": git_report,
@@ -426,7 +449,18 @@ def reconcile_project(
             if not repair or classification == "in-sync":
                 return report
 
-            # Pass B: Repair into a NEW atomic snapshot (only if no building/validating snapshot exists)
+            # Pass B: Repair into a NEW atomic snapshot (only if no LIVE building/validating snapshot exists).
+            # Phase 5B: a crashed build (owner gone, or no heartbeat past the limit) is marked failed first, so it cannot block forever.
+            if in_flight:
+                try:
+                    from src.db.checkpoints import clear_stale_building
+
+                    cleared = clear_stale_building(project_id, conn=conn, settings=settings)
+                    report["stale_building_cleared"] = cleared.get("cleared", [])
+                    gone = {c["snapshot_id"] for c in cleared.get("cleared", [])}
+                    in_flight = [f for f in in_flight if f["snapshot_id"] not in gone]
+                except Exception as exc:
+                    report["stale_building_cleared_error"] = f"{type(exc).__name__}: {exc}"
             if in_flight:
                 report["repair_result"] = {
                     "skipped": True,
@@ -684,11 +718,17 @@ def run_gc(
                         """
                         DELETE FROM unit_embeddings
                         WHERE project_id = %s AND unit_id IN (
-                            SELECT unit_id FROM knowledge_units
-                            WHERE project_id = %s AND snapshot_id = ANY(%s)
+                            SELECT ku.unit_id FROM knowledge_units ku
+                            WHERE ku.project_id = %s AND ku.snapshot_id = ANY(%s)
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM knowledge_units live
+                                  WHERE live.project_id = ku.project_id
+                                    AND live.unit_id = ku.unit_id
+                                    AND NOT (live.snapshot_id = ANY(%s))
+                              )
                         )
                         """,
-                        (project_id, project_id, purged_ids),
+                        (project_id, project_id, purged_ids, purged_ids),
                     )
                     cur.execute(
                         "DELETE FROM knowledge_units WHERE project_id = %s AND snapshot_id = ANY(%s)",

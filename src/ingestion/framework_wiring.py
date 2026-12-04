@@ -220,6 +220,11 @@ def extract_laravel(ctx: WiringContext, classes: Dict[str, PhpClass], files: Dic
             tail = text[close:close + 200]
             route_name = (re.search(r"->name\s*\(\s*['\"]([^'\"]+)['\"]", tail.split(";")[0]) or [None, None])[1]
             middleware = [x for c in enclosing for x in c["middleware"]]
+            chain = tail.split(";")[0]  # Phase 5C: ->middleware('role:admin') and ->can('update', 'post') chained on this route
+            for mw in re.findall(r"->middleware\s*\(\s*((?:\[[^\]]*\]|['\"][^'\"]*['\"])(?:\s*,\s*['\"][^'\"]*['\"])*)", chain):
+                middleware += re.findall(r"['\"]([^'\"]+)['\"]", mw)
+            for ability in re.findall(r"->can\s*\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*['\"]([^'\"]+)['\"])?", chain):
+                middleware.append("can:" + ",".join(a for a in ability if a))
             if verb in {"resource", "apiResource"}:
                 res = _string_arg(args[0]) if args else None
                 target = _controller_target(args[1], ns, imports, group_ctrl) if len(args) > 1 else None
@@ -686,4 +691,15 @@ def extract_framework_wiring(
             fn()
         except Exception as exc:  # one extractor must never stop the ingest
             ctx.note("extractor_error", None, None, f"{label} wiring failed: {type(exc).__name__}: {exc}")
+    from src.ingestion import auth_guard_extractor, schema_extractor, ui_selector_extractor
+
+    for label, fn in (  # Phase 5C signals; each one is independent and optional
+        ("UI selectors", lambda: ui_selector_extractor.extract_ui_selectors(ctx, names)),
+        ("auth guards", lambda: auth_guard_extractor.extract_guards(ctx, names, php_model, php_files, node_ids)),
+        ("schema", lambda: schema_extractor.extract_schema(ctx, names)),
+    ):
+        try:
+            fn()
+        except Exception as exc:
+            ctx.note("extractor_error", None, None, f"{label} extraction failed: {type(exc).__name__}: {exc}")
     return ctx

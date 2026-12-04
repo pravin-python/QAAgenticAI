@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 from src.retrieval.citation_verifier import CitationCheckReport
-from src.retrieval.evidence import EvidenceLedger
+from src.retrieval.evidence import EvidenceLedger, get_ledger
 
 ABSTAIN_TEXT = "No evidence found in the knowledge base."
 
@@ -14,10 +14,25 @@ GROUNDED = "grounded"
 ABSTAINED = "abstained"
 NEEDS_RETRY = "needs_retry"
 REJECTED = "rejected"
+CLARIFICATION = "clarification"  # CRAG_ON_LOW=clarify: the agent asked the user instead of answering
+
+CLARIFY_PREFIX = "Clarification needed:"
+
+
+def grounding_locked(settings: Any) -> bool:
+    """Hard abstention lock: an answer the gate rejects is ALWAYS replaced by the abstention text. STRICT_GROUNDING can be
+    switched off for debugging, but never under ANSWER_PROFILE=production."""
+    production = str(getattr(settings, "answer_profile", "default") or "default").strip().lower() == "production"
+    return production or bool(getattr(settings, "strict_grounding", True))
+
+
+def is_clarification(answer: str) -> bool:
+    return (answer or "").strip().lower().startswith(CLARIFY_PREFIX.lower())
 
 
 def is_abstention(answer: str) -> bool:
-    return "no evidence found" in (answer or "").lower()
+    text = (answer or "").lower()
+    return "no evidence found" in text or "no verified evidence found" in text
 
 
 def decide_grounding(
@@ -39,6 +54,9 @@ def decide_grounding(
         return NEEDS_RETRY, "empty_answer"
     if is_abstention(answer):
         return ABSTAINED, "model_abstained"
+    ledger = get_ledger()
+    if is_clarification(answer) and ledger is not None and ledger.clarification_requested() and not report.valid_citations:
+        return CLARIFICATION, "crag_clarification"  # allowed only when retrieval itself came back too weak to answer
     if report.invalid_citations:
         return NEEDS_RETRY, "invalid_citations"
     if not tool_calls:

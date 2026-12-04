@@ -15,6 +15,8 @@ from qa_agent.team.specialists import (
 from src.adk_compat import parallel, sequential
 from src.config import get_settings
 from src.providers.registry import get_provider_registry
+from src.providers.temperature import factual_generate_config
+from src.retrieval.sandbox import SOURCE_DATA_RULE
 from src.retrieval.tools import list_projects, query_facts
 from src.skill_loader import load_skill
 
@@ -74,6 +76,12 @@ def build_parallel_research_pipeline(
     Workflow 2 Parallel Fan-Out Pipeline:
       ParallelAgent([BA Agent, Tech Lead Agent, QA Troubleshooter Agent])
         -> Solutions Architect Synthesizer
+
+    Strict context isolation (Phase 5A item 4): each specialist works in its own context window. When one finishes, its
+    `after_agent_callback` (qa_agent/team/ledger_handoff.py) replaces its free-text brief in the session state by a structured
+    Evidence Ledger JSON of VERIFIED (claim, citation) findings, and the synthesizer is built with `include_contents="none"`:
+    it reads only that JSON and the user question, never the specialists' prose, reasoning or chat history. The shared
+    per-question evidence ledger (a context variable) stays as it was, so every citation is still verified at the end.
     """
     ba = build_ba_agent(project_id=project_id, provider_name=provider_name, model_name=model_name)
     tech_lead = build_tech_lead_agent(
@@ -131,7 +139,7 @@ def build_coordinator_agent(
             "`multi_agent_analysis_team`, and reference-book questions to `teacher_agent`."
         ),
     )
-    instruction = coordinator_skill + _load_project_overview(project_id)
+    instruction = coordinator_skill + "\n\n" + SOURCE_DATA_RULE + _load_project_overview(project_id)
     if project_id:
         instruction += f"\n\nDefault active `project_id`: `{project_id}`."
 
@@ -144,6 +152,7 @@ def build_coordinator_agent(
         ),
         instruction=instruction,
         tools=[list_projects, query_facts],
+        generate_content_config=factual_generate_config(),
         sub_agents=[
             single_agent,
             team_pipeline,

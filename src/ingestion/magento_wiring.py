@@ -695,6 +695,57 @@ def extract_data_layer(ctx: WiringContext) -> None:
                 ctx.edge(wnode, ctx.ensure_class(w.get("class").lstrip("\\")), "rendered_by", "adminhtml", "EXTRACTED", rel, line)
 
 
+def extract_system_config(ctx: WiringContext) -> None:
+    """Admin configuration and feature flags: `etc/adminhtml/system.xml` (section/group/field) and the defaults in `etc/config.xml`.
+    Each field becomes a `mg_config_path` node named like the config path (`payment/stripe_payments/active`)."""
+    defaults: Dict[str, Tuple[str, str, int]] = {}
+    for rel in _files(ctx, "etc/config.xml"):
+        root = parse_xml(ctx.repo_dir / rel)
+        if root is None:
+            continue
+        for default in (e for e in elements(root) if local(e) == "default"):
+            def walk(el: Any, path: List[str]) -> None:
+                kids = list(elements(el))
+                if not kids:
+                    if path and (el.text or "").strip() != "":
+                        defaults["/".join(path)] = ((el.text or "").strip(), rel, getattr(el, "sourceline", 1))
+                    return
+                for k in kids:
+                    walk(k, path + [local(k)])
+            for child in elements(default):
+                walk(child, [local(child)])
+    for rel in _files(ctx, "etc/adminhtml/system.xml"):
+        root = parse_xml(ctx.repo_dir / rel)
+        if root is None:
+            ctx.note("xml_parse_error", rel, 1, "system.xml could not be parsed")
+            continue
+        module = ctx.module_for_path(rel)
+        for section in root.iter("section"):
+            sid = section.get("id")
+            if not sid:
+                continue
+            for group in (g for g in elements(section) if local(g) == "group"):
+                gid = group.get("id")
+                if not gid:
+                    continue
+                for fld in (f for f in elements(group) if local(f) == "field"):
+                    fid = fld.get("id")
+                    if not fid:
+                        continue
+                    path = f"{sid}/{gid}/{fid}"
+                    line = getattr(fld, "sourceline", 1)
+                    label = next((c.text for c in elements(fld) if local(c) == "label"), None)
+                    source_model = next((c.text for c in elements(fld) if local(c) == "source_model"), None)
+                    default = defaults.get(path)
+                    nid = ctx.node(f"mg:config:{path}", "mg_config_path", path, rel, line, label=(label or "").strip() or None, field_type=fld.get("type"),
+                                   source_model=(source_model or "").strip() or None, module=module, default=default[0] if default else None,
+                                   default_declared_in=ctx.span(default[1], default[2]) if default else None, area="adminhtml",
+                                   scopes=[s for s in ("showInDefault", "showInWebsite", "showInStore") if fld.get(s) == "1"])
+                    if module:
+                        ctx.node(f"mg:module:{module}", "mg_module", module)
+                        ctx.edge(f"mg:module:{module}", nid, "declares_config", "adminhtml", "EXTRACTED", rel, line, module=module)
+
+
 GQL_FIELD = re.compile(r'^\s*(\w+)\s*(?:\([^)]*\))?\s*:\s*[^@]*@resolver\(\s*class\s*:\s*"([^"]+)"')
 GQL_TYPE = re.compile(r"^\s*(?:type|extend\s+type)\s+(\w+)")
 
@@ -740,11 +791,15 @@ def extract_magento_wiring(
     php_model: Dict[str, PhpClass],
     php_files: Dict[str, PhpFile],
     hyva_dirs: Optional[List[str]] = None,
+    vendor_files: Optional[List[str]] = None,
 ) -> WiringContext:
-    """Run every Magento extractor and return the filled context (nodes, edges, facts, notes)."""
+    """Run every Magento extractor and return the filled context (nodes, edges, facts, notes).
+
+    `vendor_files` (Phase 5E) are the files of classified paid / free vendor plugins that deep indexing keeps; they take part like any module."""
     from src.ingestion import magento_frontend
 
     ctx = WiringContext(repo_dir, commit_sha, php_model, php_files, hyva_dirs if hyva_dirs is not None else hyva_theme_dirs(Path(repo_dir)))
+    ctx.extra_files = list(vendor_files or [])
     ctx.scan_files()
     discover_modules(ctx)
     extract_di(ctx)
@@ -754,9 +809,26 @@ def extract_magento_wiring(
     extract_webapi(ctx, ctx.facts)
     extract_cron_acl_queue(ctx)
     extract_data_layer(ctx)
+    extract_system_config(ctx)
     extract_graphql(ctx)
     from src.ingestion import magento_mftf
 
     magento_mftf.extract_mftf(ctx)
     magento_frontend.extract_frontend(ctx)
+    run_qa_signal_extractors(ctx)
     return ctx
+
+
+def run_qa_signal_extractors(ctx: WiringContext) -> None:
+    """Phase 5C: UI selectors / form constraints, ACL roles, DB schema and state machines. A failure never stops the ingest."""
+    from src.ingestion import auth_guard_extractor, schema_extractor, ui_selector_extractor
+
+    for label, fn in (
+        ("UI selectors", lambda: ui_selector_extractor.extract_ui_selectors(ctx, {"magento2"})),
+        ("ACL roles", lambda: auth_guard_extractor.extract_magento_roles(ctx)),
+        ("schema", lambda: schema_extractor.extract_schema(ctx, {"magento2"})),
+    ):
+        try:
+            fn()
+        except Exception as exc:
+            ctx.note("extractor_error", None, None, f"{label} extraction failed: {type(exc).__name__}: {exc}")

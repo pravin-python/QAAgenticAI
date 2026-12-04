@@ -26,6 +26,14 @@ _GENERIC = {"unknown", "n/a", "na", "none", "tbd", "todo", "bug", "error", "fail
 MIN_ROOT_CAUSE_CHARS = 12
 
 
+_VISION_MARKERS = ("vision_triage", "vision-triage", "[vision", ".png", ".jpg", ".jpeg", ".webp")
+
+
+def is_vision_evidence(*texts: str) -> bool:
+    """True when an evidence or test reference points at a screenshot or a vision triage note."""
+    return any(m in (t or "").lower() for t in texts for m in _VISION_MARKERS)
+
+
 @dataclass
 class GateDecision:
     status: str
@@ -41,6 +49,9 @@ def evaluate_lesson(symptom: str, root_cause: str, fix: str, evidence_span: str,
         return GateDecision(REJECTED, "none", ["no lesson: the symptom is missing"])
 
     reasons: List[str] = []
+    if is_vision_evidence(evidence_span, test_ref):
+        # A screenshot / vision triage note is a read-only hint, never code evidence: it can never admit a lesson.
+        return GateDecision(CANDIDATE, "failure_only", ["a screenshot or vision triage note is not code evidence (give a path:lines@commit span)"])
     if not (fix or "").strip():
         reasons.append("no fix recorded (a failure without a confirmed fix is only a candidate)")
     if not (test_ref or "").strip() or not verified_by_test:

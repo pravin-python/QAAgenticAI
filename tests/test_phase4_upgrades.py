@@ -230,7 +230,8 @@ def test_semantic_deduplication_gate_merges_paraphrased_lessons(tmp_path: Path):
         evidence_span="src/pay.py:42@abc1234", test_ref="tests/test_pay.py::test_idem", verified_by_test=True,
         settings=fake_settings,
     )
-    assert l1["confirmation_count"] == 1
+    # Phase 5A item 5 (deliberate change): one verified run is only a hidden candidate until a 2nd independent run confirms it
+    assert l1["status"] == "candidate" and l1["confirmation_count"] == 1
     l2 = record_lesson(
         project_id="demo", module_slug="payments",
         symptom="Double refund on retry",
@@ -239,7 +240,17 @@ def test_semantic_deduplication_gate_merges_paraphrased_lessons(tmp_path: Path):
         evidence_span="src/pay.py:42@def5678", test_ref="tests/test_pay.py::test_idem", verified_by_test=True,
         settings=fake_settings,
     )
-    assert l2["confirmation_count"] == 2 and l2.get("deduplicated") is True
+    # the paraphrased root cause (cosine >= 0.85) is the SAME lesson, so the 2nd independent run (new run id, new commit) promotes it
+    assert l2["status"] == "admitted" and l2["confirmation_count"] == 2 and l2.get("promoted") is True
+    l3 = record_lesson(
+        project_id="demo", module_slug="payments",
+        symptom="Refund charged twice again",
+        root_cause="Missing idempotency key check on refund table causes duplicate refund charges",
+        fix="Add unique constraint on idempotency_key",
+        evidence_span="src/pay.py:42@9990000", test_ref="tests/test_pay.py::test_idem", verified_by_test=True,
+        settings=fake_settings,
+    )
+    assert l3["confirmation_count"] == 3 and l3.get("deduplicated") is True
 
 
 def test_cross_repo_links_cag_router_and_search_extensions(kb_env, tmp_path: Path):
@@ -384,5 +395,22 @@ def test_playbooks_and_live_qa_runner_closed_loop(kb_env, tmp_path: Path):
         evidence_span="cart_api.py:4@abc1234", failed_run=failed_run, passed_run=passed_run,
         test_ref="playbook_storefront_e2e::SF-04", settings=kb_env,
     )
-    assert admitted["status"] == "admitted"
+    # Phase 5A item 5 (deliberate change): the first verified fail-then-pass run is only a hidden candidate
+    assert admitted["status"] == "candidate" and admitted["confirmation_count"] == 1
+    assert not (kb_env.wiki_dir / proj / "lessons" / "checkout.md").exists()
+
+    # a second independent passing run (new run id, and a different commit) promotes it into lessons/
+    passed_run_2 = run_live_qa_suite(
+        proj, "http://localhost:8000", playbook_id="storefront_e2e",
+        executor=lambda cmd, env, d: RunExecutionOutput(exit_code=0, junit_xml=pass_junit),
+        settings=kb_env,
+    )
+    admitted = admit_verified_fix(
+        proj, module_slug="checkout", symptom="Checkout 500 on empty coupon",
+        root_cause="Null coupon object dereferenced inside checkout_cart handler",
+        fix="Validate coupon is non-null before computing discount",
+        evidence_span="cart_api.py:4@def5678", failed_run=failed_run, passed_run=passed_run_2,
+        test_ref="playbook_storefront_e2e::SF-04", settings=kb_env,
+    )
+    assert admitted["status"] == "admitted" and admitted["confirmation_count"] == 2
     assert (kb_env.wiki_dir / proj / "lessons" / "checkout.md").is_file()

@@ -57,7 +57,7 @@ def _guess_paths(case: Dict[str, Any]) -> List[str]:
     return ["/".join(parts[:i]) + ".py" for i in range(len(parts), 0, -1)]
 
 
-def record_test_run(project_id: str, junit_xml: str, label: str = "", settings: Optional[AppSettings] = None) -> Dict[str, Any]:
+def record_test_run(project_id: str, junit_xml: str, label: str = "", settings: Optional[AppSettings] = None, commit_sha: str = "") -> Dict[str, Any]:
     from src.ingestion.living_memory import record_lesson, record_task
 
     settings = settings or get_settings()
@@ -145,8 +145,21 @@ def record_test_run(project_id: str, junit_xml: str, label: str = "", settings: 
     for c in failures_for_lessons[:20]:
         module = (c["classname"].split(".")[-2] if c["classname"].count(".") >= 1 else c["classname"]) or "tests"
         lessons.append(record_lesson(project_id, module, symptom=f"Test {c['name']} failed: {c['message']}"[:300],
-                                     root_cause="unconfirmed: the root cause of this failing test is not determined yet", fix="", settings=settings)["status"])
+                                     root_cause="unconfirmed: the root cause of this failing test is not determined yet", fix="", settings=settings,
+                                     test_ref=f"{c['classname']}::{c['name']}", run_id=label, commit_sha=commit_sha)["status"])
 
-    return {"project_id": project_id, "run": label, "totals": totals, "requirements": {r: {k: v for k, v in b.items() if k != "tests"} for r, b in per_req.items()},
+    # Phase 5A item 5: a finished run can disprove a lesson (quarantine / retire). Best effort, never fails the run.
+    contradictions: List[Dict[str, Any]] = []
+    try:
+        from src.ingestion.lesson_promotion import apply_run_observation
+
+        for c in cases:
+            if c["status"] in {"passed", "failed"} and label:
+                contradictions += [a for a in apply_run_observation(project_id, test_ref=f"{c['classname']}::{c['name']}", test_name=c["name"], status=c["status"],
+                                                                     run_id=label, commit_sha=commit_sha, settings=settings) if a.get("changed")]
+    except Exception:
+        pass
+
+    return {"project_id": project_id, "run": label, "totals": totals, "lesson_contradictions": contradictions, "requirements": {r: {k: v for k, v in b.items() if k != "tests"} for r, b in per_req.items()},
             "status_changes": changes, "tasks": task_updates, "unmapped_tests": unmapped, "candidate_lessons": lessons.count("candidate"),
             "note": "Skipped tests verify nothing; `verified` needs an active marker link (a committed test that names the requirement)."}

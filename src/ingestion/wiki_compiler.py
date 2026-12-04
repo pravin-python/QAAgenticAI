@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.frameworks.detector import describe_value
+from src.ingestion.api_contract_extractor import render_contract_sections
+from src.ingestion.qa_wiki import build_qa_matrix, frontmatter_lines, module_qa_profile, render_extra_pages
 from src.providers.llm import BaseLLMClient
 
 _INLINE_OK = re.compile(r"[^A-Za-z0-9_.\-/@:+^~=<>, ()\[\]]")
@@ -307,6 +309,8 @@ trust_tier: {source.get('trust_tier', 'raw_authoritative')}
             talks_md = "\n".join(talks_to) or "- No external module calls detected"
             front_hashes = "\n".join(derived_hashes) if derived_hashes else "  []"
 
+            profile = module_qa_profile(member_nodes)
+            _qa_rows, qa_section = build_qa_matrix(safe_slug, member_nodes, edges, node_by_id, commit_sha)
             content = f"""---
 id: mod-{safe_slug}
 project_id: {project_id}
@@ -314,7 +318,7 @@ snapshot_id: {snapshot_id}
 type: module
 status: {status}
 commit: {commit_sha}
-derived_from:
+{frontmatter_lines(profile)}derived_from:
 {front_hashes}
 ---
 
@@ -331,7 +335,8 @@ derived_from:
 
 ## Source Files [EXTRACTED]
 {file_list_md}
-"""
+
+{qa_section}"""
             self._write_file(rel_path, content)
             uid = f"u_wiki_{_sha256(f'{project_id}:{rel_path}')[:18]}"
             prefix = f"Wiki Module Article: {rel_path} (status: {status})"
@@ -432,6 +437,8 @@ derived_from:
             f"| Endpoint | Handler | Evidence |\n| :--- | :--- | :--- |\n"
             + "\n".join(ep_rows)
             + "\n"
+            + "\n".join(render_contract_sections(facts))  # Phase 5C: OpenAPI / GraphQL / Postman contracts and returned status codes
+            + "\n"
         )
         _emit_chunk("architecture/API_CATALOG.md", "architecture/API_CATALOG", api_md)
 
@@ -507,6 +514,10 @@ derived_from:
                 flow_lines.append("")
 
         _emit_chunk("workflows/EXECUTION_FLOWS.md", "workflows/EXECUTION_FLOWS", "\n".join(flow_lines))
+
+        # Phase 5C / 5E pages: schema and state machines, validation rules, test environment, hotspots, composer manifest and plugin docs
+        for rel, content in sorted(render_extra_pages(project_id, snapshot_id, commit_sha, facts).items()):
+            _emit_chunk(rel, rel[:-3], content)
         return wiki_chunks
 
     def compile_brd_wiki(

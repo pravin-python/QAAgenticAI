@@ -2,10 +2,13 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import logging
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.config import AppSettings, get_settings
+from src.db.checkpoints import begin_ingest_run, file_sha256, fingerprint
 from src.db.connection import detect_capabilities
 from src.db.repository import KnowledgeRepository
 from src.db.schema import init_database
@@ -19,6 +22,46 @@ from src.ingestion.lifecycle import record_publish
 from src.ingestion.wiki_compiler import WikiCompiler
 from src.providers.registry import ProviderRegistry, get_provider_registry
 
+logger = logging.getLogger(__name__)
+
+
+# Units are embedded and flushed to Postgres in slices of this size so vectors are released incrementally instead of
+# accumulating in memory for the whole repository (merged from origin/master 75b73fd).
+EMBED_FLUSH_SIZE = 5000
+
+# Generated/minified/fixture assets carry no QA signal and are the dominant source of provider content-safety
+# rejections, each of which costs a full bisection retry chain.
+_SKIP_EMBED_PATH_RE = re.compile(
+    r"(\.min\.(?:js|css)$|/i18n/[^/]+\.csv$|/dev/tests/_files/)",
+    re.IGNORECASE,
+)
+_BASE64_BLOB_RE = re.compile(r"[A-Za-z0-9+/=]{512,}")
+
+# Hand-written source wraps its lines; anything wider is a generated data dump (AWS SDK api-2.json.php reaches 1.19M
+# chars on one line, emojiimages.js 410K). Applied to CODE units only: a long BRD paragraph, book passage, wiki page or
+# framework doc table row is real prose and must stay searchable by vector (merged from origin/master e064cd7, narrowed).
+_MAX_SOURCE_LINE = 5000
+_CODE_UNIT_TYPES = {"code_symbol", "code_file"}
+
+
+def _not_embeddable_reason(unit: Dict[str, Any]) -> Optional[str]:
+    """Why a unit must never reach the embedding API, or None when it may be embedded. The unit itself is still stored and
+    stays searchable through the lexical and trigram branches; only the vector branch cannot see it."""
+    path = (unit.get("symbol_or_path") or "").replace("\\", "/")
+    if _SKIP_EMBED_PATH_RE.search("/" + path.lstrip("/")):
+        return "generated_asset_path"
+    text = unit.get("indexed_text") or ""
+    if unit.get("unit_type") in _CODE_UNIT_TYPES and any(len(line) > _MAX_SOURCE_LINE for line in text.split("\n")):
+        return "long_line"
+    if _BASE64_BLOB_RE.search(text):
+        return "encoded_blob"
+    return None
+
+
+def _is_embeddable(unit: Dict[str, Any]) -> bool:
+    """False for generated assets, over-long code lines and encoded blobs that should never reach the embedding API."""
+    return _not_embeddable_reason(unit) is None
+
 
 def _embed_units_with_cache(
     repo: KnowledgeRepository,
@@ -27,56 +70,151 @@ def _embed_units_with_cache(
     units: List[Dict[str, Any]],
     registry: ProviderRegistry,
     allow_offline_fallback: bool = True,
+    run: Any = None,
+    batch_size: Optional[int] = None,
+    skip_report: Optional[Dict[str, Any]] = None,
+    flush_size: Optional[int] = None,
 ) -> Tuple[str, int, int]:
     """
     Embed units using the active dynamic embedding provider with SHA-256 content-hash caching.
     Returns (model_id, newly_embedded_count, cache_hit_count).
+
+    Work is streamed in EMBED_FLUSH_SIZE slices: each slice is looked up in the cache, embedded, written to Postgres, then
+    dropped. The cache is keyed on content_sha256 and read back from unit_embeddings, so duplicate chunks flushed by an
+    earlier slice are still reused by later slices, and an already-cached unit is never skipped by the filter.
+
+    With `run` (an `IngestRun`, Phase 5B) the new vectors inside a slice are embedded in batches of `batch_size` and each
+    batch is committed before the next starts, so an interrupted ingest keeps every finished batch: the resumed run finds
+    them in the content-hash cache.
+
+    Units the filter refuses are counted, never hidden: when `skip_report` is given it receives
+    `{"count": n, "reasons": {reason: n}, "examples": [first few units]}`, and a warning is logged.
     """
     embedder = registry.get_embedder(allow_offline_fallback=allow_offline_fallback)
     caps = detect_capabilities(conn)
 
-    # Probe first unit if needed to lock final vector dimension (e.g. NVIDIA 2048 vs Gemini 1024)
-    all_hashes = [u["content_sha256"] for u in units]
-    cached = repo.get_cached_embeddings(conn, project_id, embedder.model_id, all_hashes)
+    # Slice size: explicit argument, else INGEST_EMBED_FLUSH_SIZE, else the module default. It only bounds memory: the
+    # loop always covers every unit, including a last partial slice and a project smaller than one slice.
+    if flush_size is None:
+        try:
+            flush_size = get_settings().ingest_embed_flush_size
+        except Exception:
+            flush_size = None
+    flush = max(1, int(flush_size or EMBED_FLUSH_SIZE))
 
-    to_embed_units = [u for u in units if u["content_sha256"] not in cached]
-    new_vectors_by_hash: Dict[str, List[float]] = {}
-
-    if to_embed_units:
-        # Deduplicate identical hashes inside this batch
-        unique_map: Dict[str, str] = {}
-        for u in to_embed_units:
-            unique_map.setdefault(u["content_sha256"], u["indexed_text"])
-        hash_list = list(unique_map.keys())
-        text_list = [unique_map[h] for h in hash_list]
-        vecs = embedder.embed_texts(text_list, input_type="passage")
-        for h, v in zip(hash_list, vecs):
-            if v:
-                new_vectors_by_hash[h] = v
-
-    repo.register_embedding_model(
-        conn,
-        model_id=embedder.model_id,
-        provider=embedder.provider_name,
-        model_name=embedder.model_name,
-        dimensions=embedder.dimensions,
-    )
-
-    rows = []
+    new_count = 0
     cache_hits = 0
-    for u in units:
-        chash = u["content_sha256"]
-        if chash in cached:
-            vec = cached[chash]
-            cache_hits += 1
-        elif chash in new_vectors_by_hash:
-            vec = new_vectors_by_hash[chash]
-        else:
-            continue
-        rows.append((project_id, u["unit_id"], embedder.model_id, chash, vec))
+    registered = False
+    skipped: Dict[str, Any] = {"count": 0, "reasons": {}, "examples": []}
 
-    repo.upsert_embeddings(conn, rows, caps=caps)
-    return embedder.model_id, len(new_vectors_by_hash), cache_hits
+    def _register() -> None:
+        # Registered lazily: embed_texts settles the true vector width on its first call and model_id embeds that
+        # width, so this must run after it and before the foreign-key insert of the first vectors.
+        repo.register_embedding_model(
+            conn,
+            model_id=embedder.model_id,
+            provider=embedder.provider_name,
+            model_name=embedder.model_name,
+            dimensions=embedder.dimensions,
+        )
+
+    for start in range(0, len(units), flush):
+        slice_units = units[start : start + flush]
+        cached = repo.get_cached_embeddings(
+            conn, project_id, embedder.model_id, [u["content_sha256"] for u in slice_units]
+        )
+
+        # Deduplicate identical hashes inside this slice and drop non-embeddable assets (counted, not hidden).
+        unique_map: Dict[str, str] = {}
+        slice_skips: List[Tuple[Dict[str, Any], str]] = []
+        for u in slice_units:
+            chash = u["content_sha256"]
+            if chash in cached:
+                continue
+            reason = _not_embeddable_reason(u)
+            if reason:
+                slice_skips.append((u, reason))
+                continue
+            unique_map.setdefault(chash, u["indexed_text"])
+
+        new_vectors_by_hash: Dict[str, List[float]] = {}
+        if unique_map:
+            hash_list = list(unique_map.keys())
+            step = max(1, int(batch_size)) if (run is not None and batch_size) else max(1, len(hash_list))
+            for b in range(0, len(hash_list), step):
+                chunk = hash_list[b : b + step]
+                vecs = embedder.embed_texts([unique_map[h] for h in chunk], input_type="passage")
+                fresh = {h: v for h, v in zip(chunk, vecs) if v}
+                new_vectors_by_hash.update(fresh)
+                if run is not None and fresh:
+                    if not registered:
+                        _register()
+                        registered = True
+                    by_hash: Dict[str, List[Dict[str, Any]]] = {}
+                    for u in slice_units:
+                        if u["content_sha256"] in fresh:
+                            by_hash.setdefault(u["content_sha256"], []).append(u)
+                    repo.upsert_embeddings(
+                        conn,
+                        [(project_id, u["unit_id"], embedder.model_id, h, fresh[h]) for h, us in by_hash.items() for u in us],
+                        caps=caps,
+                    )
+                    run.progress("embed", {"vectors_committed": new_count + len(new_vectors_by_hash), "slice_start": start})
+            new_count += len(new_vectors_by_hash)
+
+        def _account(u: Dict[str, Any], reason: str) -> None:
+            skipped["count"] += 1
+            skipped["reasons"][reason] = skipped["reasons"].get(reason, 0) + 1
+            if len(skipped["examples"]) < 5:
+                skipped["examples"].append(
+                    {"unit_id": u.get("unit_id"), "path": u.get("symbol_or_path"), "unit_type": u.get("unit_type"), "reason": reason}
+                )
+
+        rows = []
+        for u in slice_units:
+            chash = u["content_sha256"]
+            if chash in cached:
+                vec = cached[chash]
+                cache_hits += 1
+            elif chash in new_vectors_by_hash:
+                vec = new_vectors_by_hash[chash]
+            else:
+                continue
+            rows.append((project_id, u["unit_id"], embedder.model_id, chash, vec))
+
+        # Every unit that ends this slice without a vector is accounted for: filtered by rule, or refused by the
+        # provider (content-safety 400/422, empty vector). A unit whose twin (same content hash) was embedded is fine.
+        for u, reason in slice_skips:
+            if u["content_sha256"] not in new_vectors_by_hash:
+                _account(u, reason)
+        filtered_ids = {id(u) for u, _ in slice_skips}
+        for u in slice_units:
+            chash = u["content_sha256"]
+            if id(u) in filtered_ids or chash in cached or chash in new_vectors_by_hash:
+                continue
+            _account(u, "provider_rejected")
+
+        if not rows:
+            continue
+        if not registered:
+            _register()
+            registered = True
+        repo.upsert_embeddings(conn, rows, caps=caps)
+
+    if not registered:
+        _register()
+
+    if skipped["count"]:
+        logger.warning(
+            "%d unit(s) have no vector (%s); they stay searchable through the lexical and trigram branches only. Examples: %s",
+            skipped["count"],
+            ", ".join(f"{k}={v}" for k, v in sorted(skipped["reasons"].items())),
+            "; ".join(str(e.get("path") or e.get("unit_id")) for e in skipped["examples"]),
+        )
+    if skip_report is not None:
+        skip_report.clear()
+        skip_report.update(skipped)
+    return embedder.model_id, new_count, cache_hits
 
 
 def _fetch_project_overview_inputs(conn: Any, project_id: str, snapshot_id: int) -> Tuple[List[Dict], List[Dict], int, int]:
@@ -140,6 +278,20 @@ def _auto_framework_research(
         return [{"status": "failed", "error": f"{type(exc).__name__}: {exc}"}]
 
 
+def _reconstruct_frameworks(items: List[Dict[str, Any]]) -> List[Any]:
+    """Rebuild FrameworkFact objects from checkpoint payload dicts (used when resuming past analyze)."""
+    if not items:
+        return []
+    from src.frameworks.detector import FrameworkFact
+
+    fields = {"framework", "display", "sub_root", "role", "version", "version_source", "edition", "language", "evidence", "secondary"}
+    out = []
+    for item in items:
+        if isinstance(item, dict) and item.get("framework"):
+            out.append(FrameworkFact(**{k: v for k, v in item.items() if k in fields}))
+    return out
+
+
 def _fail_snapshot(
     repo_db: KnowledgeRepository,
     conn: Any,
@@ -174,9 +326,12 @@ def ingest_repository(
     auto_framework_research: Optional[bool] = None,
     settings: Optional[AppSettings] = None,
     registry: Optional[ProviderRegistry] = None,
+    resume: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     End-to-end GitHub repository ingestion pipeline with atomic snapshot cut-over.
+    Step checkpoints (Phase 5B): an interrupted ingest with the same inputs resumes its snapshot (`resume=None` follows
+    INGEST_AUTO_RESUME, `False` always starts fresh); only the final atomic publish changes what readers see.
     When `incremental=True` (Agent 6 Sync & Impact), computes `body_sha256` / `callers_sha256`
     diffs against the active snapshot and recompiles only affected module wiki articles.
     """
@@ -200,124 +355,185 @@ def ingest_repository(
             if incremental and prev_snapshot_id
             else ([], [])
         )
-        snapshot_id = repo_db.create_staging_snapshot(
-            conn, project_id, trigger_type="github_sync" if incremental else "github_ingest"
+        run = begin_ingest_run(
+            repo_db, conn, project_id, "repo",
+            fingerprint("repo", repo_source, mirror.commit_sha, mirror.tree_sha256, incremental, skip_embeddings),
+            trigger_type="github_sync" if incremental else "github_ingest",
+            resume=resume, settings=settings,
         )
+        snapshot_id = run.snapshot_id
 
         try:
-            analysis = analyze_repository(
-                project_id=project_id,
-                snapshot_id=snapshot_id,
-                source_id=source_id,
-                repo_dir=mirror.repo_dir,
-                commit_sha=mirror.commit_sha,
-            )
+            if run.is_done("units"):
+                # Resuming after `units` already committed: skip re-analyzing, DB writes, and LLM wiki compile.
+                analyze_meta = run.payload("analyze")
+                all_units = repo_db.get_snapshot_units(conn, project_id, snapshot_id)
+                kg_nodes, kg_edges = repo_db.get_snapshot_kg_state(conn, project_id, snapshot_id)
+                parsed_file_count = int(analyze_meta.get("files") or 0)
+                quarantined_file_count = int(analyze_meta.get("quarantined_files") or 0)
+                kg_node_count = int(analyze_meta.get("nodes") or len(kg_nodes))
+                kg_edge_count = int(analyze_meta.get("edges") or len(kg_edges))
+                community_count = int(analyze_meta.get("communities") or 0)
+                framework_dicts = list(analyze_meta.get("frameworks") or [])
+                detected_frameworks = _reconstruct_frameworks(framework_dicts)
+                wiring_findings_count = int(analyze_meta.get("wiring_findings") or 0)
+                analysis_warnings = list(analyze_meta.get("analysis_warnings") or [])
+                impact_dict = analyze_meta.get("impact")
+                compiler = WikiCompiler(wiki_dir)
+            else:
+                analysis = analyze_repository(
+                    project_id=project_id,
+                    snapshot_id=snapshot_id,
+                    source_id=source_id,
+                    repo_dir=mirror.repo_dir,
+                    commit_sha=mirror.commit_sha,
+                )
+                impact = (
+                    compute_sync_impact(prev_nodes, prev_edges, analysis.nodes, analysis.edges)
+                    if incremental and prev_nodes
+                    else None
+                )
+                impact_dict = impact.to_dict() if impact is not None else None
+                framework_dicts = [f.to_dict() for f in analysis.frameworks]
+                detected_frameworks = analysis.frameworks
+                parsed_file_count = analysis.parsed_file_count
+                quarantined_file_count = len(analysis.quarantined_files)
+                kg_nodes, kg_edges = analysis.nodes, analysis.edges
+                kg_node_count, kg_edge_count = len(analysis.nodes), len(analysis.edges)
+                community_count = len(analysis.communities)
+                wiring_findings_count = len(analysis.wiring_notes)
+                analysis_warnings = analysis.warnings[:20]
+                run.mark(
+                    "analyze",
+                    {
+                        "files": parsed_file_count,
+                        "quarantined_files": quarantined_file_count,
+                        "nodes": kg_node_count,
+                        "edges": kg_edge_count,
+                        "communities": community_count,
+                        "frameworks": framework_dicts,
+                        "wiring_findings": wiring_findings_count,
+                        "analysis_warnings": analysis_warnings,
+                        "impact": impact_dict,
+                    },
+                )
 
-            impact = (
-                compute_sync_impact(prev_nodes, prev_edges, analysis.nodes, analysis.edges)
-                if incremental and prev_nodes
-                else None
-            )
+                manifest_facts = extract_repo_manifests(mirror.repo_dir, mirror.commit_sha)
+                for mf in manifest_facts:
+                    mf["project_id"] = project_id
+                    mf["snapshot_id"] = snapshot_id
 
-            manifest_facts = extract_repo_manifests(mirror.repo_dir, mirror.commit_sha)
-            for mf in manifest_facts:
-                mf["project_id"] = project_id
-                mf["snapshot_id"] = snapshot_id
+                source_record = {
+                    "source_id": source_id,
+                    "project_id": project_id,
+                    "source_type": "github_repo",
+                    "display_name": Path(repo_source.rstrip("/")).name or project_id,
+                    "uri": repo_source,
+                    "version_label": mirror.commit_sha,
+                    "content_sha256": mirror.tree_sha256,
+                    "parser_name": analysis.parser_version.split(":")[0],
+                    "parser_version": analysis.parser_version,
+                    "page_count": analysis.parsed_file_count,
+                    "pages_passed_gates": analysis.parsed_file_count,
+                    "quarantined_pages": [],
+                    "metadata": {
+                        "branch": mirror.branch,
+                        "mirror_dir": str(mirror.repo_dir),
+                        "quarantined_file_count": len(analysis.quarantined_files),
+                    },
+                }
+                combined_facts = manifest_facts + analysis.facts
+                if not run.is_done("db_write"):
+                    repo_db.upsert_source(conn, source_record)
+                    repo_db.insert_kg(conn, analysis.nodes, analysis.edges)
+                    repo_db.insert_facts(conn, combined_facts)
+                    run.mark("db_write", {"facts": len(combined_facts)})
 
-            source_record = {
-                "source_id": source_id,
-                "project_id": project_id,
-                "source_type": "github_repo",
-                "display_name": Path(repo_source.rstrip("/")).name or project_id,
-                "uri": repo_source,
-                "version_label": mirror.commit_sha,
-                "content_sha256": mirror.tree_sha256,
-                "parser_name": analysis.parser_version.split(":")[0],
-                "parser_version": analysis.parser_version,
-                "page_count": analysis.parsed_file_count,
-                "pages_passed_gates": analysis.parsed_file_count,
-                "quarantined_pages": [],
-                "metadata": {
-                    "branch": mirror.branch,
-                    "mirror_dir": str(mirror.repo_dir),
-                    "quarantined_file_count": len(analysis.quarantined_files),
-                },
-            }
-            repo_db.upsert_source(conn, source_record)
-            repo_db.insert_kg(conn, analysis.nodes, analysis.edges)
-            combined_facts = manifest_facts + analysis.facts
-            repo_db.insert_facts(conn, combined_facts)
+                # Compile Git-backed Markdown Wiki (Agent 4 <-> Agent 5 with max 2 retries)
+                use_llm = (
+                    settings.enable_wiki_llm_compile
+                    if compile_wiki_with_llm is None
+                    else compile_wiki_with_llm
+                )
+                llm_client = None
+                if use_llm:
+                    try:
+                        llm_client = registry.get_llm_client()
+                    except Exception:
+                        llm_client = None
 
-            # Compile Git-backed Markdown Wiki (Agent 4 <-> Agent 5 with max 2 retries)
-            use_llm = (
-                settings.enable_wiki_llm_compile
-                if compile_wiki_with_llm is None
-                else compile_wiki_with_llm
-            )
-            llm_client = None
-            if use_llm:
-                try:
-                    llm_client = registry.get_llm_client()
-                except Exception:
-                    llm_client = None
+                compiler = WikiCompiler(wiki_dir, llm_client=llm_client)
+                compiler.write_source_card(source_record)
+                only_comms = impact.impacted_communities if impact is not None else None
+                module_chunks = compiler.compile_code_modules(
+                    project_id=project_id,
+                    snapshot_id=snapshot_id,
+                    commit_sha=mirror.commit_sha,
+                    nodes=analysis.nodes,
+                    edges=analysis.edges,
+                    communities=analysis.communities,
+                    use_llm=bool(llm_client),
+                    only_communities=only_comms,
+                )
+                arch_wf_chunks = compiler.compile_architecture_and_workflows(
+                    project_id=project_id,
+                    snapshot_id=snapshot_id,
+                    commit_sha=mirror.commit_sha,
+                    nodes=analysis.nodes,
+                    edges=analysis.edges,
+                    facts=combined_facts,
+                )
+                custom_chunks = compile_customizations(
+                    compiler, project_id, snapshot_id, mirror.commit_sha,
+                    analysis.nodes, analysis.edges, analysis.wiring_notes,
+                )
+                wiki_chunks = module_chunks + arch_wf_chunks + custom_chunks
+                run.mark("wiki_compile", {"wiki_chunks": len(wiki_chunks)})
 
-            compiler = WikiCompiler(wiki_dir, llm_client=llm_client)
-            compiler.write_source_card(source_record)
-            only_comms = impact.impacted_communities if impact is not None else None
-            module_chunks = compiler.compile_code_modules(
-                project_id=project_id,
-                snapshot_id=snapshot_id,
-                commit_sha=mirror.commit_sha,
-                nodes=analysis.nodes,
-                edges=analysis.edges,
-                communities=analysis.communities,
-                use_llm=bool(llm_client),
-                only_communities=only_comms,
-            )
-            arch_wf_chunks = compiler.compile_architecture_and_workflows(
-                project_id=project_id,
-                snapshot_id=snapshot_id,
-                commit_sha=mirror.commit_sha,
-                nodes=analysis.nodes,
-                edges=analysis.edges,
-                facts=combined_facts,
-            )
-            custom_chunks = compile_customizations(
-                compiler, project_id, snapshot_id, mirror.commit_sha,
-                analysis.nodes, analysis.edges, analysis.wiring_notes,
-            )
-            wiki_chunks = module_chunks + arch_wf_chunks + custom_chunks
-
-            all_units = analysis.units + wiki_chunks
-            repo_db.insert_units(conn, all_units)
+                all_units = analysis.units + wiki_chunks
+                repo_db.insert_units(conn, all_units)
+                run.mark("units", {"units": len(all_units)})
 
             model_id = None
             new_embs = 0
             cache_hits = 0
-            if not skip_embeddings and all_units:
-                model_id, new_embs, cache_hits = _embed_units_with_cache(
-                    repo_db, conn, project_id, all_units, registry, allow_offline_fallback=True
-                )
+            embed_skips: Dict[str, Any] = {}
+            if run.is_done("embed"):
+                embed_meta = run.payload("embed")
+                model_id = embed_meta.get("model_id")
+                new_embs = int(embed_meta.get("new") or 0)
+                cache_hits = int(embed_meta.get("cache_hits") or 0)
+                embed_skips = dict(embed_meta.get("skipped") or {})
+            else:
+                if not skip_embeddings and all_units:
+                    model_id, new_embs, cache_hits = _embed_units_with_cache(
+                        repo_db, conn, project_id, all_units, registry, allow_offline_fallback=True,
+                        run=run, batch_size=getattr(settings, "ingest_embed_batch_size", 128),
+                        skip_report=embed_skips,
+                    )
+                run.mark("embed", {"model_id": model_id, "new": new_embs, "cache_hits": cache_hits, "skipped": embed_skips})
 
             # Publish atomically (carries forward untouched BRD/other sources inside the SAME commit!)
             stats = {
                 "commit_sha": mirror.commit_sha,
                 "incremental": incremental,
-                "parsed_files": analysis.parsed_file_count,
-                "quarantined_files": len(analysis.quarantined_files),
-                "kg_nodes": len(analysis.nodes),
-                "kg_edges": len(analysis.edges),
-                "communities": len(analysis.communities),
+                "parsed_files": parsed_file_count,
+                "quarantined_files": quarantined_file_count,
+                "kg_nodes": kg_node_count,
+                "kg_edges": kg_edge_count,
+                "communities": community_count,
                 "units_stored": len(all_units),
                 "embed_model": model_id,
                 "new_embeddings": new_embs,
                 "cached_embeddings": cache_hits,
-                "frameworks": [f.to_dict() for f in analysis.frameworks],
-                "wiring_findings": len(analysis.wiring_notes),
-                "analysis_warnings": analysis.warnings[:20],
+                "embedding_skipped": embed_skips,
+                "frameworks": framework_dicts,
+                "wiring_findings": wiring_findings_count,
+                "analysis_warnings": analysis_warnings,
             }
-            if impact is not None:
-                stats["impact"] = impact.to_dict()
+            if impact_dict is not None:
+                stats["impact"] = impact_dict
+            stats["run"] = run.report()
 
             repo_db.publish_snapshot(
                 conn,
@@ -329,6 +545,7 @@ def ingest_repository(
                 prev_snapshot_id=prev_snapshot_id,
                 replaced_source_type="github_repo",
             )
+            run.complete()
             stats["lifecycle"] = record_publish(conn, project_id, "repo", stats)
             try:
                 from src.ingestion.glossary import check_glossary, propose_glossary_entries
@@ -344,7 +561,7 @@ def ingest_repository(
             except Exception as exc:
                 stats["glossary_check"] = {"error": f"{type(exc).__name__}: {exc}"}
             fw_research = _auto_framework_research(
-                analysis.frameworks,
+                detected_frameworks,
                 mirror.repo_dir,
                 settings,
                 enabled=auto_framework_research,
@@ -359,15 +576,15 @@ def ingest_repository(
                 project_id=project_id,
                 snapshot_id=snapshot_id,
                 commit_sha=mirror.commit_sha,
-                nodes=analysis.nodes,
-                edges=analysis.edges,
+                nodes=kg_nodes,
+                edges=kg_edges,
                 output_path=wiki_dir / "graph.html",
             )
             stats["graph_html"] = str(graph_html_path)
             mode_label = "Synced (incremental)" if incremental else "Ingested"
             compiler.append_log(
                 f"{mode_label} repo `{repo_source}` @ `{mirror.commit_sha[:10]}` "
-                f"({analysis.parsed_file_count} files, {len(analysis.nodes)} nodes, {len(analysis.communities)} modules)"
+                f"({parsed_file_count} files, {kg_node_count} nodes, {community_count} modules)"
             )
             wiki_commit = compiler.rebuild_index_and_overview(
                 project_id=project_id,
@@ -387,6 +604,8 @@ def ingest_repository(
             return {"project_id": project_id, "snapshot_id": snapshot_id, **stats}
 
         except Exception as exc:
+            if not run.published:
+                run.interrupted(exc)
             repo_db.mark_snapshot_failed(conn, snapshot_id, str(exc))
             raise
 
@@ -440,8 +659,9 @@ def ingest_brd(
     skip_embeddings: bool = False,
     settings: Optional[AppSettings] = None,
     registry: Optional[ProviderRegistry] = None,
+    resume: Optional[bool] = None,
 ) -> Dict[str, Any]:
-    """End-to-end Phase 1 BRD (PDF/DOCX/MD) ingestion pipeline with per-page gates & PageIndex outline."""
+    """End-to-end Phase 1 BRD (PDF/DOCX/MD) ingestion pipeline with per-page gates & PageIndex outline (resumable, see ingest_repository)."""
     settings = settings or get_settings()
     registry = registry or get_provider_registry()
     init_database(settings.database_url)
@@ -458,71 +678,133 @@ def ingest_brd(
         caps = detect_capabilities(conn)
         proj = repo_db.ensure_project(conn, project_id, name=project_id, wiki_path=str(wiki_dir), caps=caps)
         prev_snapshot_id = proj.get("active_snapshot_id")
-        snapshot_id = repo_db.create_staging_snapshot(conn, project_id, trigger_type="brd_ingest")
+        run = begin_ingest_run(
+            repo_db, conn, project_id, "brd",
+            fingerprint("brd", source_id, file_sha256(brd_file), version_label, skip_embeddings),
+            trigger_type="brd_ingest", resume=resume, settings=settings,
+        )
+        snapshot_id = run.snapshot_id
 
         try:
-            parsed = parse_brd_document(
-                project_id=project_id,
-                snapshot_id=snapshot_id,
-                source_id=source_id,
-                input_file=brd_file,
-                raw_docs_dir=raw_docs_dir,
-                version_label=version_label,
-            )
+            if run.is_done("units"):
+                # Resuming after `units` committed: skip re-parsing the PDF/DOCX (including Docling/OCR) and DB inserts.
+                parse_meta = run.payload("parse")
+                brd_units = repo_db.get_snapshot_units(conn, project_id, snapshot_id)
+                source_record, brd_outline_nodes, brd_requirements = repo_db.get_snapshot_brd_state(
+                    conn, project_id, snapshot_id, source_id
+                )
+                parser_version = str(parse_meta.get("parser_version") or (source_record or {}).get("parser_version") or "")
+                page_count = int(parse_meta.get("pages") if parse_meta.get("pages") is not None else (source_record or {}).get("page_count") or 0)
+                pages_passed_gates = int(
+                    parse_meta.get("pages_passed_gates")
+                    if parse_meta.get("pages_passed_gates") is not None
+                    else (source_record or {}).get("pages_passed_gates") or 0
+                )
+                quarantined_pages = list(
+                    parse_meta.get("quarantined_pages")
+                    if parse_meta.get("quarantined_pages") is not None
+                    else (source_record or {}).get("quarantined_pages") or []
+                )
+            else:
+                parsed = parse_brd_document(
+                    project_id=project_id,
+                    snapshot_id=snapshot_id,
+                    source_id=source_id,
+                    input_file=brd_file,
+                    raw_docs_dir=raw_docs_dir,
+                    version_label=version_label,
+                )
+                parser_version = parsed.parser_version
+                page_count = parsed.page_count
+                pages_passed_gates = parsed.pages_passed_gates
+                quarantined_pages = list(parsed.quarantined_pages)
+                brd_outline_nodes = parsed.outline_nodes
+                brd_units = parsed.units
+                brd_requirements = parsed.requirements
+                run.mark(
+                    "parse",
+                    {
+                        "pages": page_count,
+                        "pages_passed_gates": pages_passed_gates,
+                        "quarantined_pages": quarantined_pages,
+                        "parser_version": parser_version,
+                    },
+                )
 
-            source_record = {
-                "source_id": source_id,
-                "project_id": project_id,
-                "source_type": "brd",
-                "display_name": brd_file.name,
-                "uri": str(parsed.stored_raw_path),
-                "version_label": version_label,
-                "content_sha256": parsed.source_sha256,
-                "parser_name": parsed.parser_name,
-                "parser_version": parsed.parser_version,
-                "page_count": parsed.page_count,
-                "pages_passed_gates": parsed.pages_passed_gates,
-                "quarantined_pages": parsed.quarantined_pages,
-                "metadata": {"original_name": brd_file.name},
-            }
-            repo_db.upsert_source(conn, source_record)
-            repo_db.insert_outline_nodes(conn, parsed.outline_nodes)
-            repo_db.insert_units(conn, parsed.units)
-            repo_db.insert_requirements(conn, parsed.requirements)
+                source_record = {
+                    "source_id": source_id,
+                    "project_id": project_id,
+                    "source_type": "brd",
+                    "display_name": brd_file.name,
+                    "uri": str(parsed.stored_raw_path),
+                    "version_label": version_label,
+                    "content_sha256": parsed.source_sha256,
+                    "parser_name": parsed.parser_name,
+                    "parser_version": parsed.parser_version,
+                    "page_count": parsed.page_count,
+                    "pages_passed_gates": parsed.pages_passed_gates,
+                    "quarantined_pages": parsed.quarantined_pages,
+                    "metadata": {"original_name": brd_file.name, **getattr(parsed, "source_metadata", {})},
+                }
+                repo_db.upsert_source(conn, source_record)
+                repo_db.insert_outline_nodes(conn, brd_outline_nodes)
+                repo_db.insert_units(conn, brd_units)
+                repo_db.insert_requirements(conn, brd_requirements)
+                run.mark("units", {"units": len(brd_units), "requirements": len(brd_requirements)})
 
             model_id = None
             new_embs = 0
             cache_hits = 0
-            if not skip_embeddings and parsed.units:
-                model_id, new_embs, cache_hits = _embed_units_with_cache(
-                    repo_db, conn, project_id, parsed.units, registry, allow_offline_fallback=True
-                )
+            embed_skips: Dict[str, Any] = {}
+            if run.is_done("embed"):
+                embed_meta = run.payload("embed")
+                model_id = embed_meta.get("model_id")
+                new_embs = int(embed_meta.get("new") or 0)
+                cache_hits = int(embed_meta.get("cache_hits") or 0)
+                embed_skips = dict(embed_meta.get("skipped") or {})
+            else:
+                if not skip_embeddings and brd_units:
+                    model_id, new_embs, cache_hits = _embed_units_with_cache(
+                        repo_db, conn, project_id, brd_units, registry, allow_offline_fallback=True,
+                        run=run, batch_size=getattr(settings, "ingest_embed_batch_size", 128),
+                        skip_report=embed_skips,
+                    )
+                run.mark("embed", {"model_id": model_id, "new": new_embs, "cache_hits": cache_hits, "skipped": embed_skips})
 
             compiler = WikiCompiler(wiki_dir)
-            compiler.write_source_card(source_record)
-            outline_rel, req_rel = compiler.compile_brd_wiki(
-                source_id=source_id,
-                brd_name=brd_file.name,
-                version_label=version_label,
-                outline_nodes=parsed.outline_nodes,
-                requirements=parsed.requirements,
-            )
+            if run.is_done("wiki_compile"):
+                wiki_meta = run.payload("wiki_compile")
+                outline_rel = str(wiki_meta.get("outline_wiki") or "")
+                req_rel = str(wiki_meta.get("requirements_wiki") or "")
+            else:
+                if source_record:
+                    compiler.write_source_card(source_record)
+                outline_rel, req_rel = compiler.compile_brd_wiki(
+                    source_id=source_id,
+                    brd_name=brd_file.name,
+                    version_label=version_label,
+                    outline_nodes=brd_outline_nodes,
+                    requirements=brd_requirements,
+                )
+                run.mark("wiki_compile", {"outline_wiki": outline_rel, "requirements_wiki": req_rel})
 
             stats = {
                 "file": brd_file.name,
                 "version": version_label,
-                "parser": parsed.parser_version,
-                "page_count": parsed.page_count,
-                "pages_passed_gates": parsed.pages_passed_gates,
-                "quarantined_pages": parsed.quarantined_pages,
-                "outline_sections": len(parsed.outline_nodes),
-                "units_stored": len(parsed.units),
-                "requirements_extracted": len(parsed.requirements),
+                "parser": parser_version,
+                "page_count": page_count,
+                "pages_passed_gates": pages_passed_gates,
+                "quarantined_pages": quarantined_pages,
+                "outline_sections": len(brd_outline_nodes),
+                "units_stored": len(brd_units),
+                "requirements_extracted": len(brd_requirements),
                 "outline_wiki": outline_rel,
                 "requirements_wiki": req_rel,
                 "embed_model": model_id,
                 "new_embeddings": new_embs,
                 "cached_embeddings": cache_hits,
+                "embedding_skipped": embed_skips,
+                "run": run.report(),
             }
             repo_db.publish_snapshot(
                 conn,
@@ -534,6 +816,7 @@ def ingest_brd(
                 prev_snapshot_id=prev_snapshot_id,
                 replaced_source_type="brd",
             )
+            run.complete()
             stats["lifecycle"] = record_publish(conn, project_id, "brd", stats)
             try:
                 from src.ingestion.glossary import check_glossary, propose_glossary_entries
@@ -552,8 +835,8 @@ def ingest_brd(
             sources, facts, req_count, mod_count = _fetch_project_overview_inputs(conn, project_id, snapshot_id)
             compiler.append_log(
                 f"Ingested BRD `{brd_file.name}` ({version_label}): "
-                f"{parsed.page_count} pages ({parsed.pages_passed_gates} passed gates), "
-                f"{len(parsed.outline_nodes)} outline sections, {len(parsed.requirements)} requirements"
+                f"{page_count} pages ({pages_passed_gates} passed gates), "
+                f"{len(brd_outline_nodes)} outline sections, {len(brd_requirements)} requirements"
             )
             wiki_commit = compiler.rebuild_index_and_overview(
                 project_id=project_id,
@@ -573,6 +856,8 @@ def ingest_brd(
             return {"project_id": project_id, "snapshot_id": snapshot_id, **stats}
 
         except Exception as exc:
+            if not run.published:
+                run.interrupted(exc)
             repo_db.mark_snapshot_failed(conn, snapshot_id, str(exc))
             raise
 
@@ -588,9 +873,10 @@ def ingest_project(
     auto_framework_research: Optional[bool] = None,
     settings: Optional[AppSettings] = None,
     registry: Optional[ProviderRegistry] = None,
+    resume: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
-    Workflow 1 Combined Runner:
+    Workflow 1 Combined Runner (resumable, see ingest_repository):
       Step 1 [Sequential]: Agent 1 syncs Git mirror + validates BRD path.
       Step 2 [Parallel]: Agent 2 (BRD parsing + 5 gates) || Agent 3 (Code AST + Louvain graph).
       Step 3-5 [Sequential]: Compile wiki + embed + atomic snapshot publish.
@@ -613,139 +899,199 @@ def ingest_project(
 
     with repo_db.connect() as conn:
         caps = detect_capabilities(conn)
-        repo_db.ensure_project(conn, project_id, name=project_id, wiki_path=str(wiki_dir), caps=caps)
-        snapshot_id = repo_db.create_staging_snapshot(conn, project_id, trigger_type="project_ingest")
+        proj = repo_db.ensure_project(conn, project_id, name=project_id, wiki_path=str(wiki_dir), caps=caps)
+        prev_snapshot_id = proj.get("active_snapshot_id")
+        run = begin_ingest_run(
+            repo_db, conn, project_id, "project",
+            fingerprint("project", repo_source, mirror.commit_sha, mirror.tree_sha256, brd_source_id,
+                        file_sha256(brd_file), version_label, skip_embeddings),
+            trigger_type="project_ingest", resume=resume, settings=settings,
+        )
+        snapshot_id = run.snapshot_id
 
         try:
-            # Step 2: Parallel execution — Agent 2 (BRD Analyst) || Agent 3 (Code Analyst)
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                fut_code = pool.submit(
-                    analyze_repository,
-                    project_id,
-                    snapshot_id,
-                    repo_source_id,
-                    mirror.repo_dir,
-                    mirror.commit_sha,
+            if run.is_done("units"):
+                meta = run.payload("analyze_and_parse")
+                wiki_meta = run.payload("wiki_compile")
+                all_units = repo_db.get_snapshot_units(conn, project_id, snapshot_id)
+                kg_nodes, kg_edges = repo_db.get_snapshot_kg_state(conn, project_id, snapshot_id)
+                parsed_file_count = int(meta.get("files") or 0)
+                kg_node_count = int(meta.get("nodes") or len(kg_nodes))
+                kg_edge_count = int(meta.get("edges") or len(kg_edges))
+                community_count = int(meta.get("communities") or 0)
+                brd_page_count = int(meta.get("pages") or 0)
+                brd_pages_passed = int(meta.get("pages_passed_gates") or 0)
+                req_extracted_count = int(meta.get("requirements") or 0)
+                detected_frameworks = _reconstruct_frameworks(list(meta.get("frameworks") or []))
+                outline_rel = str(wiki_meta.get("outline_wiki") or "")
+                req_rel = str(wiki_meta.get("requirements_wiki") or "")
+                compiler = WikiCompiler(wiki_dir)
+            else:
+                # Step 2: Parallel execution — Agent 2 (BRD Analyst) || Agent 3 (Code Analyst)
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fut_code = pool.submit(
+                        analyze_repository,
+                        project_id,
+                        snapshot_id,
+                        repo_source_id,
+                        mirror.repo_dir,
+                        mirror.commit_sha,
+                    )
+                    fut_brd = pool.submit(
+                        parse_brd_document,
+                        project_id,
+                        snapshot_id,
+                        brd_source_id,
+                        brd_file,
+                        raw_docs_dir,
+                        version_label,
+                    )
+                    analysis = fut_code.result()
+                    parsed = fut_brd.result()
+                parsed_file_count = analysis.parsed_file_count
+                kg_nodes, kg_edges = analysis.nodes, analysis.edges
+                kg_node_count, kg_edge_count = len(analysis.nodes), len(analysis.edges)
+                community_count = len(analysis.communities)
+                brd_page_count = parsed.page_count
+                brd_pages_passed = parsed.pages_passed_gates
+                req_extracted_count = len(parsed.requirements)
+                detected_frameworks = analysis.frameworks
+                run.mark(
+                    "analyze_and_parse",
+                    {
+                        "files": parsed_file_count,
+                        "nodes": kg_node_count,
+                        "edges": kg_edge_count,
+                        "communities": community_count,
+                        "pages": brd_page_count,
+                        "pages_passed_gates": brd_pages_passed,
+                        "requirements": req_extracted_count,
+                        "frameworks": [f.to_dict() for f in analysis.frameworks],
+                    },
                 )
-                fut_brd = pool.submit(
-                    parse_brd_document,
-                    project_id,
-                    snapshot_id,
-                    brd_source_id,
-                    brd_file,
-                    raw_docs_dir,
-                    version_label,
+
+                manifest_facts = extract_repo_manifests(mirror.repo_dir, mirror.commit_sha)
+                for mf in manifest_facts:
+                    mf["project_id"] = project_id
+                    mf["snapshot_id"] = snapshot_id
+
+                repo_src_record = {
+                    "source_id": repo_source_id,
+                    "project_id": project_id,
+                    "source_type": "github_repo",
+                    "display_name": Path(repo_source.rstrip("/")).name or project_id,
+                    "uri": repo_source,
+                    "version_label": mirror.commit_sha,
+                    "content_sha256": mirror.tree_sha256,
+                    "parser_name": analysis.parser_version.split(":")[0],
+                    "parser_version": analysis.parser_version,
+                    "page_count": analysis.parsed_file_count,
+                    "pages_passed_gates": analysis.parsed_file_count,
+                    "quarantined_pages": [],
+                    "metadata": {
+                        "branch": mirror.branch,
+                        "mirror_dir": str(mirror.repo_dir),
+                        "quarantined_file_count": len(analysis.quarantined_files),
+                    },
+                }
+                brd_src_record = {
+                    "source_id": brd_source_id,
+                    "project_id": project_id,
+                    "source_type": "brd",
+                    "display_name": brd_file.name,
+                    "uri": str(parsed.stored_raw_path),
+                    "version_label": version_label,
+                    "content_sha256": parsed.source_sha256,
+                    "parser_name": parsed.parser_name,
+                    "parser_version": parsed.parser_version,
+                    "page_count": parsed.page_count,
+                    "pages_passed_gates": parsed.pages_passed_gates,
+                    "quarantined_pages": parsed.quarantined_pages,
+                    "metadata": {"original_name": brd_file.name, **getattr(parsed, "source_metadata", {})},
+                }
+
+                combined_facts = manifest_facts + analysis.facts
+                if not run.is_done("db_write"):
+                    repo_db.upsert_source(conn, repo_src_record)
+                    repo_db.upsert_source(conn, brd_src_record)
+                    repo_db.insert_kg(conn, analysis.nodes, analysis.edges)
+                    repo_db.insert_facts(conn, combined_facts)
+                    repo_db.insert_outline_nodes(conn, parsed.outline_nodes)
+                    repo_db.insert_requirements(conn, parsed.requirements)
+                    run.mark("db_write", {"facts": len(combined_facts), "requirements": req_extracted_count})
+
+                # Step 3 & 4: Sequential Wiki Compilation + ETF Verification Gate
+                use_llm = (
+                    settings.enable_wiki_llm_compile
+                    if compile_wiki_with_llm is None
+                    else compile_wiki_with_llm
                 )
-                analysis = fut_code.result()
-                parsed = fut_brd.result()
+                llm_client = None
+                if use_llm:
+                    try:
+                        llm_client = registry.get_llm_client()
+                    except Exception:
+                        llm_client = None
 
-            manifest_facts = extract_repo_manifests(mirror.repo_dir, mirror.commit_sha)
-            for mf in manifest_facts:
-                mf["project_id"] = project_id
-                mf["snapshot_id"] = snapshot_id
+                compiler = WikiCompiler(wiki_dir, llm_client=llm_client)
+                compiler.write_source_card(repo_src_record)
+                compiler.write_source_card(brd_src_record)
+                module_chunks = compiler.compile_code_modules(
+                    project_id=project_id,
+                    snapshot_id=snapshot_id,
+                    commit_sha=mirror.commit_sha,
+                    nodes=analysis.nodes,
+                    edges=analysis.edges,
+                    communities=analysis.communities,
+                    use_llm=bool(llm_client),
+                )
+                arch_wf_chunks = compiler.compile_architecture_and_workflows(
+                    project_id=project_id,
+                    snapshot_id=snapshot_id,
+                    commit_sha=mirror.commit_sha,
+                    nodes=analysis.nodes,
+                    edges=analysis.edges,
+                    facts=combined_facts,
+                )
+                outline_rel, req_rel = compiler.compile_brd_wiki(
+                    source_id=brd_source_id,
+                    brd_name=brd_file.name,
+                    version_label=version_label,
+                    outline_nodes=parsed.outline_nodes,
+                    requirements=parsed.requirements,
+                )
+                run.mark("wiki_compile", {"outline_wiki": outline_rel, "requirements_wiki": req_rel})
 
-            repo_src_record = {
-                "source_id": repo_source_id,
-                "project_id": project_id,
-                "source_type": "github_repo",
-                "display_name": Path(repo_source.rstrip("/")).name or project_id,
-                "uri": repo_source,
-                "version_label": mirror.commit_sha,
-                "content_sha256": mirror.tree_sha256,
-                "parser_name": analysis.parser_version.split(":")[0],
-                "parser_version": analysis.parser_version,
-                "page_count": analysis.parsed_file_count,
-                "pages_passed_gates": analysis.parsed_file_count,
-                "quarantined_pages": [],
-                "metadata": {
-                    "branch": mirror.branch,
-                    "mirror_dir": str(mirror.repo_dir),
-                    "quarantined_file_count": len(analysis.quarantined_files),
-                },
-            }
-            brd_src_record = {
-                "source_id": brd_source_id,
-                "project_id": project_id,
-                "source_type": "brd",
-                "display_name": brd_file.name,
-                "uri": str(parsed.stored_raw_path),
-                "version_label": version_label,
-                "content_sha256": parsed.source_sha256,
-                "parser_name": parsed.parser_name,
-                "parser_version": parsed.parser_version,
-                "page_count": parsed.page_count,
-                "pages_passed_gates": parsed.pages_passed_gates,
-                "quarantined_pages": parsed.quarantined_pages,
-                "metadata": {"original_name": brd_file.name},
-            }
-
-            repo_db.upsert_source(conn, repo_src_record)
-            repo_db.upsert_source(conn, brd_src_record)
-            repo_db.insert_kg(conn, analysis.nodes, analysis.edges)
-            combined_facts = manifest_facts + analysis.facts
-            repo_db.insert_facts(conn, combined_facts)
-            repo_db.insert_outline_nodes(conn, parsed.outline_nodes)
-            repo_db.insert_requirements(conn, parsed.requirements)
-
-            # Step 3 & 4: Sequential Wiki Compilation + ETF Verification Gate
-            use_llm = (
-                settings.enable_wiki_llm_compile
-                if compile_wiki_with_llm is None
-                else compile_wiki_with_llm
-            )
-            llm_client = None
-            if use_llm:
-                try:
-                    llm_client = registry.get_llm_client()
-                except Exception:
-                    llm_client = None
-
-            compiler = WikiCompiler(wiki_dir, llm_client=llm_client)
-            compiler.write_source_card(repo_src_record)
-            compiler.write_source_card(brd_src_record)
-            module_chunks = compiler.compile_code_modules(
-                project_id=project_id,
-                snapshot_id=snapshot_id,
-                commit_sha=mirror.commit_sha,
-                nodes=analysis.nodes,
-                edges=analysis.edges,
-                communities=analysis.communities,
-                use_llm=bool(llm_client),
-            )
-            arch_wf_chunks = compiler.compile_architecture_and_workflows(
-                project_id=project_id,
-                snapshot_id=snapshot_id,
-                commit_sha=mirror.commit_sha,
-                nodes=analysis.nodes,
-                edges=analysis.edges,
-                facts=combined_facts,
-            )
-            outline_rel, req_rel = compiler.compile_brd_wiki(
-                source_id=brd_source_id,
-                brd_name=brd_file.name,
-                version_label=version_label,
-                outline_nodes=parsed.outline_nodes,
-                requirements=parsed.requirements,
-            )
-
-            all_units = analysis.units + parsed.units + module_chunks + arch_wf_chunks
-            repo_db.insert_units(conn, all_units)
+                all_units = analysis.units + parsed.units + module_chunks + arch_wf_chunks
+                repo_db.insert_units(conn, all_units)
+                run.mark("units", {"units": len(all_units)})
 
             model_id = None
             new_embs = 0
             cache_hits = 0
-            if not skip_embeddings and all_units:
-                model_id, new_embs, cache_hits = _embed_units_with_cache(
-                    repo_db, conn, project_id, all_units, registry, allow_offline_fallback=True
-                )
+            embed_skips: Dict[str, Any] = {}
+            if run.is_done("embed"):
+                embed_meta = run.payload("embed")
+                model_id = embed_meta.get("model_id")
+                new_embs = int(embed_meta.get("new") or 0)
+                cache_hits = int(embed_meta.get("cache_hits") or 0)
+                embed_skips = dict(embed_meta.get("skipped") or {})
+            else:
+                if not skip_embeddings and all_units:
+                    model_id, new_embs, cache_hits = _embed_units_with_cache(
+                        repo_db, conn, project_id, all_units, registry, allow_offline_fallback=True,
+                        run=run, batch_size=getattr(settings, "ingest_embed_batch_size", 128),
+                        skip_report=embed_skips,
+                    )
+                run.mark("embed", {"model_id": model_id, "new": new_embs, "cache_hits": cache_hits, "skipped": embed_skips})
 
             sources, facts, req_count, mod_count = _fetch_project_overview_inputs(conn, project_id, snapshot_id)
             graph_html_path = render_graph_html(
                 project_id=project_id,
                 snapshot_id=snapshot_id,
                 commit_sha=mirror.commit_sha,
-                nodes=analysis.nodes,
-                edges=analysis.edges,
+                nodes=kg_nodes,
+                edges=kg_edges,
                 output_path=wiki_dir / "graph.html",
             )
             compiler.append_log(
@@ -762,14 +1108,14 @@ def ingest_project(
 
             stats = {
                 "commit_sha": mirror.commit_sha,
-                "parsed_files": analysis.parsed_file_count,
-                "kg_nodes": len(analysis.nodes),
-                "kg_edges": len(analysis.edges),
-                "communities": len(analysis.communities),
+                "parsed_files": parsed_file_count,
+                "kg_nodes": kg_node_count,
+                "kg_edges": kg_edge_count,
+                "communities": community_count,
                 "brd_file": brd_file.name,
-                "brd_pages": parsed.page_count,
-                "brd_pages_passed_gates": parsed.pages_passed_gates,
-                "requirements_extracted": len(parsed.requirements),
+                "brd_pages": brd_page_count,
+                "brd_pages_passed_gates": brd_pages_passed,
+                "requirements_extracted": req_extracted_count,
                 "outline_wiki": outline_rel,
                 "requirements_wiki": req_rel,
                 "graph_html": str(graph_html_path),
@@ -777,9 +1123,12 @@ def ingest_project(
                 "embed_model": model_id,
                 "new_embeddings": new_embs,
                 "cached_embeddings": cache_hits,
+                "embedding_skipped": embed_skips,
                 "wiki_commit": wiki_commit,
+                "run": run.report(),
             }
-            repo_db.publish_snapshot(conn, project_id, snapshot_id, model_id, wiki_commit, stats)
+            repo_db.publish_snapshot(conn, project_id, snapshot_id, model_id, wiki_commit, stats, prev_snapshot_id=prev_snapshot_id)
+            run.complete()
             stats["lifecycle"] = record_publish(conn, project_id, "project", stats)
             try:
                 from src.ingestion.glossary import check_glossary, propose_glossary_entries
@@ -795,7 +1144,7 @@ def ingest_project(
             except Exception as exc:
                 stats["glossary_check"] = {"error": f"{type(exc).__name__}: {exc}"}
             fw_research = _auto_framework_research(
-                analysis.frameworks,
+                detected_frameworks,
                 mirror.repo_dir,
                 settings,
                 enabled=auto_framework_research,
@@ -806,5 +1155,7 @@ def ingest_project(
             stats["conformance"] = _auto_conformance(project_id, settings)
             return {"project_id": project_id, "snapshot_id": snapshot_id, **stats}
         except Exception as exc:
+            if not run.published:
+                run.interrupted(exc)
             repo_db.mark_snapshot_failed(conn, snapshot_id, str(exc))
             raise

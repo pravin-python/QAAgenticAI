@@ -46,10 +46,12 @@ SECRET_CONTENT_PATTERNS: List[Tuple[str, re.Pattern]] = [
 ]
 
 
-def is_path_excluded(rel_posix_path: str) -> Tuple[bool, str]:
+def is_path_excluded(rel_posix_path: str, allow_dirs: frozenset = frozenset()) -> Tuple[bool, str]:
+    """`allow_dirs` (Phase 5E) lifts the directory rule for named directories, for example `vendor` for the files of a classified
+    paid/free plugin that deep indexing selected. The file-name patterns and the content scan still apply."""
     parts = [p for p in rel_posix_path.split("/") if p]
     for part in parts[:-1]:
-        if part in EXCLUDED_DIR_NAMES:
+        if part in EXCLUDED_DIR_NAMES and part not in allow_dirs:
             return True, f"excluded_dir:{part}"
     for pat in EXCLUDED_FILE_PATTERNS:
         if pat.search(rel_posix_path):
@@ -66,8 +68,8 @@ def scan_text_for_secrets(text: str) -> List[str]:
     return hits
 
 
-def should_quarantine_file(rel_posix_path: str, abs_path: Path, max_bytes: int = 512_000) -> Tuple[bool, str]:
-    excluded, reason = is_path_excluded(rel_posix_path)
+def should_quarantine_file(rel_posix_path: str, abs_path: Path, max_bytes: int = 512_000, allow_dirs: frozenset = frozenset()) -> Tuple[bool, str]:
+    excluded, reason = is_path_excluded(rel_posix_path, allow_dirs)
     if excluded:
         return True, reason
     try:

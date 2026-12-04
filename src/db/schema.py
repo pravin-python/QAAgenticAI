@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS sources (
 
 -- 3. Hierarchical Document Outline (PageIndex ToC Tree)
 CREATE TABLE IF NOT EXISTS outline_nodes (
-    node_id             TEXT PRIMARY KEY,
+    node_id             TEXT NOT NULL,
     project_id          TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
     snapshot_id         BIGINT NOT NULL,
     source_id           TEXT NOT NULL REFERENCES sources(source_id) ON DELETE CASCADE,
@@ -63,7 +63,8 @@ CREATE TABLE IF NOT EXISTS outline_nodes (
     page_end            INT,
     printed_page_label  TEXT,
     summary             TEXT,
-    is_generated        BOOLEAN NOT NULL DEFAULT FALSE
+    is_generated        BOOLEAN NOT NULL DEFAULT FALSE,
+    PRIMARY KEY (snapshot_id, node_id)
 );
 CREATE INDEX IF NOT EXISTS idx_outline_proj_snap ON outline_nodes (project_id, snapshot_id, source_id);
 
@@ -99,7 +100,7 @@ CREATE TABLE IF NOT EXISTS knowledge_units (
     valid_from          TIMESTAMPTZ NOT NULL DEFAULT now(),
     valid_until         TIMESTAMPTZ,
     metadata            JSONB NOT NULL DEFAULT '{}'::jsonb,
-    PRIMARY KEY (project_id, unit_id)
+    PRIMARY KEY (project_id, snapshot_id, unit_id)
 ) PARTITION BY LIST (project_id);
 
 -- 5. Reversible Embedding Side Table (Keyed by project + unit + model)
@@ -194,7 +195,7 @@ CREATE TABLE IF NOT EXISTS facts (
     scope               TEXT NOT NULL DEFAULT 'global',
     valid_from          TIMESTAMPTZ NOT NULL DEFAULT now(),
     valid_until         TIMESTAMPTZ,
-    PRIMARY KEY (project_id, fact_id)
+    PRIMARY KEY (project_id, snapshot_id, fact_id)
 );
 CREATE INDEX IF NOT EXISTS idx_facts_active ON facts (project_id, snapshot_id, fact_type) WHERE valid_until IS NULL;
 
@@ -381,6 +382,34 @@ CREATE TABLE IF NOT EXISTS chat_turn_log (
     created_at            TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_chat_turn_log_sess ON chat_turn_log (session_id, turn_no);
+
+-- 20. Ingest Runs & Step Checkpoints (Phase 5B durability; see src/db/checkpoints.py).
+-- A run records who is building a snapshot (host, pid, heartbeat); a checkpoint records one completed step.
+-- Readers never look at these tables: only the atomic snapshot publish changes what they see.
+CREATE TABLE IF NOT EXISTS ingest_runs (
+    snapshot_id           BIGINT PRIMARY KEY REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+    project_id            TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    kind                  TEXT NOT NULL,
+    fingerprint           TEXT NOT NULL,
+    prev_snapshot_id      BIGINT,
+    state                 TEXT NOT NULL DEFAULT 'running' CHECK (state IN ('running','interrupted','completed','abandoned')),
+    owner_host            TEXT,
+    owner_pid             INT,
+    attempts              INT NOT NULL DEFAULT 1,
+    last_error            TEXT,
+    started_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+    heartbeat_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at           TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_ingest_runs_proj ON ingest_runs (project_id, kind, state);
+CREATE TABLE IF NOT EXISTS ingest_checkpoints (
+    snapshot_id           BIGINT NOT NULL REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+    step                  TEXT NOT NULL,
+    attempt               INT NOT NULL DEFAULT 1,
+    payload               JSONB NOT NULL DEFAULT '{}'::jsonb,
+    completed_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (snapshot_id, step)
+);
 """
 
 # Brings a database created by an earlier version up to date. Safe to run on every init.
@@ -403,14 +432,29 @@ BEGIN
         ALTER TABLE kg_edges DROP CONSTRAINT IF EXISTS kg_edges_pkey;
         ALTER TABLE kg_edges ADD PRIMARY KEY (project_id, snapshot_id, src_node_id, dst_node_id, edge_kind, scope);
     END IF;
-    -- facts used to be keyed by fact_id alone, so two projects holding the same file (for example
-    -- requirements.txt) overwrote each other's facts. The key now includes the project.
+    -- facts used to be keyed by fact_id (then project_id, fact_id), and knowledge_units / outline_nodes
+    -- did not include snapshot_id in their PK, causing a re-ingest to overwrite active snapshot rows mid-build.
+    -- Including snapshot_id in all three PKs keeps the active snapshot 100% visible until atomic publish.
     IF to_regclass('facts') IS NOT NULL AND EXISTS (
         SELECT 1 FROM pg_constraint
-        WHERE conrelid = to_regclass('facts') AND contype = 'p' AND array_length(conkey, 1) = 1
+        WHERE conrelid = to_regclass('facts') AND contype = 'p' AND array_length(conkey, 1) < 3
     ) THEN
         ALTER TABLE facts DROP CONSTRAINT facts_pkey;
-        ALTER TABLE facts ADD PRIMARY KEY (project_id, fact_id);
+        ALTER TABLE facts ADD PRIMARY KEY (project_id, snapshot_id, fact_id);
+    END IF;
+    IF to_regclass('outline_nodes') IS NOT NULL AND EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = to_regclass('outline_nodes') AND contype = 'p' AND array_length(conkey, 1) < 2
+    ) THEN
+        ALTER TABLE outline_nodes DROP CONSTRAINT outline_nodes_pkey;
+        ALTER TABLE outline_nodes ADD PRIMARY KEY (snapshot_id, node_id);
+    END IF;
+    IF to_regclass('knowledge_units') IS NOT NULL AND EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = to_regclass('knowledge_units') AND contype = 'p' AND array_length(conkey, 1) < 3
+    ) THEN
+        ALTER TABLE knowledge_units DROP CONSTRAINT knowledge_units_pkey;
+        ALTER TABLE knowledge_units ADD PRIMARY KEY (project_id, snapshot_id, unit_id);
     END IF;
     IF to_regclass('kg_edges') IS NOT NULL AND NOT EXISTS (
         SELECT 1 FROM pg_constraint
@@ -422,6 +466,52 @@ BEGIN
         ALTER TABLE kg_edges ADD CONSTRAINT kg_edges_provenance_tag_check CHECK (
             provenance_tag IN ('EXTRACTED','LSP_CONFIRMED','ORACLE_CONFIRMED','INFERRED','AMBIGUOUS','HUMAN_VERIFIED')
         );
+    END IF;
+END $$;
+-- Phase 5A item 5: trust metadata (additive only, safe to re-run).
+--   lessons: confidence_score / trust_tier / confirmation_runs, a read-only contradiction_count that mirrors the
+--            existing `contradictions` column, and the 'quarantined' status (set on a contradiction).
+--   knowledge_units, facts: confidence_score / contradiction_count (knowledge_units already has trust_tier).
+-- Every ALTER is guarded by a catalog lookup, so a database that is already up to date takes NO table lock (a bare
+-- ADD COLUMN IF NOT EXISTS still locks the table, which would stall concurrent ingests on every init). On the partitioned
+-- knowledge_units the column is added to the parent and inherited by every project partition.
+DO $$
+DECLARE
+    spec TEXT[];
+BEGIN
+    FOREACH spec SLICE 1 IN ARRAY ARRAY[
+        ARRAY['lessons', 'confidence_score', 'DOUBLE PRECISION NOT NULL DEFAULT 0'],
+        ARRAY['lessons', 'trust_tier', 'TEXT NOT NULL DEFAULT ''candidate'''],
+        ARRAY['lessons', 'confirmation_runs', 'JSONB NOT NULL DEFAULT ''[]''::jsonb'],
+        ARRAY['lessons', 'contradiction_count', 'INT GENERATED ALWAYS AS (contradictions) STORED'],
+        ARRAY['knowledge_units', 'confidence_score', 'DOUBLE PRECISION NOT NULL DEFAULT 1.0'],
+        ARRAY['knowledge_units', 'contradiction_count', 'INT NOT NULL DEFAULT 0'],
+        ARRAY['facts', 'trust_tier', 'TEXT NOT NULL DEFAULT ''raw_authoritative'''],
+        ARRAY['facts', 'confidence_score', 'DOUBLE PRECISION NOT NULL DEFAULT 1.0'],
+        ARRAY['facts', 'contradiction_count', 'INT NOT NULL DEFAULT 0']
+    ] LOOP
+        IF to_regclass(spec[1]) IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = current_schema() AND table_name = spec[1] AND column_name = spec[2]
+        ) THEN
+            EXECUTE format('ALTER TABLE %I ADD COLUMN %I %s', spec[1], spec[2], spec[3]);
+        END IF;
+    END LOOP;
+    IF to_regclass('lessons') IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = to_regclass('lessons') AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%quarantined%'
+    ) THEN
+        ALTER TABLE lessons DROP CONSTRAINT IF EXISTS lessons_status_check;
+        ALTER TABLE lessons ADD CONSTRAINT lessons_status_check CHECK (status IN ('candidate','admitted','quarantined','retired'));
+    END IF;
+END $$;
+-- Phase 5B item 4 (area resolution): created here, after the `scope` column is guaranteed to exist, so an older
+-- database that is migrated in the same run cannot fail on it. Guarded: a schema without kg_edges is left alone.
+-- Additive and idempotent.
+DO $$
+BEGIN
+    IF to_regclass('kg_edges') IS NOT NULL THEN
+        CREATE INDEX IF NOT EXISTS idx_kg_edges_area_resolution ON kg_edges (project_id, snapshot_id, edge_kind, dst_node_id, scope);
     END IF;
 END $$;
 """

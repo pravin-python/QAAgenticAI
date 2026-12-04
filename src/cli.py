@@ -924,6 +924,9 @@ def cmd_chat(
         None, "--provider", help="Override LLM provider dynamically (nvidia | gemini | openai | ollama)"
     ),
     model: Optional[str] = typer.Option(None, "--model", help="Override LLM model name"),
+    resume: Optional[str] = typer.Option(
+        None, "--resume", help="Resume a logged chat session by id (see `chat-sessions`); evidence is NOT reused, each turn re-retrieves"
+    ),
 ) -> None:
     """Interactive multi-turn terminal Q&A chat over your Knowledge Base (with live slash commands)."""
     from rich.markdown import Markdown
@@ -931,17 +934,27 @@ def cmd_chat(
 
     settings = get_settings()
     active_project = project or settings.default_project_slug
-    session = KnowledgeChatSession(
-        project_id=active_project,
-        mode=mode,
-        provider_name=provider,
-        model_name=model,
-    )
+    if resume:
+        try:
+            session = KnowledgeChatSession.resume(
+                resume, project_id=project, mode=mode, provider_name=provider, model_name=model
+            )
+        except LookupError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(1)
+        console.print(f"[green]Resumed session `{resume}` with {len(session.history)} earlier turn(s) (no evidence restored).[/green]")
+    else:
+        session = KnowledgeChatSession(
+            project_id=active_project,
+            mode=mode,
+            provider_name=provider,
+            model_name=model,
+        )
 
     console.print(
         Panel(
             f"[bold green]QAAgenticAI Interactive Q&A Chat[/bold green]\n"
-            f"Project: [cyan]{session.project_id}[/cyan] · Mode: [cyan]{session.mode}[/cyan] · "
+            f"Project: [cyan]{session.project_id}[/cyan] · Session: [cyan]{session.session_id}[/cyan] · Mode: [cyan]{session.mode}[/cyan] · "
             f"Provider: [cyan]{session.provider_name or 'default (.env)'}[/cyan]\n"
             f"[dim]Commands: /mode <auto|single|team|teach>  /provider <name>  /project <slug>  /projects  /status  /clear  /exit[/dim]",
             title="Live Grounded Knowledge Base",
@@ -1167,6 +1180,52 @@ def cmd_telemetry(
     init_database(get_settings().database_url)
     out = summarize_telemetry(project_id=project)
     console.print(Panel(JSON.from_data(out), title=f"Query Telemetry: {project}"))
+
+
+@app.command("chat-sessions")
+def cmd_chat_sessions(
+    project: Optional[str] = typer.Option(None, "--project", "-p", help="Only sessions of this project"),
+    limit: int = typer.Option(20, "--limit", help="How many sessions to list (newest first)"),
+) -> None:
+    """List logged chat sessions (from chat_turn_log) that `chat --resume <session_id>` can continue (Phase 5B/5F)."""
+    from qa_agent.session_memory import list_chat_sessions
+
+    init_database(get_settings().database_url)
+    rows = list_chat_sessions(project_id=project, limit=limit)
+    console.print(Panel(JSON.from_data({"count": len(rows), "sessions": rows}, default=str), title="Chat sessions"))
+
+
+@app.command("ingest-runs")
+def cmd_ingest_runs(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    limit: int = typer.Option(20, "--limit", help="How many runs to list (newest first)"),
+) -> None:
+    """Show ingest runs with their step checkpoints and in-flight snapshots with a stale verdict (Phase 5B durability)."""
+    from src.db.checkpoints import list_in_flight, list_ingest_runs
+    from src.db.connection import get_connection
+
+    settings = get_settings()
+    init_database(settings.database_url)
+    with get_connection(settings.database_url) as conn:
+        out = {"runs": list_ingest_runs(project, conn=conn, limit=limit), "in_flight": list_in_flight(conn, project, settings=settings)}
+    console.print(Panel(JSON.from_data(out, default=str), title=f"Ingest runs: {project}"))
+
+
+@app.command("clear-stale-snapshots")
+def cmd_clear_stale_snapshots(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Only report what would be marked failed"),
+    stale_minutes: Optional[int] = typer.Option(None, "--stale-minutes", help="No-heartbeat limit (default INGEST_STALE_BUILDING_MINUTES)"),
+    force: bool = typer.Option(False, "--force", help="Also clear a build whose owner still looks alive (never the active snapshot)"),
+    restore: bool = typer.Option(False, "--restore", help="If the crashed build damaged the ACTIVE snapshot, roll its archive back into a NEW snapshot"),
+) -> None:
+    """Mark crashed `building` snapshots failed so they stop blocking `reconcile --repair`. Never deletes rows or the active snapshot."""
+    from src.db.checkpoints import clear_stale_building
+
+    settings = get_settings()
+    init_database(settings.database_url)
+    out = clear_stale_building(project, settings=settings, stale_after_minutes=stale_minutes, force=force, dry_run=dry_run, restore=restore)
+    console.print(Panel(JSON.from_data(out, default=str), title=f"Clear stale building snapshots: {project}"))
 
 
 def main() -> None:

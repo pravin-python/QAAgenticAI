@@ -55,6 +55,10 @@ class WiringContext:
         self.facts: List[Dict[str, Any]] = []
         self.notes: List[Dict[str, Any]] = []
         self.children: Dict[str, List[str]] = {}
+        # Phase 5C/5E: property updates for nodes owned by another pass (for example a PHP controller class), and
+        # extra repo-relative files (selected vendor plugin files) that the directory walk skips
+        self.annotations: Dict[str, Dict[str, Any]] = {}
+        self.extra_files: List[str] = []
         self._build_hierarchy()
 
     # -- discovery ------------------------------------------------------
@@ -71,6 +75,11 @@ class WiringContext:
                     continue
                 found.append(full.relative_to(self.repo_dir).as_posix())
         found += self._scan_vendor_and_acceptance_mftf(set(found))
+        have = set(found)
+        for rel in self.extra_files:  # Phase 5E: files of classified paid / free vendor plugins (never vendor/magento/*)
+            if rel not in have and (self.repo_dir / rel).is_file():
+                found.append(rel)
+                have.add(rel)
         self.files = found
 
     def _scan_vendor_and_acceptance_mftf(self, have: Set[str]) -> List[str]:
@@ -221,6 +230,19 @@ class WiringContext:
         existing["props"].update({k: v for k, v in props.items() if v is not None})
         if provenance == "EXTRACTED":
             existing["provenance"] = "EXTRACTED"
+
+    def annotate(self, node_id: str, **props: Any) -> None:
+        """Add properties to a node that may be created by another pass (merged by the analyzer; lists are unioned)."""
+        slot = self.annotations.setdefault(node_id, {})
+        for k, v in props.items():
+            if v is None:
+                continue
+            if isinstance(v, list) and isinstance(slot.get(k), list):
+                slot[k] = list(dict.fromkeys(slot[k] + v))
+            else:
+                slot[k] = v
+        if node_id in self.nodes:
+            self.nodes[node_id]["properties"].update({k: slot[k] for k in props if k in slot})
 
     def note(self, kind: str, path: Optional[str], line: Optional[int], detail: str) -> None:
         self.notes.append({"kind": kind, "path": path, "line": line, "detail": detail})

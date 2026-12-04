@@ -4,7 +4,7 @@
 >
 > **Rule used throughout:** where an older document and the code disagree, this guide follows the code. Every feature is marked **(built)** or **(planned)**. Appendix A lists the places where the older documents are wrong or ahead of the code.
 >
-> **Status update, 2026-12-04 (later the same day):** the Phase 5F items of doc 10 were then implemented in the code: the business glossary (`glossary-*` commands), `reconcile` and `gc`, the exact-match answer cache (off by default), query telemetry, `fast_model` for the query rewrite (plus an opt-in shadow mode), and chat tool-result clearing with a durable turn log. **Still not built:** the CI workflow and regression gate (no `.github/`), the retrieval-result cache, session summarisation and durable session resume. **None of the new pieces has been measured yet** (no eval of the glossary, no timing or cost gain). Where the text below still says "planned" for these items, read it as "built, unmeasured"; the main places are corrected, Part 6 has the detail.
+> **Status update, 2026-12-04 (later the same day):** the Phase 5F items of doc 10 and Phase 5B durability work were implemented in the code: the business glossary (`glossary-*` commands, with auto-proposal on ingest), `reconcile` and `gc`, the exact-match answer cache (off by default), query telemetry, `fast_model` for the query rewrite (plus an opt-in shadow mode), chat tool-result clearing with a durable `chat_turn_log`, durable `chat --resume` + `chat-sessions`, optional Step-2 session summarisation (`ENABLE_SESSION_SUMMARY`, off by default), PostgreSQL step checkpointing + interrupt/resume (`ingest-runs`, `clear-stale-snapshots`), snapshot-isolated re-ingest (active snapshot units stay visible while a new snapshot builds), Gate #6 (PDF bookmarks vs headings) + optional Tesseract/VLM OCR fallback + quarantine flags in retrieval. **Optional / not built:** the `.github/workflows/` CI gate (kept in docs as **low-priority / optional for solo-developer workflows** — run `pytest` & `qa_kb.py eval` locally instead) and the retrieval-result cache. **Eval measurements still pending** (glossary lift, timing/cost gain). Where the text below still says "planned" for these items, read it as "built, unmeasured"; the main places are corrected, Part 6 has the detail.
 >
 > The original documents 00 to 10 are kept in [archive/](archive/README.md) as detail references (Appendix B). If a detail here and in an original differ, trust this guide and the code.
 
@@ -112,19 +112,19 @@ flowchart LR
 - Check and improve: `eval`, `golden-draft`, `smoke-test`, `tune-fusion`, `framework-check`.
 - Operate: snapshots (`snapshot-show`, `snapshot-rollback`), webhooks, generated tests (`run-generated-tests`, `promote-tests`), `record-test-run`.
 
-The complete list of commands is in Part 5, section 5.3 (46 when first counted; 55 after Phase 5F added `glossary-propose`, `glossary-add`, `glossary-approve`, `glossary-check`, `glossary-sync`, `glossary-list`, `reconcile`, `gc`, `telemetry`).
+The complete list of commands is in Part 5, section 5.3 (46 when first counted; 55 after Phase 5F added `glossary-propose`, `glossary-add`, `glossary-approve`, `glossary-check`, `glossary-sync`, `glossary-list`, `reconcile`, `gc`, `telemetry`; **58** after Phase 5B/5F durability added `chat-sessions`, `ingest-runs`, `clear-stale-snapshots`).
 
 ### 0.6 Built and planned at a glance
 
 | Area | Built today | Planned (not in the code) |
 |---|---|---|
-| Ingestion | Repo, BRD and book parsing, secrets gate, page gates, embeddings with 422 bisect, wiki and `graph.html` | Composer/paid-plugin classifier, schema and API-contract extractors, vision triage |
-| Storage | Per-project partitions, atomic snapshots, snapshot archive and rollback, optional HNSW index | Closing old rows with `valid_until` (the columns and filters exist, nothing sets a value yet) |
-| Retrieval | BM25 or FTS, trigram symbol search, vector search, RRF, reranker, graph, facts, exact reader, Hinglish rewrite (`fast_model`), **human-approved business glossary expansion (lexical/symbol)**, **opt-in exact-match re-verified `query_cache` (off by default)** | Retrieval-result cache, shadow-promoted answer routing, automatic CRAG loop |
+| Ingestion | Repo, BRD and book parsing, secrets gate, 6 page gates (incl. Gate #6 PDF bookmarks), optional Tesseract/VLM OCR fallback (`ENABLE_PDF_OCR`, off by default), step-level PostgreSQL checkpointing & interrupt-resume (`ingest_runs`/`ingest_checkpoints`), embeddings with 422 bisect & batched resume, wiki and `graph.html` | Composer/paid-plugin classifier (live tuning), live webhook runs |
+| Storage | Per-project partitions, atomic snapshots with snapshot-isolated re-ingest (active snapshot units stay visible while building), snapshot archive and rollback, stale `building` snapshot recovery (`clear-stale-snapshots`), optional HNSW index | Closing old rows with `valid_until` (the columns and filters exist, nothing sets a value yet) |
+| Retrieval | BM25 or FTS, trigram symbol search, vector search, RRF, reranker, graph, facts, exact reader, quarantine & OCR flags surfaced on search/`read_source` results, Hinglish rewrite (`fast_model`), **human-approved business glossary expansion (lexical/symbol)**, **opt-in exact-match re-verified `query_cache` (off by default)** | Retrieval-result cache, shadow-promoted answer routing |
 | Verification | Evidence ledger, citation verifier, grounding gate with one retry, per-claim support check (report-only by default) | `<source_data>` sandboxing, mandatory fresh-context critic, two-confirmation lessons |
 | Frameworks | Detection of 18 frameworks, packs with verbatim quote verification, human rule approval, conformance runner, Magento, Django, Laravel, Symfony extractors | Oracle comparison on a real install, pack staleness handling beyond a 90-day age |
 | Integrations | MCP in and out, webhook listener, generated tests and runner, JUnit feedback, GitHub PR review bot, Jira and Linear hooks | Live runs against real GitHub, Jira, Linear |
-| Quality | Eval tools with Wilson 95% intervals; baseline 26/30 (87%), interval 0.70 to 0.95; **deterministic `reconcile` + capped `gc`**, **span timing & repeat-rate `telemetry`**, **session token telemetry + Step-1 tool-result clearing + `chat_turn_log`** | CI workflow and regression gate (`.github/` deferred per user direction), LLM session summarisation |
+| Quality | Eval tools with Wilson 95% intervals; baseline 26/30 (87%), interval 0.70 to 0.95; **deterministic `reconcile` + capped `gc`**, **span timing & repeat-rate `telemetry`**, **session token telemetry + Step-1 tool-result clearing + `chat_turn_log` + durable `chat --resume` + optional Step-2 session summarisation (`ENABLE_SESSION_SUMMARY`)** | Optional / low-priority CI workflow (`.github/` — not needed for solo local dev; run `pytest` & `eval` locally) |
 
 ### 0.7 Ten facts worth remembering
 
@@ -824,6 +824,15 @@ Other points from doc 08: researchers never see private project code. They fetch
 6. **Offline fallback.** `get_embedder(allow_offline_fallback=True)` is used in the ingest, so development can run without API keys. `skip_embeddings` skips this step.
 
 Stats such as `new_embeddings` and `cached_embeddings` are written to the snapshot's `stats_json`. A HNSW (approximate nearest neighbour) index is **opt-in** through `qa_kb.py create-ann-index` and is refused below pgvector 0.8.4. By default, vector search is an exact scan inside the project partition.
+
+**Merged 2026-12-04 (origin commits 75b73fd and e064cd7, with the Phase 5B resumable embedding):**
+
+- **Slices.** Units are embedded and written in slices of `EMBED_FLUSH_SIZE` (default 5000, override with `INGEST_EMBED_FLUSH_SIZE`) so vectors do not pile up in memory. The slice size is only a memory bound: the loop covers every unit, including a project smaller than one slice and a last partial slice. With `run` (Phase 5B) each batch inside a slice is also committed, so an interrupted ingest resumes from the content-hash cache.
+- **Filter (never reaches the embedding API).** Generated assets by path (`*.min.js`, `*.min.css`, `/i18n/*.csv`, `/dev/tests/_files/`), encoded blobs (512 or more contiguous base64-like characters), and **code units** (`code_file`, `code_symbol`) that contain a line longer than 5000 characters. The long-line rule is **code only**: BRD, book, wiki and framework-pack prose stays embeddable. A unit whose vector is already cached is never skipped.
+- **Nothing is hidden.** Every unit that ends without a vector is counted by reason (`generated_asset_path`, `long_line`, `encoded_blob`, `provider_rejected` for a content-safety 400/422 or an empty vector), logged, and written to the published stats as `embedding_skipped` (also in the ingest checkpoint). A unit whose twin with the same content hash was embedded is not counted as skipped. `reconcile` reports `units_without_embedding` (with the unit types) as information, not drift.
+- **Searchable anyway.** A skipped unit is still stored, so the lexical and trigram branches find it; only the vector branch cannot.
+- **`indexed_text` cap.** `insert_units` caps the searchable copy at 100,000 characters (PostgreSQL rejects a tsvector above 1,048,575 bytes, which would abort an ingest). `content` stays verbatim, and a capped unit carries `indexed_text_truncated` in its metadata. In the normal code path the 512 KB file gate already keeps one chunk below that limit; the cap protects the other sources (BRD pages, pack pages, wiring files up to 2 MB).
+- Tests: `tests/test_embed_merge_and_caps.py` (slice boundaries 0, 1, 6, 7, 8, 13, 14, 15 and 5001 units, duplicates across slices, provider refusals, filter scope, cap, reconcile visibility).
 
 ### 2.6 Wiki compilation
 
@@ -2805,7 +2814,7 @@ Honest limits: nothing here has been run against live GitHub, Jira or Linear ser
 
 ### 5.3 CLI reference
 
-Entry point: `python qa_kb.py <command>` (it calls `src/cli.py`, a Typer app named `qa-kb`). `python qa_kb.py --help` lists the commands. There are **55** commands (46 when first counted, plus the nine Phase 5F commands `glossary-propose`, `glossary-add`, `glossary-approve`, `glossary-check`, `glossary-sync`, `glossary-list`, `reconcile`, `gc` and `telemetry`, described with their features in section 6.4), copied from the `@app.command(...)` registrations in `src/cli.py`. Most take `--project` / `-p <slug>`. A separate script `ask_loop.py` runs the same multi-turn chat as the `chat` command.
+Entry point: `python qa_kb.py <command>` (it calls `src/cli.py`, a Typer app named `qa-kb`). `python qa_kb.py --help` lists the commands. There are **58** commands (46 when first counted, plus the nine Phase 5F commands `glossary-propose`, `glossary-add`, `glossary-approve`, `glossary-check`, `glossary-sync`, `glossary-list`, `reconcile`, `gc`, `telemetry`, plus the three Phase 5B/5F durability commands `chat-sessions`, `ingest-runs`, `clear-stale-snapshots`), copied from the `@app.command(...)` registrations in `src/cli.py`. Most take `--project` / `-p <slug>`. A separate script `ask_loop.py` runs the same multi-turn chat as the `chat` command (including `--resume`).
 
 #### 5.3.1 Ingest
 
@@ -2827,7 +2836,8 @@ Entry point: `python qa_kb.py <command>` (it calls `src/cli.py`, a Typer app nam
 | `status` | List projects, or show one project's summary and sources. |
 | `search` | Test hybrid search and reranking directly, without the agent. Scope: `all`, `code`, `brd`, `book`, `wiki`, `framework`. |
 | `ask` | Ask the ADK agent. `--mode` is `auto`, `single`, `team` or `teach`; `--provider` and `--model` override the LLM. |
-| `chat` | Interactive multi-turn Q&A with slash commands (`/mode`, `/provider`, `/project`, `/projects`, `/status`, `/clear`, `/exit`). |
+| `chat` | Interactive multi-turn Q&A with slash commands (`/mode`, `/provider`, `/project`, `/projects`, `/status`, `/clear`, `/exit`) and `--resume <session_id>` (rebuilds history from `chat_turn_log`, never reuses evidence). |
+| `chat-sessions` | List logged chat sessions from `chat_turn_log` that `chat --resume <session_id>` can continue. |
 
 #### 5.3.3 Snapshot and retrieval index
 
@@ -2836,6 +2846,8 @@ Entry point: `python qa_kb.py <command>` (it calls `src/cli.py`, a Typer app nam
 | `snapshots` | List a project's snapshots and which have an archive. |
 | `snapshot-show` | Ask a structured question about an older archived snapshot ("as of"). |
 | `snapshot-rollback` | Publish an archived snapshot as a new snapshot (the replaced state is archived first). `--wiki` also resets the wiki files. |
+| `ingest-runs` | Show ingest runs with their step checkpoints and any in-flight snapshots with a stale verdict. |
+| `clear-stale-snapshots` | Safely mark crashed `building`/`validating` snapshots `failed` (supports `--dry-run`, `--stale-minutes`, `--force`, `--restore`). |
 | `ann-status` | Show pgvector version and per-model HNSW index state. |
 | `create-ann-index` | Build (or with `--drop`, remove) the HNSW index for one embedding model. |
 
@@ -3239,17 +3251,17 @@ Six improvements were proposed for the knowledge base (business glossary, reconc
 
 | # | Change | Decision | Why, in one line | Order |
 |---|---|---|---|---|
-| 6 | Golden set and CI regression gate | **Build first** | Every other change needs a baseline. Today there is no CI (`.github/` does not exist). | 1 |
-| 1 | Business glossary | **Build**, human-authored | Gains are reported for curated term lookup, but the headline F1 figure comes from a different task (traceability). Entries must be checked against the code. | 2 |
-| 2 | Reconciliation and garbage collection | **Build**, report-only first | Drift is real, but cleanup must never delete in the same run that detects. | 3 |
+| 1 | Business glossary | **Built**, human-authored (auto-propose on ingest) | Curated term lookup mapped to verified code symbols/paths; entries checked against the active snapshot. | 1 (Built) |
+| 2 | Reconciliation and garbage collection | **Built**, report-only first + capped GC | Drift is real, but cleanup never deletes in the same run that detects. | 2 (Built) |
 | 4a | Embedding cache | **Already built** (`get_cached_embeddings`) | Keyed by content hash. Nothing to add. | none |
-| 4b | Retrieval-result cache | **Build later**, behind a flag, after measuring | Pinned to snapshot ids, so it cannot go stale. The benefit depends on where latency really is (unmeasured). | 4 |
-| 4c | Answer cache (`query_cache`) | **Redesign** (exact match, re-verify citations, off by default) | A cached answer skips the evidence ledger. A semantic cache is unsafe for citation-verified answers. | 5 |
-| 3a | `fast_model` for query rewrite | **Build** | The rewrite is never cited, so the risk is low. | 4 |
-| 3b | Model routing for answer generation | **Defer** | Needs the golden baseline and a paired comparison showing no loss. | 6 |
-| 5 | Session compaction | **Defer** | Sessions are in-memory and short. No measured degradation yet. | 7 |
+| 3a | `fast_model` for query rewrite | **Built** | The rewrite is never cited, so the risk is low. | 3 (Built) |
+| 4c | Answer cache (`query_cache`) | **Built** (exact match, re-verify citations, off by default) | A cached answer skips the evidence ledger. A semantic cache is unsafe for citation-verified answers. | 4 (Built) |
+| 4b | Retrieval-result cache | **Build later**, behind a flag, after measuring | Pinned to snapshot ids, so it cannot go stale. The benefit depends on where latency really is (unmeasured). | 5 |
+| 3b | Model routing for answer generation | **Shadow hook built; promotion deferred** | Needs a paired comparison showing no loss before turning on. | 6 |
+| 5 | Session compaction | **Step-1 tool clearing + turn log built; summarisation deferred** | Triggered on tokens; clears bulky tool outputs before any lossy summarisation. | 7 |
+| 6 | Golden set and `.github/workflows/` CI gate | **Optional / Low Priority (Solo-Dev)** | Useful later for multi-developer PR workflows; solo developer can run `pytest`, `smoke-test`, and `eval` locally without GitHub Actions overhead. | Optional (Later) |
 
-Build order from the roadmap: (1) golden set and CI gate, (2) glossary, (3) report-only `reconcile`, (4) span timing and `fast_model` for rewrite, (5) caches only if measurements justify them, (6) shadow-mode answer routing, (7) compaction only if sessions prove long.
+Build order (updated for solo-developer workflow): (1) glossary (built), (2) `reconcile` + capped `gc` (built), (3) span timing + `fast_model` rewrite (built), (4) exact re-verified `query_cache` off by default (built), (5) Step-1 session tool-result clearing (built), (6) retrieval cache & answer routing only if telemetry/shadow data justify them, and **(optional / low priority)** `.github/workflows/` CI gate only when moving to multi-developer PR merges.
 
 #### 6.4.2 Key evidence, and where the F1 figure comes from
 
@@ -3273,9 +3285,11 @@ Build order from the roadmap: (1) golden set and CI gate, (2) glossary, (3) repo
 
 For a paired comparison on the same questions the exact McNemar test is used. From the research note's calculation: 5 wins and 0 losses gives p = 0.0625 (not significant); 6 to 0 gives p = 0.031; 7 to 1 gives p = 0.070; 10 to 2 gives p = 0.039. So about **6 or more questions must flip in one direction** before a change stands out from noise. On 30 questions a 2 to 3 question swing is noise. No source gives a minimum golden-set size.
 
-#### 6.4.3 Golden set and CI gate
+#### 6.4.3 Golden set and CI gate (Optional / Low Priority — Solo-Dev Mode)
 
-The gate compares each pull request with a committed baseline. Only deterministic checks may block a merge.
+> **Priority note:** Kept in the documentation for future team/production reference, **not a priority for solo local development**. As a solo developer, running `pytest`, `qa_kb.py smoke-test`, and `qa_kb.py eval` locally gives the same checks without maintaining `.github/workflows/`. Enable GitHub Actions CI only if/when multiple developers merge via PRs.
+
+When enabled later, the gate compares each pull request with a committed baseline. Only deterministic checks may block a merge.
 
 | Check | Deterministic? | Gates a PR? |
 |---|---|---|
@@ -3522,7 +3536,7 @@ The order follows one idea from the research: **measure first, because every lat
 
 1. **Run the live smoke test and record a baseline.** Put a real `NVIDIA_API_KEY` in `.env`. Ingest one real repository and one real BRD. Run `search` and check that `degraded` is empty. Run `ask` and confirm `verdict: grounded` plus an abstention on an out-of-scope question. This clears the "live providers" gap and tests risk 2 in practice.
 2. **Install production-grade search on a real database.** PostgreSQL 17 with `pg_textsearch`, and pgvector at 0.8.4 or later. Then run `create-ann-index` only if volume needs it. This clears risk 1 and risk 3. Produce final baselines only after this step.
-3. **Build the golden set and the CI gate (Phase 5F, first item).** Start with 30 to 50 reviewed questions, about a quarter unanswerable, with a tuning set and a held-out set. Grow toward 200 or more. Add `.github/workflows/` with a pinned pgvector PostgreSQL 17 service, the deterministic retrieval-only gate, and a committed baseline. Add the 10 unanswerable questions that Phase 5A item 1 asks for. Run `tune-fusion` on the tuning set and tune the support-check thresholds.
+3. **Run local golden eval when tuning (CI workflow optional / low priority).** Whenever you want to benchmark retrieval or tune fusion weights, keep a small local golden file (30 to 50 reviewed questions, a quarter unanswerable) and run `qa_kb.py eval` / `tune-fusion` locally. Adding `.github/workflows/` CI automation is **low priority / optional** while working as a solo developer and can be added later only if moving to team PR merges.
 4. **Close the highest security gap: prompt injection (risk 6).** Build Phase 5A item 6: wrap retrieved text in `<source_data>` delimiters and add seeded-injection and seeded-poison items to the golden set. The planned mitigation for the second High risk is not built today.
 5. **Finish what Phase 5A leaves half-done, using the gate to check each change.** Make the critic gate mandatory where `STRICT_SUPPORT` is on, lock `temperature=0.0` for factual calls, log reranker scores, pass Evidence Ledger JSON between specialists, and require two confirmations before a lesson is promoted (adding `quarantined` on contradiction).
 6. **Human work in parallel.** A person approves or rejects the Magento rules (`framework-approve`) and compares the Magento extractor with a real install using `bin/magento` oracles. This promotes `INFERRED` edges to `ORACLE_CONFIRMED` and clears risk 5.

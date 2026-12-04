@@ -9,6 +9,8 @@ from src.db.repository import KnowledgeRepository
 from src.ingestion.git_ingestor import read_repo_lines
 from src.retrieval.evidence import code_citation, doc_citation, get_ledger, normalize_path
 from src.retrieval.hybrid_search import hybrid_search
+from src.retrieval.area_resolution import apply_area_resolution
+from src.retrieval.sandbox import sandboxed
 
 
 def _count(cur: Any, sql: str, params: tuple) -> int:
@@ -37,6 +39,7 @@ def list_projects() -> Dict[str, Any]:
     }
 
 
+@sandboxed("search")
 def search(
     project_id: str,
     query: str,
@@ -85,6 +88,7 @@ def search(
     )
 
 
+@sandboxed("framework_search")
 def framework_search(
     project_id: str,
     query: str,
@@ -120,6 +124,7 @@ def framework_search(
             "citation_rule": "Copy a result's `citation` verbatim. Only citable=true results are evidence; pack articles are navigation aids."}
 
 
+@sandboxed("read_source")
 def read_source(
     project_id: str,
     ref: str,
@@ -153,7 +158,7 @@ def read_source(
                     """
                     SELECT unit_id, source_id, unit_type, symbol_or_path, heading_path,
                            content, commit_sha, line_start, line_end, pdf_page_start, pdf_page_end,
-                           is_generated, trust_tier
+                           is_generated, trust_tier, metadata
                     FROM knowledge_units
                     WHERE project_id = %s AND unit_id = %s
                       AND snapshot_id = %s AND valid_until IS NULL
@@ -179,7 +184,8 @@ def read_source(
                     citable = not row["is_generated"]
                     if citable and ledger is not None:
                         ledger.add_doc(row["source_id"], row["pdf_page_start"], p_end, origin="read_source")
-                return {
+                rmeta = row.get("metadata") or {}
+                out_unit: Dict[str, Any] = {
                     "source_type": row["unit_type"],
                     "ref": row["symbol_or_path"] or row["unit_id"],
                     "citation": citation,
@@ -190,8 +196,16 @@ def read_source(
                     "pdf_page_start": row["pdf_page_start"],
                     "pdf_page_end": row["pdf_page_end"],
                     "is_generated": row["is_generated"],
+                    "trust_tier": row.get("trust_tier"),
                     "content": row["content"],
                 }
+                if rmeta.get("quarantined"):
+                    out_unit["quarantined"] = True
+                    if rmeta.get("quarantined_pages"):
+                        out_unit["quarantined_pages"] = list(rmeta["quarantined_pages"])
+                if rmeta.get("ocr"):
+                    out_unit["ocr"] = True
+                return out_unit
 
             # 2. BRD / Document page lookup (accepts 'brd_page:12', 'doc:<source_id> p.12-13',
             #    or 'brd_page:<source_id> p.12-13')
@@ -223,7 +237,7 @@ def read_source(
                 cur.execute(
                     f"""
                     SELECT unit_id, source_id, symbol_or_path, heading_path, content,
-                           pdf_page_start, pdf_page_end, is_generated
+                           pdf_page_start, pdf_page_end, is_generated, trust_tier, metadata
                     FROM knowledge_units
                     WHERE project_id = %s
                       AND snapshot_id = %s
@@ -243,17 +257,24 @@ def read_source(
                 for r in rows:
                     if ledger is not None and not r["is_generated"]:
                         ledger.add_doc(r["source_id"], r["pdf_page_start"], r["pdf_page_end"], origin="read_source")
-                    sections.append(
-                        {
-                            "unit_id": r["unit_id"],
-                            "source_id": r["source_id"],
-                            "heading_path": r["heading_path"],
-                            "pages": f"{r['pdf_page_start']}-{r['pdf_page_end']}",
-                            "citation": doc_citation(r["source_id"], r["pdf_page_start"], r["pdf_page_end"]),
-                            "citable": not r["is_generated"],
-                            "content": r["content"],
-                        }
-                    )
+                    rmeta = r.get("metadata") or {}
+                    sec_item: Dict[str, Any] = {
+                        "unit_id": r["unit_id"],
+                        "source_id": r["source_id"],
+                        "heading_path": r["heading_path"],
+                        "pages": f"{r['pdf_page_start']}-{r['pdf_page_end']}",
+                        "citation": doc_citation(r["source_id"], r["pdf_page_start"], r["pdf_page_end"]),
+                        "citable": not r["is_generated"],
+                        "trust_tier": r.get("trust_tier"),
+                        "content": r["content"],
+                    }
+                    if rmeta.get("quarantined"):
+                        sec_item["quarantined"] = True
+                        if rmeta.get("quarantined_pages"):
+                            sec_item["quarantined_pages"] = list(rmeta["quarantined_pages"])
+                    if rmeta.get("ocr"):
+                        sec_item["ocr"] = True
+                    sections.append(sec_item)
                 return {
                     "source_type": "brd_page",
                     "page_start": page_start,
@@ -393,16 +414,22 @@ def _match_wiring_nodes(cur: Any, project_id: str, snap_id: int, target: str, ki
 
 
 def _wiring_operation(
-    cur: Any, op: str, project_id: str, snap_id: int, target: str, depth: int,
+    cur: Any, op: str, project_id: str, snap_id: int, target: str, depth: int, area: str = "",
 ) -> Dict[str, Any]:
     """Framework wiring queries over kg_edges. Rows carry scope (area), provenance and the declaring file:line."""
     php = ["php_class", "php_interface", "php_trait", "php_enum", "php_method", "php_external", "php_external_method", "mg_virtual_type"]
     base = {"operation": op, "target": target, "note": "Declared wiring only: module load order, plugin execution order and runtime state are not resolved. Read the cited lines with read_source before citing them."}
+    wanted_area = (area or "").strip().lower()
+    allowed_scopes = sorted({wanted_area, "global"}) if wanted_area else None
 
     def edges_where(condition: str, params: List[Any], limit: int = 80) -> List[Dict[str, Any]]:
+        scope_clause = "AND e.scope = ANY(%s)" if allowed_scopes is not None else ""
+        sql_params: List[Any] = [project_id, snap_id, *params]
+        if allowed_scopes is not None:
+            sql_params.append(allowed_scopes)
         cur.execute(
-            f"SELECT {EDGE_COLUMNS} {EDGE_JOINS} WHERE e.project_id = %s AND e.snapshot_id = %s AND {condition} ORDER BY e.scope, e.edge_kind, s.name LIMIT {limit}",
-            [project_id, snap_id, *params],
+            f"SELECT {EDGE_COLUMNS} {EDGE_JOINS} WHERE e.project_id = %s AND e.snapshot_id = %s AND {condition} {scope_clause} ORDER BY e.scope, e.edge_kind, s.name LIMIT {limit}",
+            sql_params,
         )
         return _with_hints(list(cur.fetchall()))
 
@@ -462,16 +489,24 @@ def _wiring_operation(
         if not starts:
             return {**base, "matches": [], "message": "No matching route, controller or layout handle. Try a route id, a front name or a controller class."}
         hops = min(int(depth), 8) if depth and int(depth) > 2 else 6  # the default depth of 2 is too shallow for a request path
+        scope_clause = "AND e.scope = ANY(%s)" if allowed_scopes is not None else ""
+        rt_params: List[Any] = [project_id, snap_id, [n["node_id"] for n in starts], ROUTE_TRACE_KINDS]
+        if allowed_scopes is not None:
+            rt_params.append(allowed_scopes)
+        rt_params.extend([project_id, snap_id, ROUTE_TRACE_KINDS, hops])
+        if allowed_scopes is not None:
+            rt_params.append(allowed_scopes)
+        rt_params.extend([project_id, snap_id, project_id, snap_id])
         cur.execute(
             f"""
             WITH RECURSIVE walk(src, dst, kind, scope, tag, ev, props, hop) AS (
                 SELECT e.src_node_id, e.dst_node_id, e.edge_kind, e.scope, e.provenance_tag, e.evidence_span, e.properties, 1
                 FROM kg_edges e
-                WHERE e.project_id = %s AND e.snapshot_id = %s AND e.src_node_id = ANY(%s) AND e.edge_kind = ANY(%s)
+                WHERE e.project_id = %s AND e.snapshot_id = %s AND e.src_node_id = ANY(%s) AND e.edge_kind = ANY(%s) {scope_clause}
               UNION
                 SELECT e.src_node_id, e.dst_node_id, e.edge_kind, e.scope, e.provenance_tag, e.evidence_span, e.properties, w.hop + 1
                 FROM kg_edges e JOIN walk w ON e.src_node_id = w.dst
-                WHERE e.project_id = %s AND e.snapshot_id = %s AND e.edge_kind = ANY(%s) AND w.hop < %s
+                WHERE e.project_id = %s AND e.snapshot_id = %s AND e.edge_kind = ANY(%s) AND w.hop < %s {scope_clause}
             )
             SELECT DISTINCT ON (w.src, w.dst, w.kind, w.scope) w.hop, w.kind AS edge_kind, w.scope, w.tag AS provenance_tag,
                    w.ev AS evidence_span, w.props AS properties, s.name AS src_name, d.name AS dst_name
@@ -481,7 +516,7 @@ def _wiring_operation(
             ORDER BY w.src, w.dst, w.kind, w.scope, w.hop
             LIMIT 200
             """,
-            (project_id, snap_id, [n["node_id"] for n in starts], ROUTE_TRACE_KINDS, project_id, snap_id, ROUTE_TRACE_KINDS, hops, project_id, snap_id, project_id, snap_id),
+            rt_params,
         )
         steps = sorted(_with_hints(list(cur.fetchall())), key=lambda r: (r["hop"], r["src_name"]))
         return {**base, "matched_nodes": starts, "steps": steps}
@@ -494,11 +529,13 @@ def _wiring_operation(
     return {**base, "matched_nodes": nodes, "edges": edges_where("e.edge_kind <> 'contains' AND (e.src_node_id = ANY(%s) OR e.dst_node_id = ANY(%s))", [ids, ids])}
 
 
+@sandboxed("graph")
 def graph(
     project_id: str,
     operation: str,
     target: str = "",
     depth: int = 2,
+    area: str = "",
 ) -> Dict[str, Any]:
     """
     Query the deterministic code knowledge graph for structural dependencies and framework wiring.
@@ -513,6 +550,9 @@ def graph(
             'wiring' (every non-structural edge of a node).
         target: Symbol name, fully qualified class name, file path, node_id, or community slug.
         depth: Traversal hops (1-4) for 'affected'; up to 8 for 'route_trace'.
+        area: Optional configuration area for wiring ('frontend', 'adminhtml', 'graphql', ...). Without it, every area is
+            returned with `(area=<scope>)` qualifiers and `area_ambiguity: true` when one class is configured in several
+            areas; the result is never silently read as 'global'. State the qualifier when you cite a row.
     """
     settings = get_settings()
     with get_connection(settings.database_url) as conn:
@@ -525,7 +565,7 @@ def graph(
 
             op = operation.lower().strip()
             if op in WIRING_OPERATIONS:
-                return _wiring_operation(cur, op, project_id, snap_id, target, int(depth))
+                return apply_area_resolution(_wiring_operation(cur, op, project_id, snap_id, target, int(depth), area=area), area)
             if op == "communities":
                 cur.execute(
                     """
@@ -633,6 +673,7 @@ def graph(
             }
 
 
+@sandboxed("query_facts")
 def query_facts(
     project_id: str,
     query_type: str,

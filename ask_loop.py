@@ -50,14 +50,33 @@ def main() -> None:
         help="Optional provider override (nvidia | gemini | openai | ollama)",
     )
     parser.add_argument("--model", default=None, help="Optional model name override")
+    parser.add_argument(
+        "--resume",
+        default=None,
+        help="Resume a logged chat session by id (list them with `qa_kb.py chat-sessions`); evidence is NOT reused",
+    )
     args = parser.parse_args()
 
-    session = KnowledgeChatSession(
-        project_id=args.project,
-        mode=args.mode,
-        provider_name=args.provider,
-        model_name=args.model,
-    )
+    if args.resume:
+        try:
+            session = KnowledgeChatSession.resume(
+                args.resume,
+                project_id=args.project if "--project" in sys.argv or "-p" in sys.argv else None,
+                mode=args.mode,
+                provider_name=args.provider,
+                model_name=args.model,
+            )
+        except LookupError as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise SystemExit(1)
+        console.print(f"[green]Resumed session `{args.resume}` with {len(session.history)} earlier turn(s) (no evidence restored).[/green]")
+    else:
+        session = KnowledgeChatSession(
+            project_id=args.project,
+            mode=args.mode,
+            provider_name=args.provider,
+            model_name=args.model,
+        )
 
     projects_data = list_projects().get("projects", [])
     proj_names = ", ".join(p["project_id"] for p in projects_data) or "(none)"
@@ -66,6 +85,7 @@ def main() -> None:
         Panel(
             f"[bold green]QAAgenticAI — Interactive Q&A Loop[/bold green]\n"
             f"Active Project : [cyan]{session.project_id}[/cyan]\n"
+            f"Session ID     : [cyan]{session.session_id}[/cyan]\n"
             f"Available KBs  : [dim]{proj_names}[/dim]\n"
             f"Mode / Provider: [cyan]{session.mode}[/cyan] / [cyan]{session.provider_name or 'default (.env)'}[/cyan]\n\n"
             f"[dim]Commands: /project <slug>  /mode <auto|single|team|teach>  /provider <name>  /status  /clear  exit[/dim]",

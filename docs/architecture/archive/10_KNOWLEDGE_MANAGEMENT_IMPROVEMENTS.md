@@ -4,7 +4,7 @@
 > This document records, for each one: **what research says, what we decided, how the flow works in this codebase, how it can fail, and how we will know it worked.**
 > It is the design and evidence companion of **Phase 5F** in [03_IMPLEMENTATION_ROADMAP.md](03_IMPLEMENTATION_ROADMAP.md). Where earlier documents (00, 02, 03, 08, 09, README) state numbers or behaviours that this document corrects, the correction is listed in section 9.
 >
-> **Status (2026-12-04): Sections 2–6 are BUILT & TESTED** (`src/ingestion/glossary.py`, `src/ingestion/reconciler.py`, `src/retrieval/query_cache.py`, `providers.yaml` `fast_model`, `qa_agent/chat_session.py` tool-result clearing & `chat_turn_log`, verified by `tests/test_phase5f_kb_improvements.py`). **Section 7 (Golden dataset + GitHub Actions CI gate) is intentionally skipped/deferred per user direction.**
+> **Status (2026-12-04): Sections 2–6 are BUILT & TESTED** (`src/ingestion/glossary.py` with auto-propose on ingest, `src/ingestion/reconciler.py`, `src/retrieval/query_cache.py`, `providers.yaml` `fast_model`, `qa_agent/chat_session.py` tool-result clearing & `chat_turn_log`, verified by `tests/test_phase5f_kb_improvements.py`). **Section 7 (`.github/workflows/` CI gate) is kept for reference as Optional / Low Priority (solo-developer workflow runs `pytest` & `qa_kb.py eval` locally instead).**
 >
 > **Research notes (sources, with `official` / `paper` / `vendor-blog` / `community` tags and listed gaps):**
 > [glossary](../../research_notes/KB%20management%20improvements/business_glossary_and_domain_vocabulary.md) ·
@@ -19,7 +19,7 @@
 
 | # | Change | Decision | Why, in one line | Order |
 |---|---|---|---|---|
-| 6 | Golden dataset + CI regression gate | **Build first** | Every other change needs a baseline to be judged against; today there is no CI at all (`.github/` does not exist). | 1 |
+| 6 | Golden dataset + `.github/workflows/` CI gate | **Optional / Low Priority (Solo-Dev)** | Kept as reference for future multi-developer PR workflows; solo developer runs `pytest`, `smoke-test`, and `eval` locally instead. | Optional (Later) |
 | 1 | Business glossary | **Build, human-authored** | Real gains are reported for curated term lookup, but the headline F1 0.06 to 0.86 comes from a different task (traceability, section 2.1). Entries must be checked against the code. | 2 |
 | 2 | Reconciliation / GC | **Build, report-only first** | Drift is real (missed webhooks, force-push), but the cleanup must never delete in the same run that detects. | 3 |
 | 4a | Embedding cache | **Already built** (`get_cached_embeddings`) | Keyed by content hash; nothing to add. | — |
@@ -349,7 +349,9 @@ flowchart TD
 
 ---
 
-## 7. Golden dataset and regression gate in CI
+## 7. Golden dataset and regression gate in CI *(Optional / Low Priority — Solo-Dev Reference)*
+
+> **Priority note:** Because this project is currently developed by a solo developer, GitHub Actions CI (`.github/workflows/`) is **optional and low priority** — not a blocker or prerequisite. Run `pytest`, `qa_kb.py smoke-test`, and `qa_kb.py eval` locally as needed, and revisit this section only when moving to a multi-developer PR workflow.
 
 ### 7.1 What exists
 

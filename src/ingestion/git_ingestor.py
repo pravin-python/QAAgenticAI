@@ -208,3 +208,109 @@ def extract_repo_manifests(repo_dir: Path, commit_sha: str) -> List[Dict[str, An
             _add("deployment", "containers", "has_config", df, df)
 
     return facts
+
+
+# ----------------------------------------------------------------------
+# Phase 5C, signal 5: bug-fix hotspot mining from git history (deterministic, local `git log` only)
+# ----------------------------------------------------------------------
+FIX_PREFIX = re.compile(r"^\s*(?:fix|bug|bugfix|hotfix)(?:\([^)]*\))?!?\s*:", re.I)
+FIX_KEYWORD = re.compile(r"\b(?:fix(?:es|ed|ing)?|bug(?:fix(?:es)?)?|hotfix|regression|defect|crash)\b", re.I)
+EXPOSURE_PATH = re.compile(r"(payment|checkout|order|cart|quote|billing|invoice|refund|tax|shipping|coupon|promo|price|auth|login|session|webhook|stripe|paypal)", re.I)
+HOTSPOT_SKIP = re.compile(r"(^|/)(vendor|node_modules|dist|build|generated|var|\.git)/|\.lock$|package-lock\.json$|\.min\.(js|css)$|\.(png|jpe?g|gif|svg|ico|woff2?|ttf|map|pdf)$", re.I)
+
+
+def _plain(text: str, limit: int = 140) -> str:
+    """A commit subject is untrusted text: one short line, no backticks, markdown or control characters."""
+    cleaned = re.sub(r"[`\x00-\x1f\x7f|<>\[\]]", " ", text or "")
+    return re.sub(r"\s+", " ", cleaned).strip()[:limit]
+
+
+def mine_bugfix_hotspots(repo_dir: Path, max_commits: int = 2000, top_files: int = 150) -> Dict[str, Any]:
+    """
+    Files that bug-fix commits keep touching (`fix:` / `bug:` prefixes weigh 1.0, a fix/bug keyword anywhere in the subject 0.6),
+    with a 0-100 `risk_score`: 70% fix weight, 30% commit churn (both relative to the busiest file), plus an exposure bonus of
+    up to 20 for payment / checkout / order / auth paths. The score ranks files for regression priority; it is not a probability.
+
+    Also returns *candidate* lesson seeds (files with two or more fix commits). A seed is never a lesson: it stays hidden
+    (`status: candidate`, `visible: false`) until the lesson gate admits one after a verified fail-then-pass run.
+    A shallow clone only has the commits it has; `meta` says how many were read.
+    """
+    repo = Path(repo_dir)
+    meta: Dict[str, Any] = {"commits_read": 0, "fix_commits": 0, "shallow": None, "reason": None, "max_commits": max_commits}
+    if not (repo / ".git").exists():
+        meta["reason"] = "no .git directory (history unavailable)"
+        return {"hotspots": [], "lesson_seeds": [], "meta": meta}
+    try:
+        shallow = _run_git(["rev-parse", "--is-shallow-repository"], cwd=repo)
+        meta["shallow"] = shallow.strip() == "true"
+        raw = _run_git(["log", "--no-merges", f"-n{int(max_commits)}", "--numstat", "--date=short", "--pretty=format:@@%H%x1f%ad%x1f%an%x1f%s"], cwd=repo)
+    except Exception as exc:
+        meta["reason"] = f"git log failed: {_plain(str(exc), 120)}"
+        return {"hotspots": [], "lesson_seeds": [], "meta": meta}
+
+    per_file: Dict[str, Dict[str, Any]] = {}
+    commit: Optional[Dict[str, Any]] = None
+    for line in raw.splitlines():
+        if line.startswith("@@"):
+            sha, date, author, subject = (line[2:].split("\x1f") + ["", "", "", ""])[:4]
+            weight = 1.0 if FIX_PREFIX.search(subject) else (0.6 if FIX_KEYWORD.search(subject) else 0.0)
+            commit = {"sha": sha, "date": date, "author": author, "subject": _plain(subject), "weight": weight}
+            meta["commits_read"] += 1
+            if weight:
+                meta["fix_commits"] += 1
+            continue
+        parts = line.split("\t")
+        if commit is None or len(parts) != 3:
+            continue
+        added, deleted, path = parts
+        if "=>" in path or HOTSPOT_SKIP.search(path) or not (repo / path).is_file():
+            continue  # renamed, third-party, generated or no longer in the tree
+        rec = per_file.setdefault(path, {"path": path, "commits": 0, "fix_weight": 0.0, "fix_commits": [], "lines": 0, "authors": set()})
+        rec["commits"] += 1
+        rec["lines"] += (int(added) if added.isdigit() else 0) + (int(deleted) if deleted.isdigit() else 0)
+        rec["authors"].add(commit["author"])
+        if commit["weight"]:
+            rec["fix_weight"] += commit["weight"]
+            rec["fix_commits"].append({"sha": commit["sha"], "date": commit["date"], "subject": commit["subject"], "match": "prefix" if commit["weight"] == 1.0 else "keyword"})
+
+    max_fix = max((r["fix_weight"] for r in per_file.values()), default=0.0)
+    max_commits_file = max((r["commits"] for r in per_file.values()), default=0)
+    hotspots: List[Dict[str, Any]] = []
+    for rec in per_file.values():
+        exposure = 20 if EXPOSURE_PATH.search(rec["path"]) else 0
+        base = 0.0
+        if max_fix > 0 and rec["fix_weight"]:
+            base = 70.0 * rec["fix_weight"] / max_fix + 30.0 * (rec["commits"] / max_commits_file if max_commits_file else 0.0)
+        score = int(min(100, round(base + (exposure if rec["fix_weight"] else min(exposure, 15)))))
+        if score <= 0:
+            continue
+        hotspots.append({
+            "path": rec["path"], "risk_score": score, "fix_commits": len(rec["fix_commits"]), "fix_weight": round(rec["fix_weight"], 2), "commits": rec["commits"],
+            "churn_lines": rec["lines"], "authors": len(rec["authors"]), "exposure": bool(exposure),
+            "last_fix": rec["fix_commits"][0] if rec["fix_commits"] else None, "recent_fixes": rec["fix_commits"][:5],
+            "basis": "fix-commit weight and churn" if rec["fix_weight"] else "payment/auth path exposure only (no fix commits in the history read)",
+        })
+    hotspots.sort(key=lambda h: (-h["risk_score"], -h["fix_commits"], h["path"]))
+    hotspots = hotspots[:top_files]
+    seeds = [{
+        "file": h["path"], "status": "candidate", "visible": False, "requires": "verified fail-then-pass run through the lesson gate",
+        "evidence_commits": [c["sha"][:10] for c in h["recent_fixes"]], "subjects": [c["subject"] for c in h["recent_fixes"][:3]],
+        "hypothesis": f"{h['path']} was changed by {h['fix_commits']} bug-fix commit(s); regressions in this file are likely to recur",
+    } for h in hotspots if h["fix_commits"] >= 2][:25]
+    return {"hotspots": hotspots, "lesson_seeds": seeds, "meta": meta}
+
+
+def hotspot_facts(result: Dict[str, Any], commit_sha: str) -> List[Dict[str, Any]]:
+    """`bugfix_hotspot` facts (visible to the wiki) and `lesson_candidate` facts (scope `candidate`: hidden, never cited)."""
+    facts: List[Dict[str, Any]] = []
+    for h in result["hotspots"]:
+        fid = hashlib.sha256(f"hotspot:{h['path']}".encode()).hexdigest()[:20]
+        facts.append({"fact_id": f"fact_hs_{fid}", "fact_type": "bugfix_hotspot", "subject_key": h["path"], "predicate": "risk_score", "object_value": h,
+                      "evidence_unit_id": None, "evidence_span": f"{h['path']}:1@{commit_sha[:10]}", "confidence_tag": "INFERRED", "scope": "repo"})
+    for s in result["lesson_seeds"]:
+        fid = hashlib.sha256(f"seed:{s['file']}".encode()).hexdigest()[:20]
+        facts.append({"fact_id": f"fact_ls_{fid}", "fact_type": "lesson_candidate", "subject_key": s["file"], "predicate": "candidate_seed", "object_value": s,
+                      "evidence_unit_id": None, "evidence_span": f"{s['file']}:1@{commit_sha[:10]}", "confidence_tag": "INFERRED", "scope": "candidate"})
+    facts.append({"fact_id": "fact_hs_meta", "fact_type": "bugfix_hotspot_meta", "subject_key": "history", "predicate": "mined", "object_value": result["meta"],
+                  "evidence_unit_id": None, "evidence_span": f".git:1@{commit_sha[:10]}", "confidence_tag": "EXTRACTED", "scope": "repo"})
+    return facts

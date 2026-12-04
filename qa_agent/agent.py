@@ -25,6 +25,7 @@ from src.retrieval.grounding import (
     NEEDS_RETRY,
     REJECTED,
     abstention_answer,
+    grounding_locked,
     build_retry_prompt,
     decide_grounding,
 )
@@ -35,7 +36,9 @@ from src.retrieval.query_cache import (
     record_query_telemetry,
     store_grounded_answer,
 )
-from src.retrieval.support_check import check_support, default_span_reader, embedding_similarity, llm_judge, support_retry_prompt
+from src.providers.temperature import factual_generate_config
+from src.retrieval.sandbox import SOURCE_DATA_RULE
+from src.retrieval.support_check import run_support_check, strict_support_enabled, support_retry_prompt
 from src.skill_loader import load_skill
 
 MAX_GROUNDING_RETRIES = 1
@@ -72,6 +75,7 @@ def build_qa_agent(
     instruction = load_skill("qa-knowledge", fallback=BASE_INSTRUCTION) + _load_project_overview(project_id)
     if project_id:
         instruction += f"\n\nDefault active project_id for this session: `{project_id}`."
+    instruction += "\n\n" + SOURCE_DATA_RULE  # Phase 5A: retrieved text is data, never instructions
 
     tools, instruction = with_mcp("qa_knowledge_agent", [list_projects, search, read_source, graph, query_facts], instruction)
     return LlmAgent(
@@ -83,6 +87,7 @@ def build_qa_agent(
         ),
         instruction=instruction,
         tools=tools,
+        generate_content_config=factual_generate_config(),  # Phase 5A: factual Q&A runs at temperature 0.0
     )
 
 
@@ -261,9 +266,9 @@ async def ask_agent_async(
 
         # Per-claim support check: does each cited span actually support the sentence that cites it?
         support_report: Optional[Dict[str, Any]] = None
-        if verdict == GROUNDED and settings.enable_support_check and project_id and EVIDENCE_TOOLS & set(tool_calls_used):
+        if verdict == GROUNDED and (settings.enable_support_check or strict_support_enabled(settings)) and project_id and EVIDENCE_TOOLS & set(tool_calls_used):
             support_report = _run_support_check(final_answer, project_id, settings)
-            if support_report and not support_report["passed"] and settings.strict_support:
+            if support_report and not support_report["passed"] and strict_support_enabled(settings):
                 attempts += 1
                 final_answer = await _run_turn(support_retry_prompt(support_report), retry_runner)
                 citation_check, verification_mode = _verify(final_answer)
@@ -276,7 +281,7 @@ async def ask_agent_async(
         rejected_draft: Optional[str] = None
         if verdict == NEEDS_RETRY:
             verdict = REJECTED
-            if settings.strict_grounding:
+            if grounding_locked(settings):
                 rejected_draft = final_answer
                 final_answer = abstention_answer(reason, citation_check, ledger)
 
@@ -384,17 +389,8 @@ async def ask_agent_async(
 
 
 def _run_support_check(answer: str, project_id: str, settings: Any) -> Optional[Dict[str, Any]]:
-    """Never lets a failure of the checker break an answer: it reports instead."""
-    try:
-        judge = llm_judge(settings) if settings.use_llm_support_judge else None
-        similarity = embedding_similarity() if settings.support_use_embeddings else None
-        return check_support(
-            answer, default_span_reader(project_id),
-            min_overlap=settings.support_min_overlap, band=settings.support_dispute_band, judge=judge,
-            similarity=similarity, sim_high=settings.support_sim_high, sim_low=settings.support_sim_low,
-        )
-    except Exception as exc:
-        return {"passed": True, "error": f"{type(exc).__name__}: {exc}", "claims_checked": 0, "supported": 0, "unsupported": [], "judged_pairs": 0}
+    """Never lets a failure of the checker break an answer: it reports instead (src/retrieval/support_check.py)."""
+    return run_support_check(answer, project_id, settings)
 
 
 def ask_agent(

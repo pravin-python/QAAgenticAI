@@ -352,13 +352,42 @@ def confirm_link(conn: Any, project_id: str, link_id_value: str, by: str) -> Dic
 # ---------------------------------------------------------------------------
 def upsert_lesson(
     conn: Any, project_id: str, module: str, symptom: str, root_cause: str, fix: str, origin: str, status: str,
-    evidence: List[str], scope: str = "project",
+    evidence: List[str], scope: str = "project", *, state: Optional[Dict[str, Any]] = None, lesson_id: Optional[str] = None,
 ) -> Tuple[str, int]:
-    """Insert a lesson, or add a confirmation when the same root cause was already recorded for the module."""
-    lid = "les_" + _sha(f"{module}|{root_cause.strip().lower()}")[:16]
+    """Insert a lesson, or add a confirmation when the same root cause was already recorded for the module.
+
+    `state` (Phase 5A item 5) is the replayed ledger state from `lesson_trust.lesson_state`: when given, the row
+    mirrors it exactly (status, confirmations, contradictions, trust metadata, the confirming runs). Without it the
+    legacy behaviour applies, except that a quarantined or retired lesson is never silently revived."""
+    from src.ingestion.lesson_trust import trust_metadata
+
+    lid = lesson_id or "les_" + _sha(f"{module}|{root_cause.strip().lower()}")[:16]
     with conn.cursor() as cur:
-        cur.execute("SELECT confirmations, status FROM lessons WHERE project_id = %s AND lesson_id = %s", (project_id, lid))
+        cur.execute("SELECT confirmations, contradictions, status FROM lessons WHERE project_id = %s AND lesson_id = %s", (project_id, lid))
         row = cur.fetchone()
+        if state is not None:
+            confirmations = int(state.get("confirmations", 0))
+            vals = (confirmations, int(state.get("contradictions", 0)), status, float(state.get("confidence_score", 0)),
+                    str(state.get("trust_tier", "candidate")), json.dumps(state.get("runs", [])))
+            if row:
+                cur.execute(
+                    "UPDATE lessons SET confirmations = %s, contradictions = %s, status = %s, confidence_score = %s, trust_tier = %s, "
+                    "confirmation_runs = %s::jsonb, origin = CASE WHEN %s = 'fix_confirmed' THEN 'fix_confirmed' ELSE origin END, "
+                    "evidence = evidence || %s::jsonb, updated_at = now() WHERE project_id = %s AND lesson_id = %s",
+                    (*vals, origin, json.dumps(evidence), project_id, lid),
+                )
+            else:
+                cur.execute(
+                    "INSERT INTO lessons (lesson_id, project_id, module, scope, symptom, root_cause, fix, origin, evidence, "
+                    "confirmations, contradictions, status, confidence_score, trust_tier, confirmation_runs) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s::jsonb)",
+                    (lid, project_id, module, scope, symptom, root_cause, fix, origin, json.dumps(evidence), *vals),
+                )
+            conn.commit()
+            return lid, confirmations
+        if row and row["status"] in ("quarantined", "retired"):
+            conn.commit()  # a contradicted lesson stays out until a person reinstates it
+            return lid, int(row["confirmations"])
         if row:
             confirmations = int(row["confirmations"]) + (1 if status == "admitted" else 0)
             new_status = "admitted" if status == "admitted" or row["status"] == "admitted" else row["status"]
@@ -369,13 +398,32 @@ def upsert_lesson(
             )
         else:
             confirmations = 1 if status == "admitted" else 0
+            new_status = status
             cur.execute(
                 "INSERT INTO lessons (lesson_id, project_id, module, scope, symptom, root_cause, fix, origin, evidence, confirmations, status) "
                 "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)",
                 (lid, project_id, module, scope, symptom, root_cause, fix, origin, json.dumps(evidence), confirmations, status),
             )
+        meta = trust_metadata(confirmations, int(row["contradictions"]) if row else 0, new_status)
+        cur.execute("UPDATE lessons SET confidence_score = %s, trust_tier = %s WHERE project_id = %s AND lesson_id = %s",
+                    (meta["confidence_score"], meta["trust_tier"], project_id, lid))
     conn.commit()
     return lid, confirmations
+
+
+def reinstate_lesson(conn: Any, project_id: str, lesson_id: str, by: str) -> Dict[str, Any]:
+    """A named person puts a quarantined or retired lesson back to `candidate` (confirmations restart from zero;
+    the contradiction count stays, so one more contradiction retires it again)."""
+    with conn.cursor() as cur:
+        cur.execute("UPDATE lessons SET status = 'candidate', confirmations = 0, confirmation_runs = '[]'::jsonb, trust_tier = 'candidate', "
+                    "confidence_score = 0, updated_at = now() WHERE project_id = %s AND lesson_id = %s AND status IN ('quarantined','retired') "
+                    "RETURNING lesson_id", (project_id, lesson_id))
+        done = cur.fetchone()
+    conn.commit()
+    if not done:
+        return {"lesson_id": lesson_id, "status": "unchanged", "reason": "not quarantined or retired"}
+    append_event(conn, project_id, "lesson_reinstated", lesson_id, {"by": by})
+    return {"lesson_id": lesson_id, "status": "candidate", "reinstated_by": by}
 
 
 def record_publish(conn: Any, project_id: str, kind: str, stats: Dict[str, Any]) -> Dict[str, Any]:

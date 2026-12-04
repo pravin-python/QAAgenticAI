@@ -1,0 +1,12 @@
+# Business-term (glossary) questions for the paired with/without-glossary comparison (`run_glossary_paired` in src/eval/harness.py).
+# Each question is phrased in BUSINESS words that do not appear as code identifiers; the gold span is where the code or BRD defines the idea.
+# These are EXAMPLES: replace them with real questions and real gold spans for your project. 30+ questions are needed before a paired
+# result means anything (about 6 questions must flip in one direction before the exact McNemar test reaches p < 0.05).
+{"id": "gloss-001", "question": "Where do we handle abandoned cart recovery?", "category": "business_term", "gold": [{"path": "src/services/cart_recovery.py", "line_start": 12, "line_end": 60}]}
+{"id": "gloss-002", "question": "Which code applies the loyalty discount for repeat customers?", "category": "business_term", "gold": [{"path": "src/pricing/loyalty.py", "line_start": 5, "line_end": 48}]}
+{"id": "gloss-003", "question": "How is the grace period for late payment implemented?", "category": "business_term", "gold": [{"path": "src/billing/dunning.py", "line_start": 20, "line_end": 77}]}
+{"id": "gloss-004", "question": "What does the BRD call a 'cooling-off period'?", "category": "business_term", "gold": [{"source_id": "src_brd_ab12cd34ef56", "page_start": 14, "page_end": 14}]}
+{"id": "gloss-005", "question": "Where is the guest checkout limit enforced?", "category": "business_term", "gold": [{"path": "src/checkout/guest.py", "line_start": 8, "line_end": 52}]}
+{"id": "gloss-006", "question": "Which module decides whether an order is high risk?", "category": "business_term", "gold": [{"path": "src/risk/scoring.py", "line_start": 15, "line_end": 90}]}
+{"id": "gloss-007", "question": "Gift wrap ka charge kahan calculate hota hai?", "category": "business_term_hinglish", "gold": [{"path": "src/pricing/extras.py", "line_start": 30, "line_end": 66}]}
+{"id": "gloss-008", "question": "What is a 'backorder' in this system's requirements?", "category": "business_term", "gold": [{"source_id": "src_brd_ab12cd34ef56", "page_start": 21, "page_end": 22}]}

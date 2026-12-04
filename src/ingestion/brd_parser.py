@@ -7,7 +7,15 @@ import subprocess
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from src.ingestion.pdf_fallback import (
+    compare_headings_to_bookmarks,
+    extract_pdf_bookmarks,
+    heading_in_text,
+    ocr_pages,
+    ocr_status,
+)
 
 
 @dataclass
@@ -20,6 +28,9 @@ class PageGateResult:
     has_loop: bool
     possible_split_table: bool
     reasons: List[str] = field(default_factory=list)
+    # Gate #6 (Phase 5B): headings vs PDF bookmarks. `bookmark_checked` is False when the PDF has no bookmark for this page.
+    bookmark_checked: bool = False
+    bookmark_ok: bool = True
 
 
 @dataclass
@@ -35,6 +46,9 @@ class BrdParseResult:
     outline_nodes: List[Dict[str, Any]] = field(default_factory=list)
     units: List[Dict[str, Any]] = field(default_factory=list)
     requirements: List[Dict[str, Any]] = field(default_factory=list)
+    # Phase 5B: merged into `sources.metadata` by the pipeline (bookmark agreement, OCR outcome, quarantine policy)
+    source_metadata: Dict[str, Any] = field(default_factory=dict)
+    ocr_pages: List[int] = field(default_factory=list)
 
 
 def _sha256(text: str) -> str:
@@ -66,6 +80,7 @@ def evaluate_page_gates(
     parsed_text: str,
     pdf_text_layer: Optional[str],
     next_page_starts_with_table: bool = False,
+    bookmark_titles: Optional[List[str]] = None,
 ) -> PageGateResult:
     """
     Deterministic per-page validation gates against the PDF embedded text layer:
@@ -74,6 +89,8 @@ def evaluate_page_gates(
     3. Numbers/units conservation check
     4. Repeated/looped paragraph check
     5. Cross-page split table flag
+    6. (Phase 5B) Headings vs PDF bookmarks: every bookmark that points at this page must have its title words on the parsed page
+       (`bookmark_titles` = the titles of the bookmarks for this page; None or empty skips the gate)
     """
     reasons: List[str] = []
     parsed_clean = parsed_text.strip()
@@ -82,6 +99,14 @@ def evaluate_page_gates(
     has_loop = _detect_looped_paragraph(parsed_clean)
     if has_loop:
         reasons.append("looped_paragraph_detected")
+
+    bookmark_checked = bool(bookmark_titles)
+    missing_headings = (
+        [t for t in (bookmark_titles or []) if not heading_in_text(t, parsed_clean)] if parsed_clean else []
+    )
+    bookmark_ok = not missing_headings
+    if missing_headings:
+        reasons.append(f"bookmark_heading_missing:{len(missing_headings)}:{missing_headings[0][:40]}")
 
     lines = [ln.strip() for ln in parsed_clean.splitlines() if ln.strip()]
     ends_with_table = bool(lines and ("|" in lines[-1] or "\t" in lines[-1]))
@@ -100,16 +125,20 @@ def evaluate_page_gates(
                 has_loop=has_loop,
                 possible_split_table=possible_split_table,
                 reasons=reasons,
+                bookmark_checked=bookmark_checked,
+                bookmark_ok=bookmark_ok,
             )
         return PageGateResult(
             page_number=page_num,
-            passed=not has_loop,
+            passed=not has_loop and bookmark_ok,
             char_ratio=1.0,
             token_overlap=1.0,
             numbers_match=True,
             has_loop=has_loop,
             possible_split_table=possible_split_table,
             reasons=reasons,
+            bookmark_checked=bookmark_checked,
+            bookmark_ok=bookmark_ok,
         )
 
     char_ratio = len(parsed_clean) / max(1, len(layer_clean))
@@ -138,7 +167,22 @@ def evaluate_page_gates(
         has_loop=has_loop,
         possible_split_table=possible_split_table,
         reasons=reasons,
+        bookmark_checked=bookmark_checked,
+        bookmark_ok=bookmark_ok,
     )
+
+
+def _quarantine_meta(page_start: int, page_end: int, quarantined: set, ocr: set) -> Dict[str, Any]:
+    """Unit metadata for a section spanning `page_start..page_end`: which of its pages failed a gate and which were OCR-recovered."""
+    span = range(int(page_start), int(page_end) + 1)
+    q = [p for p in span if p in quarantined]
+    meta: Dict[str, Any] = {}
+    if q:
+        meta["quarantined"] = True
+        meta["quarantined_pages"] = q
+    if any(p in ocr for p in span):
+        meta["ocr"] = True
+    return meta
 
 
 def _convert_docx_to_pdf(docx_path: Path, out_dir: Path) -> Optional[Path]:
@@ -257,8 +301,15 @@ def parse_brd_document(
     input_file: Path,
     raw_docs_dir: Path,
     version_label: str = "v1",
+    ocr: Optional[bool] = None,
+    ocr_func: Optional[Callable[[bytes, str], str]] = None,
+    vlm_func: Optional[Callable[[bytes, str], str]] = None,
 ) -> BrdParseResult:
     """
+    Phase 5B additions: Gate #6 (headings vs PDF bookmarks), an optional OCR / VLM fallback for image-only pages
+    (`ocr=None` follows ENABLE_PDF_OCR; off by default; skipped when tesseract is missing), and a quarantine flag on every unit
+    whose pages failed a gate (the text is still chunked, see `quarantine_policy` in the source metadata).
+
     Parse a BRD PDF/DOCX/MD into:
     - Immutable raw copy (with DOCX->PDF conversion if LibreOffice is available)
     - Per-page validation gates against PDF text layer
@@ -314,6 +365,12 @@ def parse_brd_document(
     gate_reports: List[PageGateResult] = []
     quarantined_pages: List[int] = []
 
+    # Gate #6 input: PDF bookmarks grouped by the page they point at (PDF-based inputs only)
+    bookmarks = extract_pdf_bookmarks(pdf_path) if pdf_path is not None else []
+    bookmark_titles_by_page: Dict[int, List[str]] = {}
+    for bm in bookmarks:
+        bookmark_titles_by_page.setdefault(int(bm["page"]), []).append(bm["title"])
+
     for idx, ptext in enumerate(parsed_pages):
         pno = idx + 1
         next_lines = (
@@ -323,13 +380,37 @@ def parse_brd_document(
         )
         next_is_table = bool(next_lines and ("|" in next_lines[0] or "\t" in next_lines[0]))
         layer = text_layer_pages[idx] if text_layer_pages and idx < len(text_layer_pages) else None
-        gate = evaluate_page_gates(pno, ptext, layer, next_page_starts_with_table=next_is_table)
+        gate = evaluate_page_gates(
+            pno, ptext, layer, next_page_starts_with_table=next_is_table,
+            bookmark_titles=bookmark_titles_by_page.get(pno),
+        )
         gate_reports.append(gate)
         if not gate.passed:
             quarantined_pages.append(pno)
             # Fall back to raw PDF text layer if Docling dropped a page
             if layer and len(layer.strip()) > len(ptext.strip()):
                 parsed_pages[idx] = layer
+
+    # Optional OCR / VLM fallback for image-only pages (nothing in the parsed text and nothing in the text layer).
+    # OCR text is lower trust and cannot be compared with a text layer, so such a page STAYS quarantined; it is only made searchable.
+    if ocr is None:
+        try:
+            from src.config import get_settings
+
+            ocr = bool(get_settings().enable_pdf_ocr)
+        except Exception:
+            ocr = False
+    image_only = [g.page_number for g in gate_reports if "empty_page_or_unocr_scan" in g.reasons]
+    ocr_outcome = ocr_pages(
+        pdf_path if pdf_path is not None else Path("."),
+        image_only if pdf_path is not None else [],
+        enabled=bool(ocr),
+        ocr_func=ocr_func,
+        vlm_func=vlm_func,
+    )
+    for pno, text in ocr_outcome.recovered.items():
+        parsed_pages[pno - 1] = text
+    ocr_recovered_pages = sorted(ocr_outcome.recovered)
 
     result = BrdParseResult(
         source_sha256=source_sha256,
@@ -340,7 +421,10 @@ def parse_brd_document(
         pages_passed_gates=page_count - len(quarantined_pages),
         quarantined_pages=quarantined_pages,
         gate_reports=gate_reports,
+        ocr_pages=ocr_recovered_pages,
     )
+    quarantined_set = set(quarantined_pages)
+    ocr_set = set(ocr_recovered_pages)
 
     # Build PageIndex Outline + Cross-Page Section Units
     sections: List[Dict[str, Any]] = []
@@ -462,6 +546,13 @@ def parse_brd_document(
             else f"pp.{sec['page_start']}-{sec['page_end']}"
         )
         prefix = f"BRD {version_label} ({input_file.name}) | Section {heading_path} | {page_span}"
+        qmeta = _quarantine_meta(sec["page_start"], sec["page_end"], quarantined_set, ocr_set)
+        # Keep chunking failed/OCR pages (recall over silence), flag metadata AND downgrade trust_tier
+        # so retrieval (`hybrid_search` returns `trust_tier` on every hit) reports quarantine status immediately.
+        if qmeta.get("quarantined"):
+            unit_trust_tier = "raw_ocr_quarantined" if qmeta.get("ocr") else "raw_quarantined"
+        else:
+            unit_trust_tier = "raw_authoritative"
         for c_idx, chunk_text in enumerate(chunks, start=1):
             uid = f"u_{_sha256(f'{source_id}:{outline_id}:{c_idx}')[:20]}"
             if first_unit_id is None:
@@ -486,8 +577,8 @@ def parse_brd_document(
                     "printed_page_label": str(sec["page_start"]),
                     "parser_version": parser_version,
                     "is_generated": False,
-                    "trust_tier": "raw_authoritative",
-                    "metadata": {"brd_version": version_label, "file_name": input_file.name},
+                    "trust_tier": unit_trust_tier,
+                    "metadata": {"brd_version": version_label, "file_name": input_file.name, **qmeta},
                 }
             )
 
@@ -517,12 +608,13 @@ def parse_brd_document(
                     "printed_page_label": str(sec["page_start"]),
                     "parser_version": parser_version,
                     "is_generated": False,
-                    "trust_tier": "raw_authoritative",
+                    "trust_tier": unit_trust_tier,
                     "metadata": {
                         "brd_version": version_label,
                         "file_name": input_file.name,
                         "atomic_table": True,
                         "stitched_pages": sec["page_start"] != sec["page_end"],
+                        **qmeta,
                     },
                 }
             )
@@ -564,4 +656,13 @@ def parse_brd_document(
                     }
                 )
 
+    result.source_metadata = {
+        # Failed pages are listed in `quarantined_pages` AND their text is still chunked (recall over silence); every unit whose
+        # section touches such a page carries metadata.quarantined=true so a reader can tell. See `_quarantine_meta`.
+        "quarantine_policy": "chunked_and_flagged",
+        "quarantined_unit_count": sum(1 for u in result.units if (u.get("metadata") or {}).get("quarantined")),
+        "gate6_bookmarks": compare_headings_to_bookmarks(sections, bookmarks),
+        "gate6_failed_pages": [g.page_number for g in gate_reports if g.bookmark_checked and not g.bookmark_ok],
+        "ocr": {**ocr_outcome.metadata(), "tesseract": ocr_status().get("tesseract")},
+    }
     return result

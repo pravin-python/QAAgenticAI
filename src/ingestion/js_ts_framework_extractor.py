@@ -171,6 +171,14 @@ def extract_js_ts_frameworks(ctx: WiringContext) -> None:
         for am in _AXIOS_CALL.finditer(text):
             frontend_api_calls.append((file_node, am.group(1).upper(), am.group(2), rel, _line_of(text, am.start())))
 
+    # Phase 5B/5C: multi-line decorators, barrel re-exports and wrapper API clients (tree-sitter when installed, else a text scanner)
+    try:
+        from src.ingestion import js_ts_treesitter
+
+        js_ts_treesitter.augment(ctx, backend_endpoints, frontend_api_calls, _add_endpoint_fact, _norm_api_path)
+    except Exception as exc:  # optional pass: never stops the framework wiring
+        ctx.note("extractor_error", None, None, f"JS/TS AST pass failed: {type(exc).__name__}: {exc}")
+
     # Bridge Frontend API calls -> Backend endpoint nodes (in-repo) or logical API contract nodes
     for src_node, method, raw_path, rel, line in frontend_api_calls:
         norm = _norm_api_path(raw_path)

@@ -13,7 +13,9 @@ from src.config import AppSettings, get_settings
 from src.db.connection import PostgresCapabilities, detect_capabilities, get_connection
 from src.ingestion.glossary import expand_query_with_glossary
 from src.providers.registry import ProviderRegistry, get_provider_registry
+from src.providers.temperature import factual_complete
 from src.retrieval.evidence import code_citation, doc_citation, get_ledger
+from src.retrieval.crag import crag_search, score_kind
 
 logger = logging.getLogger(__name__)
 
@@ -53,14 +55,14 @@ def maybe_rewrite_hinglish_query(
             if hasattr(registry, "get_fast_llm_client")
             else registry.get_llm_client()
         )
-        rewritten = llm.complete(
+        rewritten = factual_complete(
+            llm,
             prompt=(
                 "Restate the following user query in concise plain English for technical search. "
                 "Keep all code identifiers, file paths, requirement IDs (e.g. REQ-*), and product names unchanged. "
                 "Output ONLY the rewritten English query.\n\n"
                 f"Query: {query}"
             ),
-            temperature=0.0,
             max_tokens=120,
         )
         cleaned = rewritten.strip().strip('"').strip("'")
@@ -124,14 +126,14 @@ def maybe_generate_hyde_snippet(
     """
     try:
         llm = registry.get_llm_client()
-        snippet = llm.complete(
+        snippet = factual_complete(
+            llm,
             prompt=(
                 "Write a concise 3-4 line technical code or specification excerpt that would directly answer "
                 "this engineering/QA query. Include likely class names, hook/route patterns, or rule terms. "
                 "Output ONLY the hypothetical excerpt.\n\n"
                 f"Query: {query}"
             ),
-            temperature=0.0,
             max_tokens=160,
         )
         cleaned = (snippet or "").strip()
@@ -672,10 +674,17 @@ def _hybrid_search_core(
             degraded.append("lexical_fallback:builtin_fts_ranking")
 
         if not rrf_scores:
+            reranker = registry.get_reranker()
+            rerank_used = f"{reranker.provider_name}:{reranker.model_name}"
+            engines["reranker"] = rerank_used
+            kind = score_kind(rerank_used)
             return {
                 "project_id": project_id,
                 "snapshot_id": snapshot_id,
                 "rewritten_query": rewritten,
+                "reranker": rerank_used,
+                "score_kind": kind,
+                "rerank_scores": [],
                 "engines": engines,
                 "degraded": degraded,
                 "results": [],
@@ -692,9 +701,9 @@ def _hybrid_search_core(
                        commit_sha, line_start, line_end, pdf_page_start, pdf_page_end,
                        printed_page_label, is_generated, trust_tier, metadata
                 FROM knowledge_units
-                WHERE project_id = %s AND unit_id = ANY(%s)
+                WHERE project_id = %s AND snapshot_id = %s AND unit_id = ANY(%s)
                 """,
-                (project_id, fused_ids),
+                (project_id, snapshot_id, fused_ids),
             )
             by_id = {r["unit_id"]: r for r in cur.fetchall()}
 
@@ -723,6 +732,9 @@ def _hybrid_search_core(
         rerank_ms = round((time.perf_counter() - t_rerank) * 1000.0, 2)
         engines["reranker"] = rerank_used
         final_pairs = _select_with_wiki_cap(ranked_pairs, top_k, cap_wiki)
+        kind = score_kind(rerank_used)
+        rerank_scores = [round(float(sc), 4) for _u, sc in final_pairs[:10]]
+        logger.info("rerank scores (%s, %s): %s", rerank_used, kind, rerank_scores)
 
         # Optional HiChunk Auto-Merge (merge_siblings: >=2 hits under same outline; expand_parent: >=1 hit)
         merged_outline_content: Dict[str, str] = {}
@@ -784,21 +796,27 @@ def _hybrid_search_core(
             else:
                 citation = f"wiki:{u.get('symbol_or_path') or u['unit_id']} (navigation aid - verify raw source)"
 
-            results.append(
-                {
-                    "unit_id": u["unit_id"],
-                    "unit_type": u["unit_type"],
-                    "citation": citation,
-                    "citable": citable,
-                    "symbol_or_path": u.get("symbol_or_path"),
-                    "heading_path": u.get("heading_path"),
-                    "is_generated": bool(u.get("is_generated")),
-                    "trust_tier": u.get("trust_tier"),
-                    "score": round(float(score), 4),
-                    "branch_ranks": branch_ranks.get(u["unit_id"], {}),
-                    "excerpt": content_out,
-                }
-            )
+            u_meta = u.get("metadata") or {}
+            entry: Dict[str, Any] = {
+                "unit_id": u["unit_id"],
+                "unit_type": u["unit_type"],
+                "citation": citation,
+                "citable": citable,
+                "symbol_or_path": u.get("symbol_or_path"),
+                "heading_path": u.get("heading_path"),
+                "is_generated": bool(u.get("is_generated")),
+                "trust_tier": u.get("trust_tier"),
+                "score": round(float(score), 4),
+                "branch_ranks": branch_ranks.get(u["unit_id"], {}),
+                "excerpt": content_out,
+            }
+            if u_meta.get("quarantined"):
+                entry["quarantined"] = True
+                if u_meta.get("quarantined_pages"):
+                    entry["quarantined_pages"] = list(u_meta["quarantined_pages"])
+            if u_meta.get("ocr"):
+                entry["ocr"] = True
+            results.append(entry)
 
         total_ms = round((time.perf_counter() - t_total_start) * 1000.0, 2)
         out: Dict[str, Any] = {
@@ -816,6 +834,8 @@ def _hybrid_search_core(
                 "total_ms": total_ms,
             },
             "citation_rule": "Copy a result's `citation` string verbatim inside [ ]. Only results with citable=true are evidence.",
+            "score_kind": kind,
+            "rerank_scores": rerank_scores,
             "results": results,
         }
         if glossary_info.get("matched_entries"):
@@ -835,7 +855,7 @@ def _book_source_ids(project_id: str, settings: AppSettings) -> set:
             return {r["source_id"] for r in cur.fetchall()}
 
 
-def hybrid_search(
+def _hybrid_search_once(
     project_id: str,
     query: str,
     scope: str = "all",
@@ -850,7 +870,7 @@ def hybrid_search(
     use_cag: bool = False,
 ) -> Dict[str, Any]:
     """
-    Hybrid search (see `_hybrid_search_core`). Scope `book` returns only reference-book pages and scope `brd` only BRD
+    One retrieval pass (see `_hybrid_search_core`). Scope `book` returns only reference-book pages and scope `brd` only BRD
     pages; both share the document unit types, so they are told apart by their source after the search.
     """
     settings = settings or get_settings()
@@ -878,3 +898,41 @@ def hybrid_search(
             kept.append(r)
     res["results"] = kept[:top_k]
     return res
+
+
+def hybrid_search(
+    project_id: str,
+    query: str,
+    scope: str = "all",
+    top_k: int = 8,
+    merge_siblings: bool = False,
+    settings: Optional[AppSettings] = None,
+    registry: Optional[ProviderRegistry] = None,
+    source_ids: Optional[List[str]] = None,
+    expand_parent: bool = False,
+    use_hyde: bool = False,
+    expand_graph: bool = False,
+    use_cag: bool = False,
+) -> Dict[str, Any]:
+    """
+    Hybrid search with the two eval-gated Phase 5A routes, both OFF by default:
+      * ENABLE_CAG_TIER: a single small scope (< CAG_TOKEN_THRESHOLD tokens, one source) is preloaded as citable spans;
+      * ENABLE_CRAG: a low-confidence first pass triggers a HyDE second pass, then abstain / clarify (src/retrieval/crag.py).
+    With both off this is exactly one `_hybrid_search_once` call.
+    """
+    settings = settings or get_settings()
+    if getattr(settings, "enable_cag_tier", False) and not use_cag:
+        from src.retrieval.context_router import should_use_cag
+
+        use_cag = should_use_cag(project_id, scope, source_ids, settings)
+
+    def run_once(hyde: bool) -> Dict[str, Any]:
+        return _hybrid_search_once(
+            project_id, query, scope, top_k, merge_siblings, settings, registry,
+            source_ids=source_ids, expand_parent=expand_parent, use_hyde=hyde,
+            expand_graph=expand_graph, use_cag=use_cag,
+        )
+
+    if not getattr(settings, "enable_crag", False) or use_cag:
+        return run_once(use_hyde)
+    return crag_search(run_once, settings, already_hyde=use_hyde, ledger=get_ledger(), query=query)

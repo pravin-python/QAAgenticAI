@@ -12,6 +12,14 @@ from qa_agent.agent import (
     _run_support_check,
     build_qa_agent,
 )
+from qa_agent.session_memory import (
+    SUMMARY_HEADER,
+    LLMSummarizer,
+    build_restored_context,
+    load_session_turns,
+    rebuild_history,
+    sanitize_summary,
+)
 from qa_agent.team.orchestrator import (
     build_parallel_research_pipeline,
     classify_query_complexity,
@@ -50,6 +58,7 @@ class KnowledgeChatSession:
         provider_name: Optional[str] = None,
         model_name: Optional[str] = None,
         session_id: Optional[str] = None,
+        summarizer: Optional[Any] = None,
     ) -> None:
         self.project_id = project_id
         self.mode = mode.strip().lower()
@@ -61,6 +70,49 @@ class KnowledgeChatSession:
         self.history: List[Dict[str, Any]] = []
         self._session_service = None
         self._session_created = False
+        # Phase 5B/5F: optional summariser (`.summarize(turns, prior) -> str`), restored context after a restart
+        self.summarizer = summarizer
+        self.resumed = False
+        self._pending_context: Optional[str] = None
+        self._summary_text = ""
+        self._summarised_turns = 0
+
+    @classmethod
+    def resume(
+        cls,
+        session_id: str,
+        project_id: Optional[str] = None,
+        mode: str = "auto",
+        provider_name: Optional[str] = None,
+        model_name: Optional[str] = None,
+        summarizer: Optional[Any] = None,
+    ) -> "KnowledgeChatSession":
+        """
+        Rebuild a session from `chat_turn_log` after a restart. Only questions, answers and verdicts come back; every citation
+        and code span is stripped from the restored text and NO evidence is reused: the next turn re-retrieves into a fresh ledger.
+        Raises LookupError when the log holds no turns for this session.
+        """
+        settings = get_settings()
+        turns = load_session_turns(session_id, project_id, settings)
+        if not turns:
+            raise LookupError(f"No logged turns for chat session '{session_id}'" + (f" in project '{project_id}'." if project_id else "."))
+        sess = cls(
+            project_id=project_id or turns[0]["project_id"],
+            mode=mode,
+            provider_name=provider_name,
+            model_name=model_name,
+            session_id=session_id,
+            summarizer=summarizer,
+        )
+        sess.history = rebuild_history(turns)
+        sess.resumed = True
+        active_summarizer = summarizer if summarizer is not None else (LLMSummarizer() if settings.enable_session_summary else None)
+        sess._pending_context = build_restored_context(
+            sess.history,
+            summarizer=active_summarizer,
+            summarize_over_tokens=settings.session_summary_tokens if settings.enable_session_summary else None,
+        )
+        return sess
 
     def reset(
         self,
@@ -81,6 +133,10 @@ class KnowledgeChatSession:
         self.history.clear()
         self._session_service = None
         self._session_created = False
+        self.resumed = False
+        self._pending_context = None
+        self._summary_text = ""
+        self._summarised_turns = 0
 
     async def _get_live_session(self) -> Any:
         """Return the mutable in-memory session object (avoiding deepcopy on InMemorySessionService)."""
@@ -162,6 +218,70 @@ class KnowledgeChatSession:
 
         after = await self.estimate_session_tokens_async()
         return cleared, before, after
+
+    @staticmethod
+    def _event_text(ev: Any) -> str:
+        content = getattr(ev, "content", None)
+        if not content or not getattr(content, "parts", None):
+            return ""
+        return "\n".join(p.text for p in content.parts if getattr(p, "text", None))
+
+    @staticmethod
+    def _make_summary_event(text: str) -> Any:
+        try:
+            from google.adk.events import Event
+            from google.genai import types
+
+            return Event(author="user", content=types.Content(role="user", parts=[types.Part(text=text)]))
+        except Exception:  # keep working with plain objects when ADK's Event shape changes
+            from types import SimpleNamespace
+
+            return SimpleNamespace(
+                author="user",
+                content=SimpleNamespace(role="user", parts=[SimpleNamespace(text=text, function_response=None, function_call=None)]),
+            )
+
+    async def summarize_older_turns_async(
+        self, keep_recent_turns: int = 2, token_trigger: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """
+        Doc 10 §6.3 Step 2 (optional, OFF unless ENABLE_SESSION_SUMMARY): when history is STILL over the trigger after tool-result
+        clearing, replace the OLDER turns by one sanitised summary (open questions, decisions, entity names; never evidence).
+        The last `keep_recent_turns` turns stay verbatim. Citations are not summarised: the next turn re-retrieves.
+        """
+        settings = get_settings()
+        if not settings.enable_session_summary:
+            return {"summarised": False, "reason": "disabled"}
+        trigger = token_trigger if token_trigger is not None else settings.session_summary_tokens
+        tokens = await self.estimate_session_tokens_async()
+        if tokens <= trigger or self._session_service is None or not self._session_created:
+            return {"summarised": False, "reason": "below_trigger", "tokens": tokens}
+        end = len(self.history) - keep_recent_turns
+        if end <= self._summarised_turns:
+            return {"summarised": False, "reason": "no_older_turns", "tokens": tokens}
+        try:
+            sess = await self._get_live_session()
+            events = list(getattr(sess, "events", None) or [])
+            starts = [
+                i for i, ev in enumerate(events)
+                if self._event_text(ev).lstrip().startswith("[project_id:")
+            ]
+            if len(starts) <= keep_recent_turns:
+                return {"summarised": False, "reason": "not_enough_turn_boundaries", "tokens": tokens}
+            cut = starts[-keep_recent_turns]
+            summariser = self.summarizer or LLMSummarizer(provider_name=self.provider_name, model_name=self.model_name)
+            summary = sanitize_summary(
+                summariser.summarize(self.history[self._summarised_turns : end], self._summary_text)
+            )
+            if not summary:
+                return {"summarised": False, "reason": "empty_summary", "tokens": tokens}
+            sess.events[:] = [self._make_summary_event(f"{SUMMARY_HEADER}\n{summary}")] + events[cut:]
+            self._summary_text = summary
+            self._summarised_turns = end
+        except Exception as exc:  # summarisation is an optimisation: never fail a turn because of it
+            return {"summarised": False, "reason": f"error:{type(exc).__name__}", "tokens": tokens}
+        after = await self.estimate_session_tokens_async()
+        return {"summarised": True, "turns_summarised": end, "tokens_before": tokens, "tokens_after": after}
 
     def _log_chat_turn(
         self,
@@ -266,7 +386,10 @@ class KnowledgeChatSession:
             self._session_created = True
 
         cleared_count, _tok_before, session_tokens_after = await self.clear_old_tool_results_async()
-        turn_no = len(self.history) + 1
+        summary_info = await self.summarize_older_turns_async()
+        if summary_info.get("summarised"):
+            session_tokens_after = int(summary_info["tokens_after"])
+        turn_no = max((int(t.get("turn_no") or 0) for t in self.history), default=0) + 1
 
         agent, retry_agent = self._build_agents(resolved_mode)
         runner = Runner(
@@ -329,6 +452,10 @@ class KnowledgeChatSession:
                 return verify_answer_citations(answer, repo_dir=repo_dir), "bounds_only"
 
             prompt_text = f"[project_id: {self.project_id}]\n{question}"
+            if self._pending_context:
+                # first turn after a restart: restored Q/A text (no evidence) is context only; this turn re-retrieves
+                prompt_text = f"[project_id: {self.project_id}]\n{self._pending_context}\n\nCurrent question: {question}"
+                self._pending_context = None
             final_answer = await _run_turn(prompt_text, runner)
             citation_check, verification_mode = _verify(final_answer)
             verdict, reason = decide_grounding(final_answer, citation_check, tool_calls_used)
@@ -401,6 +528,8 @@ class KnowledgeChatSession:
                 "rejected_draft": rejected_draft,
                 "prompt_tokens_est": prompt_tokens_est,
                 "tool_results_cleared": cleared_count,
+                "session_summarised": bool(summary_info.get("summarised")),
+                "resumed_session": self.resumed,
                 "timing_ms": {"total_ms": total_ms},
             }
             self.history.append(

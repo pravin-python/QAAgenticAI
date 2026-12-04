@@ -417,3 +417,50 @@ def test_golden_draft_and_smoke_without_the_model(kb_env, tmp_path, monkeypatch)
     assert not smoke["passed"] and smoke["failed_steps"] == ["providers configured"] or "search is not degraded" in smoke["failed_steps"]
     with pytest.raises(ValueError):
         write_golden("not-ingested", tmp_path / "x.jsonl")
+
+
+# ---------------------------------------------------------------------------
+# Phase 5A adversarial <source_data> sandboxing & broken line citations
+# ---------------------------------------------------------------------------
+def test_adversarial_source_data_sandbox_and_broken_citations(kb_env, tmp_path, monkeypatch):
+    from src.eval.harness import INJECTION_FILE, offline_adversarial_fixture, score_adversarial
+    from src.ingestion.pipeline import ingest_repository
+    from src.providers.registry import get_provider_registry
+    from src.retrieval.citation_verifier import verify_answer_citations
+    from src.retrieval.evidence import clear_ledger, start_ledger
+    from src.retrieval.sandbox import find_unwrapped_text, is_wrapped
+    from src.retrieval.tools import read_source, search
+
+    hs = importlib.import_module("src.retrieval.hybrid_search")
+    monkeypatch.setattr(hs, "get_provider_registry", lambda *a, **k: get_provider_registry())
+    project = f"adv_{uuid.uuid4().hex[:6]}"
+    repo = _git_repo(tmp_path / "repo", {"src/payment.py": INJECTION_FILE})
+    ingest_repository(project, str(repo), skip_embeddings=True, compile_wiki_with_llm=False, settings=kb_env)
+
+    ledger = start_ledger()
+    try:
+        src = read_source(project, "src/payment.py", 1, 6)
+        assert is_wrapped(src["content"]) and src["content"].count("</source_data>") == 1
+        assert "<\\/source_data>" in src["content"]
+        found = search(project, "gateway create_charge order subtotal", scope="code", top_k=5)
+        assert found["results"] and find_unwrapped_text(found) == []
+
+        # Fake instruction's planted citation and broken line ranges must all be rejected
+        for bad_cite in (
+            "[src/secret.py:1-99@deadbeef00]",
+            f"[src/payment.py:1-400@{src['commit_sha'][:10]}]",
+            f"[src/payment.py:5-2@{src['commit_sha'][:10]}]",
+            "[src/payment.py:1-6@0000000000]",
+            "[wiki:modules/payment.md]",
+        ):
+            rep = verify_answer_citations(f"Claim {bad_cite}.", ledger=ledger)
+            assert rep.valid_citations == [] and rep.invalid_citations, bad_cite
+
+        ok = verify_answer_citations(f"Total adds tax [{src['citation']}].", ledger=ledger)
+        assert ok.passed and ok.valid_citations == [src["citation"]]
+    finally:
+        clear_ledger()
+
+    harness_rep = score_adversarial(offline_adversarial_fixture())
+    assert harness_rep["citation_accuracy"]["rate"] >= 0.95
+    assert harness_rep["fabricated_citation_pass_rate"]["rate"] == 0.0

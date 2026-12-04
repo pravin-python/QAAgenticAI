@@ -467,3 +467,69 @@ def test_wilson_interval_is_wide_for_small_sets():
     lo20, hi20 = wilson_interval(18, 20)
     assert lo20 < 0.72 and hi20 > 0.96
     assert wilson_interval(0, 0) == (0.0, 0.0)
+
+
+def test_crag_empty_first_pass_with_real_reranker_triggers_hyde_second_pass(monkeypatch):
+    """When pass 1 finds zero RRF candidates but a real cross-encoder is configured, CRAG must still trigger HyDE."""
+    units = [
+        _unit("u_code", "code_symbol", symbol_or_path="src/refund.py::process_refund",
+              commit_sha="abc1234567890", line_start=10, line_end=40),
+    ]
+    call_no = {"n": 0}
+
+    def fake_conn(_url):
+        call_no["n"] += 1
+        if call_no["n"] == 1:
+            return _FakeConn([[{"active_snapshot_id": 7, "active_embed_model": "nvidia:embed"}]])
+        return _FakeConn([[{"active_snapshot_id": 7, "active_embed_model": "nvidia:embed"}], units])
+
+    monkeypatch.setattr(hs, "get_connection", fake_conn)
+    monkeypatch.setattr(hs, "detect_capabilities", lambda conn: SimpleNamespace(has_pg_textsearch=True, has_pg_trgm=True, has_pgvector=False))
+    monkeypatch.setattr(hs, "maybe_rewrite_hinglish_query", lambda q, s, r: None)
+    monkeypatch.setattr(hs, "maybe_generate_hyde_snippet", lambda q, r: "def process_refund(order): return refund_window_days")
+    monkeypatch.setattr(hs, "_lexical_search", lambda *a, **k: ([], "bm25"))
+    monkeypatch.setattr(hs, "_symbol_search", lambda *a, **k: [])
+
+    def fake_vec(conn, caps, project_id, snapshot_id, model_id, qvec, *a, **k):
+        # Pass 1 misses vague Hinglish phrasing; pass 2 (with HyDE vector) hits the gold unit
+        if qvec == [1.0, 0.0]:
+            return ([("u_code", 0.95)], "numpy_scan")
+        return ([], "numpy_scan")
+
+    monkeypatch.setattr(hs, "_vector_search", fake_vec)
+
+    class _Embedder:
+        def embed_query(self, text):
+            return [1.0, 0.0] if "process_refund" in text else [0.0, 1.0]
+
+    class _RealReranker:
+        provider_name, model_name = "nvidia", "nvidia/nemotron-3.5-rerank-1b"
+
+        def rerank(self, query, passages, top_k):
+            return [SimpleNamespace(index=i, score=2.5) for i in range(min(top_k, len(passages)))]
+
+    class _Registry:
+        def get_embedder(self, **kwargs):
+            return _Embedder()
+
+        def get_reranker(self):
+            return _RealReranker()
+
+    settings = SimpleNamespace(
+        database_url="postgresql://x",
+        enable_crag=True,
+        crag_min_top3_score=1.0,
+        crag_on_low="abstain",
+        enable_cag_tier=False,
+        enable_glossary_expansion=False,
+        enable_hinglish_rewrite=False,
+    )
+    ledger = start_ledger()
+    try:
+        out = hs.hybrid_search("proj", "paisa wapas kab aata hai", top_k=3, settings=settings, registry=_Registry())
+    finally:
+        clear_ledger()
+
+    assert out["crag"]["status"] == "recovered" and out["crag"]["passes"] == 2
+    assert len(out["results"]) == 1 and out["results"][0]["citation"] == "src/refund.py:10-40@abc1234567"
+    assert ledger.covers_code("src/refund.py", 10, 40, "abc1234567")

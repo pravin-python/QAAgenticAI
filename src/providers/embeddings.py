@@ -91,9 +91,13 @@ class OpenAICompatibleEmbedder(BaseEmbedder):
             if status not in (400, 422):
                 raise
             if len(batch) == 1:
+                # indexed_text opens with a "File: <path> (lang: ..., lines ...)" header,
+                # so the first line identifies the offending chunk without extra plumbing.
+                origin = (batch[0] or "").split("\n", 1)[0][:160].strip() or "<unknown>"
                 logger.warning(
-                    "Embedding provider %s rejected single chunk (HTTP %s: %s); skipping vector for this chunk.",
+                    "Embedding provider %s rejected chunk [%s] (HTTP %s: %s); skipping vector for this chunk.",
                     self.provider_name,
+                    origin,
                     status,
                     str(exc)[:160],
                 )

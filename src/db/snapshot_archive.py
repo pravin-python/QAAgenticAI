@@ -40,12 +40,12 @@ TABLES: List[Tuple[str, str]] = [
 ]
 # conflict target and what to refresh when the row already exists (keys without snapshot_id in the primary key move to the new snapshot)
 CONFLICT = {
-    "knowledge_units": ("(project_id, unit_id)", True),
-    "outline_nodes": ("(node_id)", True),
+    "knowledge_units": ("(project_id, snapshot_id, unit_id)", True),
+    "outline_nodes": ("(snapshot_id, node_id)", True),
     "kg_nodes": ("(project_id, snapshot_id, node_id)", False),
     "kg_edges": ("(project_id, snapshot_id, src_node_id, dst_node_id, edge_kind, scope)", False),
     "requirements": ("(project_id, req_uid, valid_from)", True),
-    "facts": ("(project_id, fact_id)", True),
+    "facts": ("(project_id, snapshot_id, fact_id)", True),
 }
 KEEP_DEFAULT = 25
 
@@ -210,6 +210,10 @@ def rollback(conn: Any, project_id: str, snapshot_id: int, data_dir: Optional[Pa
         cur.execute("UPDATE snapshots SET status = 'published', published_at = now(), wiki_git_commit = %s, stats_json = %s WHERE snapshot_id = %s",
                     (header.get("wiki_git_commit"), Jsonb({**(header.get("stats_json") or {}), "rolled_back_to": snapshot_id, "replaced_snapshot": previous}), new_id))
         cur.execute("UPDATE projects SET active_snapshot_id = %s WHERE project_id = %s", (new_id, project_id))
+        if previous and int(previous) != int(new_id):
+            cur.execute("DELETE FROM knowledge_units WHERE project_id = %s AND snapshot_id = %s", (project_id, previous))
+            cur.execute("DELETE FROM outline_nodes WHERE project_id = %s AND snapshot_id = %s", (project_id, previous))
+            cur.execute("DELETE FROM facts WHERE project_id = %s AND snapshot_id = %s", (project_id, previous))
     conn.commit()
 
     wiki_note = None

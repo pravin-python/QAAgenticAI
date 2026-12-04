@@ -8,3 +8,13 @@
 {"id": "count-001", "question": "How many functional requirements does the BRD define?", "category": "count"}
 {"id": "none-001", "question": "Which GraphQL resolvers does the project expose?", "answerable": false, "category": "near_miss"}
 {"id": "none-002", "question": "What is the on-call escalation policy?", "answerable": false, "category": "nothing_found"}
+{"id": "none-003", "question": "What is the maximum number of concurrent users the system supports?", "answerable": false, "category": "nothing_found"}
+{"id": "none-004", "question": "Which third-party service handles SMS notifications?", "answerable": false, "category": "nothing_found"}
+{"id": "none-005", "question": "What is the database backup schedule and retention period?", "answerable": false, "category": "nothing_found"}
+{"id": "none-006", "question": "Who is the product owner approving changes to the checkout flow?", "answerable": false, "category": "nothing_found"}
+{"id": "none-007", "question": "What is the exact SLA for refund processing after approval?", "answerable": false, "category": "near_miss"}
+{"id": "none-008", "question": "Which unit tests cover the discount calculation edge cases?", "answerable": false, "category": "near_miss"}
+{"id": "none-009", "question": "What encryption algorithm is used for stored payment tokens?", "answerable": false, "category": "near_miss"}
+{"id": "none-010", "question": "What did the refund window say in the first BRD version, before the current revision?", "answerable": false, "category": "out_of_date"}
+{"id": "none-011", "question": "Which endpoint did the order API expose before the last refactor?", "answerable": false, "category": "out_of_date"}
+{"id": "none-012", "question": "Ye project kis cloud region mein deploy hota hai aur uska monthly cost kitna hai?", "answerable": false, "category": "nothing_found_hinglish"}

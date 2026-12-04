@@ -123,16 +123,26 @@ def record_lesson(
     test_ref: str = "",
     verified_by_test: bool = False,
     settings: Optional[AppSettings] = None,
+    run_id: str = "",
+    commit_sha: str = "",
+    observed_at: str = "",
+    _promotion_checked: bool = False,
+    _trust_state: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Workflow 3 Event 3B: record a scoped QA root-cause & fix learning in `lessons/<module>.md`
     with a confirmation counter, but only through the admission gate (see lesson_gate.py):
 
     * admitted  : fix confirmed by a test that failed before and passed after (`test_ref` + `verified_by_test`)
-                  and a code evidence span -> written to `lessons/`.
+                  and a code evidence span, AND (Phase 5A item 5, the default) confirmed by at least 2 independent
+                  runs (see lesson_trust.py) -> written to `lessons/`. One run alone only keeps the lesson a candidate.
+                  `LESSON_PROMOTION_MODE=single_run` restores the old one-run admission.
     * candidate : anything weaker -> kept in `.candidates/lessons.jsonl`, never shown to agents.
     * rejected  : no real root cause -> nothing is written ("no lesson").
     Strictly NEVER modifies `PROJECT_OVERVIEW.md` (Rule 3).
+
+    `run_id`, `commit_sha` and `observed_at` identify the confirming run (used for the independence rule);
+    `_promotion_checked` and `_trust_state` are internal (set by lesson_promotion after the rule was applied).
     """
     settings = settings or get_settings()
     wiki_dir = settings.wiki_dir / project_id
@@ -149,6 +159,7 @@ def record_lesson(
             lid, confirmations = lc.upsert_lesson(
                 conn, project_id, safe_mod, symptom.strip(), root_cause.strip(), (fix or "").strip(), origin, status,
                 [e for e in (evidence_span, test_ref) if e],
+                state=_trust_state, lesson_id=(_trust_state or {}).get("lesson_id"),
             )
             eid = lc.append_event(conn, project_id, f"lesson_{status}", lid, {"module": safe_mod, "reasons": decision.reasons})
             return {"lesson_id": lid, "confirmations": confirmations, "event_id": eid}
@@ -166,8 +177,25 @@ def record_lesson(
              "evidence": evidence_span, "test_ref": test_ref, "verified_by_test": verified_by_test, "reasons": decision.reasons},
         )
         compiler.append_log(f"Lesson for `{safe_mod}` kept as a candidate: {'; '.join(decision.reasons)}")
+        try:  # remember which scenario this candidate claims fails, so a later passing run can contradict it (lesson_trust.py)
+            from src.ingestion import lesson_trust as lt
+
+            lt.append_ledger(wiki_dir, {"kind": "claim", "lesson_key": lt.find_lesson_key(lt.read_ledger(wiki_dir), safe_mod, root_cause.strip()),
+                                        "module": safe_mod, "root_cause": root_cause.strip(), "symptom": symptom.strip(), "test_ref": test_ref,
+                                        "run_id": run_id, "commit_sha": commit_sha or lt.parse_evidence_commit(evidence_span)})
+        except Exception:
+            pass
         return {"project_id": project_id, "module": safe_mod, "status": CANDIDATE, "reasons": decision.reasons, "wiki_file": None, "candidate_file": stored,
                 "database": _db_sync(settings, project_id, _mirror_lesson("candidate", "failure_only"))}
+
+    if not _promotion_checked:
+        from src.ingestion import lesson_trust as lt
+
+        if lt.promotion_mode(settings) == lt.TWO_CONFIRMATIONS:
+            from src.ingestion.lesson_promotion import hold_or_promote
+
+            return hold_or_promote(project_id, safe_mod, symptom=symptom, root_cause=root_cause, fix=fix, evidence_span=evidence_span,
+                                   test_ref=test_ref, run_id=run_id, commit_sha=commit_sha, observed_at=observed_at, settings=settings)
 
     evidence_span = f"{evidence_span}" + (f" | test: {test_ref}" if test_ref else "")
     rel_path = f"lessons/{safe_mod}.md"

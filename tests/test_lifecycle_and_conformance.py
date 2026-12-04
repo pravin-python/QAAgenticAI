@@ -124,9 +124,12 @@ def test_task_and_lesson_are_mirrored_into_the_tables(kb_env, tmp_path):
 
     good = dict(symptom="Duplicate charge", root_cause="Missing idempotency key check on retry", fix="Unique key on charge",
                 evidence_span="src/pay.py:2@abc1234", test_ref="tests/test_pay.py::test_charge", verified_by_test=True)
-    first = record_lesson(project, "payments", settings=kb_env, **good)
-    again = record_lesson(project, "payments", settings=kb_env, **good)
-    assert first["status"] == "admitted" and again["confirmation_count"] == 2
+    # Phase 5A item 5 (deliberate change): one verified run is a candidate; a 2nd independent run (new run id, other day) admits it
+    first = record_lesson(project, "payments", settings=kb_env, run_id="run-a", observed_at="2026-01-01T09:00:00+00:00", **good)
+    assert first["status"] == "candidate" and first["confirmation_count"] == 1
+    assert rows(url, "SELECT status, confirmations FROM lessons WHERE project_id = %s", project)[0]["status"] == "candidate"
+    again = record_lesson(project, "payments", settings=kb_env, run_id="run-b", observed_at="2026-01-02T09:00:00+00:00", **good)
+    assert again["status"] == "admitted" and again["confirmation_count"] == 2
     lesson = rows(url, "SELECT * FROM lessons WHERE project_id = %s", project)
     assert len(lesson) == 1 and lesson[0]["status"] == "admitted" and lesson[0]["confirmations"] == 2 and lesson[0]["origin"] == "fix_confirmed"
 

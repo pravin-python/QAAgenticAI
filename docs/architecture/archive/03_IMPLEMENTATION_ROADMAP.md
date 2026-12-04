@@ -297,12 +297,12 @@ knowledge/<project_id>/
 
 ### Phase 5F — Golden CI Gate, Business Glossary, KB Reconciliation, Caching & Staged Model Routing (Next Knowledge Hygiene Sprint)
 
-> **Design status (2026-12-04): researched and designed in [10_KNOWLEDGE_MANAGEMENT_IMPROVEMENTS.md](10_KNOWLEDGE_MANAGEMENT_IMPROVEMENTS.md); nothing below is built yet.** Research notes: `docs/research_notes/KB management improvements/`. The text below was revised after that research. Build order: (1) golden set + CI gate, (2) glossary, (3) report-only `reconcile`, (4) span timing + `fast_model` for query rewrite, (5) caches only if the measurements justify them, (6) shadow-mode answer routing, (7) session compaction only if sessions prove long.
+> **Status (2026-12-04): Core Phase 5F features are BUILT & TESTED** (business glossary with auto-propose on ingest, `reconcile` + capped `gc`, span timing `telemetry` + `fast_model` query rewrite + opt-in shadow hook, opt-in exact re-verified `query_cache`, and session Step-1 tool-result clearing + `chat_turn_log`). **Optional / Low Priority (Solo-Dev):** `.github/workflows/` CI gate is kept in the docs for future team reference only; solo development runs `pytest` and `qa_kb.py eval` locally. Design & evidence: [10_KNOWLEDGE_MANAGEMENT_IMPROVEMENTS.md](10_KNOWLEDGE_MANAGEMENT_IMPROVEMENTS.md).
 
 > **Already Built (Reused, Not Rebuilt):** Content-hash **Embedding Cache** (`get_cached_embeddings` in `src/db/repository.py`), **Golden Evaluation Suite** (`golden_draft.py`, `harness.py`, `smoke.py`, `tune.py`), **Auto-Generated Offline Visual Graph** (`graph_visualizer.py` -> `data/wiki/<project>/graph.html`), and **Script-Based Multi-Turn Q&A Loop** (`ask_loop.py` + `qa_agent/chat_session.py`).
 
 #### Knowledge Management Upgrades (revised after research)
-0. **Golden set + CI regression gate (first; `.github/workflows/`, `eval/baseline.json`):** held-out split, human-reviewed drafted questions, deterministic retrieval-only gate against a committed baseline (absolute floor plus exact paired McNemar test); agent/LLM evals run nightly and do not gate PRs. Needs a pinned `pgvector/pgvector` PostgreSQL 17 service container. (doc 10 section 7)
+0. **Golden set + `.github/workflows/` CI regression gate *(Optional / Low Priority — Solo-Dev Reference)*:** kept documented for future multi-developer PR workflows; as a solo developer, run `pytest`, `qa_kb.py smoke-test`, and `qa_kb.py eval` locally instead. (doc 10 section 7)
 1. **Project Business Glossary (`business_glossary` table, `glossary.md` generated from approved rows):**
    - Human-approved entries with aliases, mapped symbols/paths/tables/`REQ-*`, and `false_friends`; validated against the active snapshot; `glossary-propose / add / approve / check / sync`. A `broken` entry is skipped at query time.
    - `hybrid_search.py` adds mapped identifiers to the lexical and symbol branches only; the original query always runs; the glossary is never citable. (doc 10 section 2)

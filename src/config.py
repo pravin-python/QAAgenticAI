@@ -53,6 +53,25 @@ class AppSettings(BaseSettings):
     support_sim_high: float = Field(default=0.75, alias="SUPPORT_SIM_HIGH")
     support_sim_low: float = Field(default=0.35, alias="SUPPORT_SIM_LOW")
 
+    # Phase 5A hardening. Everything below is OFF (or the previous behaviour) by default; see docs/eval/PHASE5A_HARDENING.md.
+    # ANSWER_PROFILE=production switches on strict support, the LLM judge and the critic gate together (explicit opt-in only).
+    answer_profile: str = Field(default="default", alias="ANSWER_PROFILE")
+    # Fresh-context critic: one independent temperature-0 call per claim, sees only (claim + cited span)
+    critic_gate: bool = Field(default=False, alias="CRITIC_GATE")
+    critic_scope: str = Field(default="disputed", alias="CRITIC_SCOPE")  # disputed | all
+    critic_fail_closed: bool = Field(default=False, alias="CRITIC_FAIL_CLOSED")
+    critic_provider: Optional[str] = Field(default=None, alias="CRITIC_PROVIDER")
+    critic_model: Optional[str] = Field(default=None, alias="CRITIC_MODEL")
+    # CRAG low-confidence loop (HyDE + second pass, then abstain / clarify). Eval-gated: off by default.
+    enable_crag: bool = Field(default=False, alias="ENABLE_CRAG")
+    crag_min_top3_score: float = Field(default=0.0, alias="CRAG_MIN_TOP3_SCORE")  # cross-encoder logit scale; calibrate on the golden set
+    crag_on_low: str = Field(default="abstain", alias="CRAG_ON_LOW")  # abstain | clarify
+    # Tiered CAG (single small scope preloaded, otherwise hybrid search). Eval-gated: off by default.
+    enable_cag_tier: bool = Field(default=False, alias="ENABLE_CAG_TIER")
+    cag_token_threshold: int = Field(default=100_000, alias="CAG_TOKEN_THRESHOLD")
+    # Wrap retrieved code / PDF text / MCP output in <source_data> delimiters (security control: leave on)
+    source_data_sandbox: bool = Field(default=True, alias="SOURCE_DATA_SANDBOX")
+
     # Fusion weights (tuned by `qa_kb.py tune-fusion`; a fusion_weights.json in DATA_DIR overrides these)
     fusion_symbol_weight: Optional[float] = Field(default=None, alias="FUSION_SYMBOL_WEIGHT")
     fusion_rrf_k: Optional[float] = Field(default=None, alias="FUSION_RRF_K")
@@ -95,6 +114,18 @@ class AppSettings(BaseSettings):
     # Multi-turn session tool-result clearing threshold (doc 10 §6.3)
     session_clear_tools_tokens: int = Field(default=32000, alias="SESSION_CLEAR_TOOLS_TOKENS")
     enable_chat_turn_log: bool = Field(default=True, alias="ENABLE_CHAT_TURN_LOG")
+    # Phase 5B/5F durability (all safe by default)
+    # Optional second compaction step: summarise OLDER turns when history is still over the trigger. OFF by default.
+    enable_session_summary: bool = Field(default=False, alias="ENABLE_SESSION_SUMMARY")
+    session_summary_tokens: int = Field(default=48000, alias="SESSION_SUMMARY_TOKENS")
+    # A `building` snapshot with no live owner for this many minutes is stale (may be cleared, never the active one).
+    ingest_stale_building_minutes: int = Field(default=120, alias="INGEST_STALE_BUILDING_MINUTES")
+    ingest_auto_resume: bool = Field(default=True, alias="INGEST_AUTO_RESUME")
+    ingest_embed_batch_size: int = Field(default=128, alias="INGEST_EMBED_BATCH_SIZE")
+    # Units embedded and flushed per slice (memory bound only; every unit is always covered). None = module default of 5000.
+    ingest_embed_flush_size: Optional[int] = Field(default=None, alias="INGEST_EMBED_FLUSH_SIZE")
+    # Optional OCR for image-only PDF pages (needs the tesseract binary + pytesseract/Pillow + a renderer; skipped if absent)
+    enable_pdf_ocr: bool = Field(default=False, alias="ENABLE_PDF_OCR")
     enable_context_prefixes: bool = Field(default=False, alias="ENABLE_CONTEXT_PREFIXES")
     enable_wiki_llm_compile: bool = Field(default=True, alias="ENABLE_WIKI_LLM_COMPILE")
     # Automatically trigger Google ADK parallel framework research during ingest-repo / ingest-project

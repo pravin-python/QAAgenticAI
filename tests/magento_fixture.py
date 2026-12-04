@@ -199,10 +199,170 @@ HYVA_FILES: Dict[str, str] = {
 }
 
 
-def build_fixture(root: Path, with_hyva: bool = False) -> Path:
+# Phase 5C: a storefront form with selectors and validation constraints, an ACL-guarded admin controller and a db_schema with constraints
+QA_FILES: Dict[str, str] = {
+    "app/code/Acme/Catalog/view/frontend/templates/form/subscribe.phtml": (
+        "<?php /** @var \\Acme\\Catalog\\Block\\Widget $block */ ?>\n"
+        '<form class="form subscribe" id="acme-subscribe-form" data-testid="acme-subscribe"\n'
+        '      action="<?= $block->escapeUrl($block->getUrl(\'acme/index/index\')) ?>" method="post" data-mage-init=\'{"validation": {}}\'>\n'
+        '    <input name="form_key" type="hidden" value="<?= $block->getFormKey() ?>"/>\n'
+        '    <input type="email" name="email" id="acme_email" data-testid="acme-subscribe-email" aria-label="Email address" maxlength="64"\n'
+        "           data-validate=\"{required:true, 'validate-email':true}\"/>\n"
+        '    <input type="text" name="qty" class="input-text required-entry validate-digits" min="1" max="99"/>\n'
+        '    <select name="plan" required><option value="basic">Basic</option><option value="pro">Pro</option></select>\n'
+        '    <button type="submit" class="action subscribe primary" data-testid="acme-subscribe-submit"><span><?= __("Subscribe") ?></span></button>\n'
+        "</form>\n"
+    ),
+    "app/code/Acme/Catalog/etc/adminhtml/di.xml": XML_HEAD.format(root="config") + "</config>\n",
+    "app/code/Acme/Catalog/Controller/Adminhtml/Product/Delete.php": (
+        "<?php\nnamespace Acme\\Catalog\\Controller\\Adminhtml\\Product;\n\nclass Delete\n{\n"
+        "    const ADMIN_RESOURCE = 'Acme_Catalog::product_delete';\n    public function execute() {}\n}\n"
+    ),
+}
+QA_FILES["app/code/Acme/Catalog/etc/db_schema.xml"] = (
+    XML_HEAD.format(root="schema")
+    + '    <table name="acme_item" resource="default" engine="innodb">\n'
+    '        <column xsi:type="int" name="item_id" nullable="false" identity="true"/>\n'
+    '        <column xsi:type="int" name="product_id" nullable="false"/>\n'
+    '        <column xsi:type="varchar" name="sku" nullable="false" length="64"/>\n'
+    '        <column xsi:type="varchar" name="status" nullable="false" length="16" default="pending"/>\n'
+    '        <constraint xsi:type="primary" referenceId="PRIMARY"><column name="item_id"/></constraint>\n'
+    '        <constraint xsi:type="unique" referenceId="ACME_ITEM_SKU"><column name="sku"/></constraint>\n'
+    '        <constraint xsi:type="foreign" referenceId="ACME_ITEM_PRODUCT" table="acme_item" column="product_id"'
+    ' referenceTable="catalog_product_entity" referenceColumn="entity_id" onDelete="CASCADE"/>\n'
+    "    </table>\n</schema>\n"
+)
+
+# Phase 5E: composer manifests, config.php, a custom module, a paid and a free plugin under vendor/, and vendor/magento core files
+# that must never be indexed. The Magento\Quote\Model\Quote class is intercepted by the custom module AND by the paid plugin.
+COMPOSER_JSON = (
+    '{"name": "acme/shop", "type": "project", "license": "proprietary", "require": {"magento/product-community-edition": "2.4.7", '
+    '"amasty/module-one-step-checkout": "^3.1", "mageplaza/module-layered-navigation": "^4.0", "msp/recaptcha": "^2.0", "stripe/stripe-php": "^10.0"}, '
+    '"repositories": [{"type": "composer", "url": "https://repo.magento.com/"}, {"type": "composer", "url": "https://composer.amasty.com/community/"}, '
+    '{"type": "composer", "url": "https://repo.mageplaza.com"}, {"type": "path", "url": "packages/acme-pricing"}]}'
+)
+
+
+def _lock_entry(name: str, version: str, ptype: str, url: str, lic: str, psr4: str = "") -> str:
+    auto = f', "autoload": {{"psr-4": {{"{psr4}": ""}}, "files": ["registration.php"]}}' if psr4 else ""
+    return f'{{"name": "{name}", "version": "{version}", "type": "{ptype}", "license": ["{lic}"], "dist": {{"type": "zip", "url": "{url}"}}{auto}}}'
+
+
+COMPOSER_LOCK = (
+    '{"packages": ['
+    + ", ".join([
+        _lock_entry("magento/product-community-edition", "2.4.7", "metapackage", "https://repo.magento.com/archives/magento/product-community-edition/x.zip", "OSL-3.0"),
+        _lock_entry("magento/framework", "103.0.7", "magento2-library", "https://repo.magento.com/archives/magento/framework/x.zip", "OSL-3.0"),
+        _lock_entry("magento/module-quote", "101.2.7", "magento2-module", "https://repo.magento.com/archives/magento/module-quote/x.zip", "OSL-3.0", "Magento\\\\Quote\\\\"),
+        _lock_entry("amasty/module-one-step-checkout", "3.1.0", "magento2-module", "https://composer.amasty.com/community/archive/x.zip", "proprietary", "Amasty\\\\Checkout\\\\"),
+        _lock_entry("mageplaza/module-layered-navigation", "4.0.2", "magento2-module", "https://repo.mageplaza.com/archive/x.zip", "proprietary", "Mageplaza\\\\LayeredNavigation\\\\"),
+        _lock_entry("msp/recaptcha", "2.1.0", "magento2-module", "https://api.github.com/repos/magento/security-package/zipball/x", "MIT", "MSP\\\\ReCaptcha\\\\"),
+        _lock_entry("stripe/stripe-php", "10.2.0", "library", "https://api.github.com/repos/stripe/stripe-php/zipball/x", "MIT", "Stripe\\\\"),
+        _lock_entry("monolog/monolog", "2.9.1", "library", "https://api.github.com/repos/Seldaek/monolog/zipball/x", "MIT"),
+        '{"name": "acme/pricing", "version": "1.0.0", "type": "magento2-module", "license": ["proprietary"], "dist": {"type": "path", "url": "packages/acme-pricing"}}',
+    ])
+    + '], "packages-dev": []}'
+)
+CONFIG_PHP = (
+    "<?php\nreturn [\n    'modules' => [\n        'Magento_Quote' => 1,\n        'Magento_Catalog' => 1,\n        'Acme_Catalog' => 1,\n        'Acme_Checkout' => 1,\n"
+    "        'Amasty_Checkout' => 1,\n        'MSP_ReCaptcha' => 1,\n        'Mageplaza_LayeredNavigation' => 0,\n    ],\n];\n"
+)
+COMPOSER_FILES: Dict[str, str] = {
+    "composer.json": COMPOSER_JSON,
+    "composer.lock": COMPOSER_LOCK,
+    "app/etc/config.php": CONFIG_PHP,
+    # custom in-house module that intercepts the core quote class
+    "app/code/Acme/Checkout/registration.php": "<?php\n\\Magento\\Framework\\Component\\ComponentRegistrar::register('module', 'Acme_Checkout', __DIR__);\n",
+    "app/code/Acme/Checkout/etc/module.xml": '<?xml version="1.0"?>\n<config>\n    <module name="Acme_Checkout"/>\n</config>\n',
+    "app/code/Acme/Checkout/etc/di.xml": (
+        XML_HEAD.format(root="config")
+        + '    <type name="Magento\\Quote\\Model\\Quote">\n        <plugin name="acme_checkout_quote" type="Acme\\Checkout\\Plugin\\QuotePlugin" sortOrder="20"/>\n    </type>\n</config>\n'
+    ),
+    "app/code/Acme/Checkout/Plugin/QuotePlugin.php": (
+        "<?php\nnamespace Acme\\Checkout\\Plugin;\n\nclass QuotePlugin\n{\n    public function afterCollectTotals($subject, $result) { return $result; }\n}\n"
+    ),
+    # paid plugin (composer.amasty.com): hooks the same core class, adds an observer, a route, admin config and a table
+    "vendor/amasty/module-one-step-checkout/composer.json": '{"name": "amasty/module-one-step-checkout", "type": "magento2-module"}',
+    "vendor/amasty/module-one-step-checkout/registration.php": "<?php\n\\Magento\\Framework\\Component\\ComponentRegistrar::register('module', 'Amasty_Checkout', __DIR__);\n",
+    "vendor/amasty/module-one-step-checkout/etc/module.xml": '<?xml version="1.0"?>\n<config>\n    <module name="Amasty_Checkout"/>\n</config>\n',
+    "vendor/amasty/module-one-step-checkout/etc/di.xml": (
+        XML_HEAD.format(root="config")
+        + '    <type name="Magento\\Quote\\Model\\Quote">\n        <plugin name="amasty_checkout_quote" type="Amasty\\Checkout\\Plugin\\Quote"/>\n    </type>\n'
+        '    <type name="Magento\\Checkout\\Model\\ShippingInformationManagement">\n'
+        '        <plugin name="amasty_checkout_shipping" type="Amasty\\Checkout\\Plugin\\ShippingInformationManagement"/>\n    </type>\n</config>\n'
+    ),
+    "vendor/amasty/module-one-step-checkout/etc/events.xml": (
+        XML_HEAD.format(root="config")
+        + '    <event name="checkout_submit_all_after">\n        <observer name="amasty_checkout_submit" instance="Amasty\\Checkout\\Observer\\SubmitObserver"/>\n    </event>\n</config>\n'
+    ),
+    "vendor/amasty/module-one-step-checkout/etc/frontend/routes.xml": (
+        XML_HEAD.format(root="config")
+        + '    <router id="standard">\n        <route id="amasty_checkout" frontName="onestepcheckout">\n            <module name="Amasty_Checkout"/>\n        </route>\n    </router>\n</config>\n'
+    ),
+    "vendor/amasty/module-one-step-checkout/etc/adminhtml/system.xml": (
+        XML_HEAD.format(root="config")
+        + '    <system>\n        <section id="amasty_checkout" showInDefault="1">\n            <group id="general" showInDefault="1">\n'
+        '                <field id="enabled" type="select" showInDefault="1" showInWebsite="1"><label>Enable One Step Checkout</label></field>\n'
+        '                <field id="delivery_date" type="select" showInDefault="1"><label>Delivery Date</label></field>\n'
+        "            </group>\n        </section>\n    </system>\n</config>\n"
+    ),
+    "vendor/amasty/module-one-step-checkout/etc/config.xml": (
+        XML_HEAD.format(root="config")
+        + "    <default>\n        <amasty_checkout>\n            <general>\n                <enabled>1</enabled>\n                <delivery_date>0</delivery_date>\n"
+        "            </general>\n        </amasty_checkout>\n    </default>\n</config>\n"
+    ),
+    "vendor/amasty/module-one-step-checkout/etc/db_schema.xml": (
+        XML_HEAD.format(root="schema")
+        + '    <table name="amasty_checkout_delivery" resource="default" engine="innodb">\n'
+        '        <column xsi:type="int" name="id" nullable="false" identity="true"/>\n'
+        '        <column xsi:type="int" name="quote_id" nullable="false"/>\n'
+        '        <column xsi:type="date" name="delivery_date" nullable="true"/>\n'
+        "    </table>\n</schema>\n"
+    ),
+    "vendor/amasty/module-one-step-checkout/Plugin/Quote.php": (
+        "<?php\nnamespace Amasty\\Checkout\\Plugin;\n\nclass Quote\n{\n    public function aroundCollectTotals($subject, callable $proceed) { return $proceed(); }\n}\n"
+    ),
+    "vendor/amasty/module-one-step-checkout/Plugin/ShippingInformationManagement.php": (
+        "<?php\nnamespace Amasty\\Checkout\\Plugin;\n\nclass ShippingInformationManagement\n{\n"
+        "    public function aroundSaveAddressInformation($subject, callable $proceed, $cartId, $info) { return $proceed($cartId, $info); }\n}\n"
+    ),
+    "vendor/amasty/module-one-step-checkout/Observer/SubmitObserver.php": (
+        "<?php\nnamespace Amasty\\Checkout\\Observer;\n\nclass SubmitObserver\n{\n    public function execute($observer) {}\n}\n"
+    ),
+    "vendor/amasty/module-one-step-checkout/Api/DeliveryInterface.php": "<?php\nnamespace Amasty\\Checkout\\Api;\n\ninterface DeliveryInterface\n{\n    public function save($quoteId);\n}\n",
+    # internal boilerplate of the paid plugin: not in the selected directories, must not be indexed
+    "vendor/amasty/module-one-step-checkout/Model/Internal/Boilerplate.php": "<?php\nnamespace Amasty\\Checkout\\Model\\Internal;\n\nclass Boilerplate\n{\n}\n",
+    # a paid plugin that config.php disables
+    "vendor/mageplaza/module-layered-navigation/etc/module.xml": '<?xml version="1.0"?>\n<config>\n    <module name="Mageplaza_LayeredNavigation"/>\n</config>\n',
+    "vendor/mageplaza/module-layered-navigation/etc/di.xml": (
+        XML_HEAD.format(root="config")
+        + '    <type name="Magento\\Catalog\\Model\\Layer">\n        <plugin name="mp_layer" type="Mageplaza\\LayeredNavigation\\Plugin\\Layer"/>\n    </type>\n</config>\n'
+    ),
+    # free / open-source plugin
+    "vendor/msp/recaptcha/etc/module.xml": '<?xml version="1.0"?>\n<config>\n    <module name="MSP_ReCaptcha"/>\n</config>\n',
+    "vendor/msp/recaptcha/etc/events.xml": (
+        XML_HEAD.format(root="config")
+        + '    <event name="controller_action_predispatch_customer_account_loginpost">\n        <observer name="msp_recaptcha_login" instance="MSP\\ReCaptcha\\Observer\\Login"/>\n    </event>\n</config>\n'
+    ),
+    "vendor/msp/recaptcha/Observer/Login.php": "<?php\nnamespace MSP\\ReCaptcha\\Observer;\n\nclass Login\n{\n    public function execute($observer) {}\n}\n",
+    # core framework package: must never be indexed
+    "vendor/magento/module-quote/etc/module.xml": '<?xml version="1.0"?>\n<config>\n    <module name="Magento_Quote"/>\n</config>\n',
+    "vendor/magento/module-quote/etc/di.xml": (
+        XML_HEAD.format(root="config")
+        + '    <type name="Magento\\Quote\\Model\\Quote">\n        <plugin name="core_quote_marker" type="Magento\\Quote\\Plugin\\CoreMarker"/>\n    </type>\n</config>\n'
+    ),
+    "vendor/magento/module-quote/Plugin/CoreMarker.php": "<?php\nnamespace Magento\\Quote\\Plugin;\n\nclass CoreMarker\n{\n    public function afterSave($subject, $result) { return $result; }\n}\n",
+}
+
+
+def build_fixture(root: Path, with_hyva: bool = False, with_qa: bool = False, with_composer: bool = False) -> Path:
     files = dict(FILES)
     if with_hyva:
         files.update(HYVA_FILES)
+    if with_qa:
+        files.update(QA_FILES)
+    if with_composer:
+        files.update(COMPOSER_FILES)
     for rel, content in files.items():
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)

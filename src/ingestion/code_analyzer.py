@@ -14,8 +14,10 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import networkx as nx
 
 from src.frameworks.detector import FrameworkFact, detect_frameworks, framework_facts, is_magento
-from src.ingestion import php_analyzer
+from src.ingestion import composer_analyzer, php_analyzer
 from src.ingestion.secrets_gate import should_quarantine_file
+
+_VENDOR_OK = frozenset({"vendor"})
 
 
 CODE_EXTENSIONS = {
@@ -41,6 +43,9 @@ CODE_EXTENSIONS = {
     ".less": "less",
     ".html": "html",
     ".graphqls": "graphql",
+    ".liquid": "liquid",  # Phase 5C: templates are indexed as chunks so selectors and forms can be cited
+    ".vue": "vue",
+    ".prisma": "prisma",
 }
 
 
@@ -61,6 +66,20 @@ class CodeAnalysisResult:
 
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _apply_annotations(node_map: Dict[str, Dict[str, Any]], annotations: Dict[str, Dict[str, Any]]) -> None:
+    """Phase 5C/5E: properties that an extractor attached to a node another pass owns (required_roles, tier, risk...). Lists are unioned."""
+    for nid, props in annotations.items():
+        node = node_map.get(nid)
+        if node is None:
+            continue
+        target = node.setdefault("properties", {})
+        for k, v in props.items():
+            if isinstance(v, list) and isinstance(target.get(k), list):
+                target[k] = list(dict.fromkeys(target[k] + v))
+            else:
+                target[k] = v
 
 
 def _try_run_graphify(repo_dir: Path) -> Optional[Dict[str, Any]]:
@@ -292,6 +311,79 @@ def _extract_generic_symbols(
     return symbols, raw_edges, endpoints
 
 
+def _handler_file(value: Dict[str, Any], php_classes: Dict[str, Any], node_map: Dict[str, Dict[str, Any]]) -> Optional[str]:
+    """The repository file behind an endpoint fact (controller class, `path::function`, or a path), when it can be told."""
+    if not isinstance(value, dict):
+        return None
+    if value.get("file") and f"file:{value['file']}" in node_map:
+        return value["file"]
+    handler = str(value.get("handler") or value.get("controller") or value.get("view") or "")
+    if "::" in handler and handler.split("::")[0] in php_classes:
+        return php_classes[handler.split("::")[0]].path
+    m = re.match(r"([\w./\-]+\.(?:py|ts|tsx|js|jsx|php))", handler)
+    return m.group(1) if m and f"file:{m.group(1)}" in node_map else None
+
+
+def _phase5_signals(
+    result: "CodeAnalysisResult", node_map: Dict[str, Dict[str, Any]], repo_dir: Path, project_id: str, snapshot_id: int, source_id: str,
+    commit_sha: str, parser_version: str, composer_report: Any, wiring: Any, php_classes: Dict[str, Any],
+) -> None:
+    """Phase 5C signals that need the finished graph (hotspots, API contracts, test environment) and the 5E composer facts."""
+    from src.ingestion import api_contract_extractor, git_ingestor, test_environment
+    from src.ingestion.ui_selector_extractor import norm_path
+
+    def tag(facts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return [{**f, "project_id": project_id, "snapshot_id": snapshot_id} for f in facts]
+
+    try:
+        if composer_report is not None:
+            result.facts.extend(tag(composer_analyzer.build_composer_facts(wiring, composer_report, commit_sha)))
+    except Exception as exc:
+        result.warnings.append(f"composer facts failed: {type(exc).__name__}: {exc}")
+    try:
+        mined = git_ingestor.mine_bugfix_hotspots(repo_dir)
+        result.facts.extend(tag(git_ingestor.hotspot_facts(mined, commit_sha)))
+        for h in mined["hotspots"]:
+            node = node_map.get(f"file:{h['path']}")
+            if node is not None:
+                node["properties"].update({"risk_score": h["risk_score"], "fix_commits": h["fix_commits"], "churn_commits": h["commits"], "risk_basis": h["basis"]})
+        if mined["meta"].get("reason"):
+            result.warnings.append(f"bug-fix hotspots: {mined['meta']['reason']}")
+    except Exception as exc:
+        result.warnings.append(f"hotspot mining failed: {type(exc).__name__}: {exc}")
+    try:
+        contracts = api_contract_extractor.extract_contracts(repo_dir, commit_sha, project_id, snapshot_id, source_id, parser_version)
+        result.facts.extend(tag(contracts["facts"]))
+        result.units.extend(contracts["units"])
+        endpoints: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for f in result.facts:
+            if f.get("fact_type") == "endpoint":
+                endpoints[norm_path((f.get("subject_key") or "").partition(" ")[2])].append(f)
+        for f in contracts["facts"]:
+            v = f["object_value"]
+            if f["fact_type"] == "api_status_codes":
+                node = node_map.get(f"file:{v['file']}")
+                if node is not None:
+                    node["properties"]["status_codes"] = {c: rows[0]["line"] for c, rows in v["codes"].items()}
+            elif f["fact_type"] == "api_contract" and v.get("kind") in {"openapi", "postman"}:
+                for ep in endpoints.get(norm_path(v["path"]), [])[:2]:
+                    target = _handler_file(ep.get("object_value"), php_classes, node_map)
+                    node = node_map.get(f"file:{target}") if target else None
+                    if node is not None:
+                        lst = node["properties"].setdefault("api_contracts", [])
+                        if len(lst) < 6:
+                            lst.append({"method": v["method"], "path": v["path"], "status_codes": v["status_codes"],
+                                        "required_fields": [k for k, c in v["request_body"]["fields"].items() if c.get("required")], "evidence": f["evidence_span"]})
+        for note in contracts["notes"][:10]:
+            result.warnings.append(f"api contracts: {note}")
+    except Exception as exc:
+        result.warnings.append(f"api contract extraction failed: {type(exc).__name__}: {exc}")
+    try:
+        result.facts.extend(tag(test_environment.extract_test_environment(repo_dir, commit_sha)))
+    except Exception as exc:
+        result.warnings.append(f"test environment extraction failed: {type(exc).__name__}: {exc}")
+
+
 def analyze_repository(
     project_id: str,
     snapshot_id: int,
@@ -318,6 +410,14 @@ def analyze_repository(
             "interface declarations only (no methods, namespaces, inheritance or calls); Magento wiring needs it."
         )
 
+    # Phase 5E: classify composer packages and pick the paid / free vendor plugin files that deep indexing keeps
+    composer_report = None
+    try:
+        composer_report = composer_analyzer.analyze_composer(repo_dir, deep_index=magento)
+    except Exception as exc:  # a malformed manifest must never stop the ingest
+        result.warnings.append(f"composer analysis failed: {type(exc).__name__}: {exc}")
+    vendor_allow: Set[str] = set(composer_report.selected_files) if composer_report is not None and magento else set()
+
     symbol_by_name: Dict[str, List[str]] = defaultdict(list)
     raw_edges: List[Tuple[str, str, str, str]] = []
     php_edges: List[Dict[str, Any]] = []  # already-resolved edges from the PHP parser (node ids)
@@ -334,7 +434,7 @@ def analyze_repository(
         if ext not in CODE_EXTENSIONS:
             continue
 
-        quarantined, reason = should_quarantine_file(rel_posix, abs_path)
+        quarantined, reason = should_quarantine_file(rel_posix, abs_path, allow_dirs=_VENDOR_OK if rel_posix in vendor_allow else frozenset())
         if quarantined:
             result.quarantined_files.append((rel_posix, reason))
             continue
@@ -381,7 +481,7 @@ def analyze_repository(
                 for pe in php_file_edges:
                     pe["path"] = rel_posix
                 php_edges.extend(php_file_edges)
-        elif lang in {"phtml", "xml", "less", "html", "graphql"}:
+        elif lang in {"phtml", "xml", "less", "html", "graphql", "liquid", "vue", "prisma"}:
             syms, edges, eps = [], [], []  # indexed as chunks; framework extractors read them separately
         else:
             syms, edges, eps = _extract_generic_symbols(rel_posix, lang, text)
@@ -553,7 +653,9 @@ def analyze_repository(
     if magento and use_tree_sitter:
         from src.ingestion.magento_wiring import extract_magento_wiring
 
-        wiring = extract_magento_wiring(repo_dir, commit_sha, php_classes, php_files)
+        wiring = extract_magento_wiring(repo_dir, commit_sha, php_classes, php_files, vendor_files=sorted(vendor_allow))
+        if composer_report is not None:
+            composer_analyzer.annotate_wiring(wiring, composer_report)
         for nid, wn in wiring.nodes.items():
             if nid in node_map:
                 continue
@@ -566,6 +668,7 @@ def analyze_repository(
             }
         for e in wiring.edges.values():
             _add_edge(e["src"], e["dst"], e["kind"], e["provenance"], e.get("path"), e.get("line"), scope=e["scope"], props=e["props"])
+        _apply_annotations(node_map, wiring.annotations)
         result.facts.extend({**f, "project_id": project_id, "snapshot_id": snapshot_id} for f in wiring.facts)
         result.wiring_notes = list(wiring.notes)
 
@@ -588,8 +691,32 @@ def analyze_repository(
             }
         for e in fw.edges.values():
             _add_edge(e["src"], e["dst"], e["kind"], e["provenance"], e.get("path"), e.get("line"), scope=e["scope"], props=e["props"])
+        _apply_annotations(node_map, fw.annotations)
         result.facts.extend({**f, "project_id": project_id, "snapshot_id": snapshot_id} for f in fw.facts)
         result.wiring_notes = list(result.wiring_notes) + list(fw.notes)
+
+    # Phase 5C: schema, validation rules and state machines also for repositories without a recognised framework
+    if wiring is None and not other_frameworks:
+        try:
+            from src.ingestion.schema_extractor import extract_schema
+            from src.ingestion.wiring_common import WiringContext
+
+            gctx = WiringContext(repo_dir, commit_sha, php_classes, php_files, [])
+            gctx.scan_files()
+            extract_schema(gctx, set())
+            for nid, wn in gctx.nodes.items():
+                if nid not in node_map:
+                    node_map[nid] = {
+                        "project_id": project_id, "snapshot_id": snapshot_id, "node_id": nid, "node_kind": wn["node_kind"], "name": wn["name"], "community_id": None,
+                        "source_path": wn.get("source_path"), "line_start": wn.get("line_start"), "line_end": wn.get("line_end"), "commit_sha": commit_sha,
+                        "body_sha256": _sha256(nid + json.dumps(wn["properties"], sort_keys=True, default=str)), "callers_sha256": "", "properties": dict(wn["properties"]),
+                    }
+            for e in gctx.edges.values():
+                _add_edge(e["src"], e["dst"], e["kind"], e["provenance"], e.get("path"), e.get("line"), scope=e["scope"], props=e["props"])
+            result.facts.extend({**f, "project_id": project_id, "snapshot_id": snapshot_id} for f in gctx.facts)
+            result.wiring_notes = list(result.wiring_notes) + list(gctx.notes)
+        except Exception as exc:
+            result.warnings.append(f"schema extraction failed: {type(exc).__name__}: {exc}")
 
     for nid in node_map:
         if not _is_external(nid):
@@ -676,6 +803,7 @@ def analyze_repository(
     result.edges = list(dedup_edges.values())
 
     result.facts.extend(framework_facts(result.frameworks, project_id, snapshot_id, commit_sha))
+    _phase5_signals(result, node_map, repo_dir, project_id, snapshot_id, source_id, commit_sha, parser_version, composer_report, wiring, php_classes)
 
     # Emit extracted API endpoint facts for query_facts
     for ep in all_endpoints:

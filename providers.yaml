@@ -15,6 +15,8 @@ providers:
     llm:
       default_model: meta/llama-3.3-70b-instruct
       fast_model: meta/llama-3.1-8b-instruct
+      # Multimodal model for screenshot triage (src/execution/vision_triage.py); read-only notes only.
+      vision_model: nvidia/nemotron-3.5-super-vl-120b-a12b
       models:
         - nvidia/nemotron-3.5-super-vl-120b-a12b
         - meta/llama-3.3-70b-instruct
@@ -38,6 +40,7 @@ providers:
     llm:
       default_model: gemini-2.5-flash
       fast_model: gemini-2.5-flash-lite
+      vision_model: gemini-2.5-flash
       models:
         - gemini-2.5-flash
         - gemini-2.5-pro
@@ -56,6 +59,7 @@ providers:
     llm:
       default_model: gpt-4.1-mini
       fast_model: gpt-4.1-nano
+      vision_model: gpt-4o
       models:
         - gpt-4.1-mini
         - gpt-4.1

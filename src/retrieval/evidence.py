@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -62,6 +62,8 @@ class EvidenceLedger:
 
     spans: List[EvidenceSpan] = field(default_factory=list)
     searches: List[str] = field(default_factory=list)
+    # One entry per retrieval pass: query, reranker top-3 relevance, CRAG status (see hybrid_search.crag_search)
+    retrieval_events: List[Dict[str, Any]] = field(default_factory=list)
 
     def add_code(
         self,
@@ -107,6 +109,35 @@ class EvidenceLedger:
         q = (query or "").strip()
         if q and q not in self.searches:
             self.searches.append(q)
+
+    def note_retrieval(self, event: Dict[str, Any]) -> None:
+        self.retrieval_events.append(dict(event))
+
+    def clarification_requested(self) -> bool:
+        """True when the last evidence search ended below the CRAG threshold with the `clarify` action."""
+        for e in reversed(self.retrieval_events):
+            if e.get("status") in {"low_confidence", "recovered", "ok"}:
+                return e.get("status") == "low_confidence" and e.get("action") == "clarify"
+        return False
+
+    def mark(self) -> int:
+        return len(self.spans)
+
+    def rollback(self, start: int, end: Optional[int] = None) -> None:
+        """Forget the spans added between two marks (a retrieval pass whose results were withheld from the agent)."""
+        del self.spans[start:end]
+
+    def handoff(self) -> List[Dict[str, Any]]:
+        """The spans as plain JSON rows, each with its exact `citation` string (Evidence Ledger hand-off, Phase 5A item 4)."""
+        rows: List[Dict[str, Any]] = []
+        seen: set = set()
+        for s in self.spans:
+            citation = code_citation(s.key, s.start, s.end, s.commit) if s.kind == "code" else doc_citation(s.key, s.start, s.end)
+            if citation in seen:
+                continue
+            seen.add(citation)
+            rows.append({"kind": s.kind, "key": s.key, "start": s.start, "end": s.end, "commit": s.commit, "origin": s.origin, "citation": citation})
+        return rows
 
     def doc_sources(self) -> List[str]:
         return sorted({s.key for s in self.spans if s.kind == "doc"})
