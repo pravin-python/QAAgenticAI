@@ -137,6 +137,17 @@ def query_as_of(project_id: str, snapshot_id: int, query_type: str, filter_value
     qt = (query_type or "").lower().strip()
     flt = (filter_value or "").lower()
     base = {"as_of_snapshot": int(snapshot_id), "published_at": header.get("published_at"), "wiki_git_commit": header.get("wiki_git_commit")}
+    if qt in {"custom_modules", "plugins", "packages"}:
+        tiers = {"custom_modules": {"custom_module"}, "plugins": {"paid_plugin", "free_plugin"}, "packages": set()}[qt]
+        rows = [r for r in t["facts"] if r["fact_type"] == "composer_package" and (not tiers or r["predicate"] in tiers)
+                and (not flt or flt in (r["subject_key"] or "").lower() or flt in (r["predicate"] or "").lower())]
+        rows.sort(key=lambda r: r["subject_key"] or "")
+        by_tier: Dict[str, int] = {}
+        for r in rows:
+            by_tier[r["predicate"]] = by_tier.get(r["predicate"], 0) + 1
+        shown = [{"name": r["subject_key"], "tier": r["predicate"], "kind": (r.get("object_value") or {}).get("kind"), "path": (r.get("object_value") or {}).get("path"),
+                  "evidence_span": r.get("evidence_span")} for r in rows[:300]]
+        return {**base, "count": len(rows), "returned": len(shown), "truncated": len(rows) > len(shown), "by_tier": by_tier, qt: shown}
     fact_types = {"endpoints": "endpoint", "tech_stack": "tech_stack", "frameworks": "framework", "conformance": "conformance_finding"}
     if qt in fact_types:
         rows = [r for r in t["facts"] if r["fact_type"] == fact_types[qt] and (not flt or flt in (r["subject_key"] or "").lower())]
@@ -157,7 +168,7 @@ def query_as_of(project_id: str, snapshot_id: int, query_type: str, filter_value
         return {**base, "count": len(mods), "modules": [{"module": k, **v} for k, v in sorted(mods.items(), key=lambda kv: -kv[1]["symbol_count"])]}
     if qt == "summary":
         return {**base, "counts": {k: len(v) for k, v in t.items()}, "stats": header.get("stats_json")}
-    return {**base, "error": f"as_of supports: summary | endpoints | tech_stack | frameworks | conformance | requirements | files | modules (got '{query_type}')."}
+    return {**base, "error": f"as_of supports: summary | endpoints | tech_stack | frameworks | conformance | requirements | files | modules | custom_modules | plugins | packages (got '{query_type}')."}
 
 
 def _column_types(cur: Any, table: str) -> Dict[str, str]:

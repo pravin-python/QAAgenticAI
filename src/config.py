@@ -163,6 +163,11 @@ class AppSettings(BaseSettings):
     # (ignored for projects smaller than `vector_coverage_min_units`, where one refused chunk would be noise).
     vector_coverage_warn: float = Field(default=0.9, alias="VECTOR_COVERAGE_WARN")
     vector_coverage_min_units: int = Field(default=20, alias="VECTOR_COVERAGE_MIN_UNITS")
+    # ask_data: an agent writes a read-only SQL query for exact questions that `query_facts` has no query_type for.
+    # It sees only views scoped to one project's active snapshot, runs in a READ ONLY transaction, and returns the SQL it ran.
+    enable_ask_data: bool = Field(default=True, alias="ENABLE_ASK_DATA")
+    ask_data_max_rows: int = Field(default=100, alias="ASK_DATA_MAX_ROWS")
+    ask_data_timeout_ms: int = Field(default=8000, alias="ASK_DATA_TIMEOUT_MS")
     # Optional OCR for image-only PDF pages (needs the tesseract binary + pytesseract/Pillow + a renderer; skipped if absent)
     enable_pdf_ocr: bool = Field(default=False, alias="ENABLE_PDF_OCR")
     enable_context_prefixes: bool = Field(default=False, alias="ENABLE_CONTEXT_PREFIXES")

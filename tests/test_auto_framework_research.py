@@ -102,3 +102,30 @@ def test_auto_framework_research_safety_matrix(tmp_path: Path):
     assert by_fw["my_internal_fw"]["status"] == "skipped_no_seed"
     assert by_fw["fastapi"]["status"] == "failed"
     assert "transient network error" in by_fw["fastapi"]["error"]
+
+
+def test_modules_and_language_packs_inside_a_project_do_not_start_framework_research(tmp_path: Path):
+    """wpro: the project root is Magento 2.4.7; app/code/Info (no version) and i18n/<lang> (constraint `100.0`) must not research
+    'latest' and '100.0' packs of their own."""
+    calls = []
+
+    def fake_builder(framework, version, **kwargs):
+        calls.append((framework, version))
+        return {"status": "verified"}
+
+    detected = [
+        FrameworkFact(framework="magento2", display="Magento 2", sub_root=".", role="project", version="2.4.7-p4"),
+        FrameworkFact(framework="magento2", display="Magento 2", sub_root="app/code/Info", role="module", version=None),
+        FrameworkFact(framework="magento2", display="Magento 2", sub_root="i18n/magentodanmark/da_dk", role="library", version="100.0"),
+    ]
+    settings = SimpleNamespace(resolved_data_dir=tmp_path, auto_framework_research=True)
+    out = ensure_framework_packs_for_repo(detected_frameworks=detected, repo_dir=tmp_path, settings=settings, builder=fake_builder)
+    assert calls == [("magento2", "2.4")]
+    skipped = [r for r in out if r["status"] == "skipped_not_project_root"]
+    assert {r["sub_root"] for r in skipped} == {"app/code/Info", "i18n/magentodanmark/da_dk"}
+
+    # a repository that IS a single module (no project root) still gets one pack, as before
+    calls.clear()
+    only_module = [FrameworkFact(framework="magento2", display="Magento 2", sub_root=".", role="module", version=None)]
+    out = ensure_framework_packs_for_repo(detected_frameworks=only_module, repo_dir=tmp_path, settings=settings, builder=fake_builder)
+    assert calls == [("magento2", "latest")] and out[0]["status"] == "verified"

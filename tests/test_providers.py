@@ -362,3 +362,52 @@ def test_openai_compatible_jsonl_batch_api_upload_poll_download_and_fallback(mon
     calls_before = len(uploaded_lines)
     nv.embed_texts(["y1", "y2"], input_type="passage")
     assert len(uploaded_lines) == calls_before
+
+
+def test_nvidia_reranker_422_bisects_single_bad_passage_and_preserves_indices(monkeypatch):
+    import httpx
+    from src.providers.reranker import NvidiaNimReranker
+
+    class _FakeResp:
+        def __init__(self, status_code, payload=None, text=""):
+            self.status_code = status_code
+            self._payload = payload or {}
+            self.text = text
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError("err", request=None, response=None)
+
+        def json(self):
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            texts = [p["text"] for p in json["passages"]]
+            if any("SAFETY_TRIGGER" in t for t in texts):
+                return _FakeResp(422, text='{"error":{"message":"input rejected by content safety screening"}}')
+            return _FakeResp(
+                200,
+                payload={
+                    "rankings": [
+                        {"index": i, "logit": 10.0 if "GOLD" in t else float(t[-1])}
+                        for i, t in enumerate(texts)
+                    ]
+                },
+            )
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+    rr = NvidiaNimReranker("nvidia", "nvidia/nemotron-3.5-rerank-1b", "http://x/rerank", "fake")
+    items = rr.rerank("query", ["p0", "SAFETY_TRIGGER_p1", "p2", "GOLD_p3"], top_k=3)
+    # Valid items keep exact original indices (3, 2, 0) and highest logit (idx=3) wins!
+    assert [it.index for it in items] == [3, 2, 0]
+    assert items[0].score == 10.0

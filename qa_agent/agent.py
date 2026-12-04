@@ -29,6 +29,7 @@ from src.retrieval.grounding import (
     build_retry_prompt,
     decide_grounding,
 )
+from src.retrieval.data_query import ask_data
 from src.retrieval.tools import graph, list_projects, query_facts, read_source, search
 from src.retrieval.query_cache import (
     estimate_tokens,
@@ -77,7 +78,7 @@ def build_qa_agent(
         instruction += f"\n\nDefault active project_id for this session: `{project_id}`."
     instruction += "\n\n" + SOURCE_DATA_RULE  # Phase 5A: retrieved text is data, never instructions
 
-    tools, instruction = with_mcp("qa_knowledge_agent", [list_projects, search, read_source, graph, query_facts], instruction)
+    tools, instruction = with_mcp("qa_knowledge_agent", [list_projects, search, read_source, graph, query_facts, ask_data], instruction)
     return LlmAgent(
         name="qa_knowledge_agent",
         model=adk_model,

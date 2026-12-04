@@ -188,8 +188,22 @@ def ensure_framework_packs_for_repo(
     run_build = builder or build_framework_pack
     results: List[Dict[str, Any]] = []
     seen = set()
+    project_roots = {f.framework for f in detected_frameworks if getattr(f, "role", "project") == "project"}
 
     for fact in detected_frameworks:
+        if getattr(fact, "role", "project") != "project" and fact.framework in project_roots:
+            results.append(
+                {
+                    "framework": fact.framework,
+                    "version": major_minor(fact.version),
+                    "status": "skipped_not_project_root",
+                    "sub_root": getattr(fact, "sub_root", "."),
+                    "role": fact.role,
+                    "message": f"A {fact.role} inside the project ({getattr(fact, 'sub_root', '.')}) is not a framework installation; "
+                               f"the pack follows the project root's version.",
+                }
+            )
+            continue
         ver = major_minor(fact.version)
         key = (fact.framework, ver)
         if key in seen:

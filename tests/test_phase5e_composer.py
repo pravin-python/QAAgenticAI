@@ -181,6 +181,30 @@ def test_graph_on_core_class_shows_custom_and_paid_interceptors_and_wiki_pages(k
     assert "DISABLED in app/etc/config.php" in disabled and "app/etc/config.php:1@" in disabled
     assert (wiki / "modules" / "Amasty_Checkout.md").is_file()  # the paid module also gets an ordinary module article with its QA matrix section
 
+    # "how many custom modules / plugins?" is answered from the composer facts, not from the graph clusters that `modules` lists
+    from src.retrieval.tools import query_facts
+
+    custom_q = query_facts(project, "custom_modules")
+    # two app/code modules plus the `acme/pricing` composer package that is installed from a path repository
+    assert custom_q["count"] == 3 and {i["name"] for i in custom_q["custom_modules"]} == {"Acme_Catalog", "Acme_Checkout", "acme/pricing"}
+    assert custom_q["by_vendor"] == {"acme": 3} and custom_q["by_tier"] == {"custom_module": 3} and "definition" in custom_q
+    plugins_q = query_facts(project, "plugins")
+    assert plugins_q["count"] == 3 and plugins_q["by_tier"] == {"paid_plugin": 2, "free_plugin": 1}
+    assert query_facts(project, "packages", "amasty")["count"] >= 1
+    summary = query_facts(project, "summary")
+    assert summary["composer_packages_by_tier"]["custom_module"] == 3 and "not Magento" in summary["note"]
+
+
+def test_backup_copies_of_a_module_in_dot_folders_are_counted_once(tmp_path):
+    """`app/code/Vendor/.Mod` and `..Mod` backups declare the same module name; the real folder is kept and the copies are listed."""
+    xml = '<?xml version="1.0"?><config><module name="Acme_Reclaim" setup_version="1.0.0"/></config>'
+    for folder in ("Reclaim", ".Reclaim", "..Reclaim"):
+        (tmp_path / "app" / "code" / "Acme" / folder / "etc").mkdir(parents=True)
+        (tmp_path / "app" / "code" / "Acme" / folder / "etc" / "module.xml").write_text(xml, encoding="utf-8")
+    found = ca._scan_custom_modules(tmp_path, {})
+    assert len(found) == 1 and found[0]["name"] == "Acme_Reclaim" and found[0]["path"] == "app/code/Acme/Reclaim"
+    assert sorted(found[0]["duplicate_paths"]) == ["app/code/Acme/..Reclaim", "app/code/Acme/.Reclaim"]
+
 
 def test_composer_json_only_without_lock_still_classifies_paid_vendor_module(tmp_path):
     root = tmp_path / "nolock"

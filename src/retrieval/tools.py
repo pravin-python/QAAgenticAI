@@ -686,7 +686,10 @@ def query_facts(
 
     Args:
         project_id: Project slug.
-        query_type: One of 'summary', 'sources', 'requirements', 'outline', 'endpoints', 'tech_stack', 'frameworks', 'conformance' (findings against approved framework rules), 'files', 'modules'.
+        query_type: One of 'summary', 'sources', 'requirements', 'outline', 'endpoints', 'tech_stack', 'frameworks', 'conformance' (findings against approved framework rules), 'files', 'modules', 'custom_modules', 'plugins', 'packages'.
+            HOW MANY MODULES / PLUGINS / PACKAGES: use 'custom_modules' (code in app/code and app/design, with a per-vendor count),
+            'plugins' (paid and free third-party composer plugins) or 'packages' (every composer package, with counts per tier).
+            'modules' is NOT that: it lists graph clusters (communities of the code graph), which include framework and system groups.
         filter_value: Optional substring filter (e.g., requirement ID 'REQ-001', category, or file path filter).
         as_of_snapshot: 0 (default) answers from the active snapshot. A snapshot id answers from that archived snapshot
             ("what did the endpoints look like then?"); supported for summary, endpoints, tech_stack, frameworks, conformance,
@@ -734,7 +737,12 @@ def query_facts(
                     (project_id, snap_id),
                 )
                 mod_cnt = int(cur.fetchone()["cnt"])
-                return {
+                cur.execute(
+                    "SELECT object_value FROM facts WHERE project_id = %s AND snapshot_id = %s AND fact_type = 'composer_manifest' AND valid_until IS NULL LIMIT 1",
+                    (project_id, snap_id),
+                )
+                manifest = cur.fetchone()
+                out = {
                     "project_id": project_id,
                     "active_snapshot_id": snap_id,
                     "active_embed_model": proj["active_embed_model"],
@@ -745,7 +753,56 @@ def query_facts(
                         "requirements": req_cnt,
                         "knowledge_units": unit_cnt,
                     },
+                    "note": "counts.modules is the number of code-graph clusters, not Magento/composer modules.",
                 }
+                if manifest and isinstance(manifest["object_value"], dict):
+                    out["composer_packages_by_tier"] = (manifest["object_value"].get("counts") or {})
+                return out
+
+            if qt in {"custom_modules", "plugins", "packages"}:
+                tiers = {"custom_modules": ("custom_module",), "plugins": ("paid_plugin", "free_plugin"), "packages": ()}[qt]
+                where = """
+                    FROM facts
+                    WHERE project_id = %s AND snapshot_id = %s AND valid_until IS NULL AND fact_type = 'composer_package'
+                      AND (cardinality(%s::text[]) = 0 OR predicate = ANY(%s::text[]))
+                      AND (%s = '' OR subject_key ILIKE %s OR predicate ILIKE %s)
+                """
+                params = (project_id, snap_id, list(tiers), list(tiers), flt, f"%{flt}%", f"%{flt}%")
+                total = _count(cur, "SELECT COUNT(*) AS cnt " + where, params)
+                cur.execute("SELECT predicate AS tier, COUNT(*) AS n " + where + " GROUP BY predicate ORDER BY n DESC", params)
+                by_tier = {r["tier"]: int(r["n"]) for r in cur.fetchall()}
+                cur.execute(
+                    "SELECT subject_key, predicate, object_value, evidence_span, confidence_tag " + where + " ORDER BY subject_key LIMIT 300",
+                    params,
+                )
+                rows = list(cur.fetchall())
+                ledger = get_ledger()
+                items = []
+                by_vendor: Dict[str, int] = {}
+                for r in rows:
+                    ov = r["object_value"] if isinstance(r["object_value"], dict) else {}
+                    name = r["subject_key"]
+                    parts = name.split("/")
+                    if ov.get("kind") in {"theme", "package"} and len(parts) > 1:
+                        vendor = parts[1] if ov.get("kind") == "theme" else parts[0]  # theme: area/Vendor/theme; composer package: vendor/name
+                    else:
+                        vendor = name.split("_", 1)[0]
+                    vendor = vendor.lower()  # Amasty_Checkout (app/code) and amasty/module-x (composer) are the same vendor
+                    by_vendor[vendor] = by_vendor.get(vendor, 0) + 1
+                    items.append({"name": name, "tier": r["predicate"], "kind": ov.get("kind"), "path": ov.get("path"), "enabled": ov.get("enabled"),
+                                  "duplicate_paths": ov.get("duplicate_paths"), "evidence_span": r["evidence_span"]})
+                    if ledger is not None:
+                        ledger.add_citation_string(r.get("evidence_span"), origin="facts")
+                result: Dict[str, Any] = {"count": total, "returned": len(items), "truncated": total > len(items), "by_tier": by_tier, qt: items}
+                if qt == "custom_modules":
+                    result["by_vendor"] = dict(sorted(by_vendor.items(), key=lambda kv: -kv[1]))
+                    result["by_kind"] = {k: sum(1 for i in items if i["kind"] == k) for k in {i["kind"] for i in items}}
+                    result["definition"] = (
+                        "Custom = code that lives inside the project itself (app/code modules, app/design themes, composer path repositories). "
+                        "It includes third-party extensions that were copied into app/code (Amasty, MageWorx, Bss...); use by_vendor to separate "
+                        "the in-house vendor. Backup copies in dot-prefixed folders are counted once (see duplicate_paths)."
+                    )
+                return result
 
             if qt == "sources":
                 cur.execute(
@@ -864,6 +921,7 @@ def query_facts(
             return {
                 "error": (
                     f"Unknown query_type '{query_type}'. "
-                    "Use: summary | sources | requirements | outline | endpoints | tech_stack | frameworks | conformance | files | modules."
+                    "Use: summary | sources | requirements | outline | endpoints | tech_stack | frameworks | conformance | files | modules | custom_modules | plugins | packages. "
+                    "For any other exact count or list, call ask_data(project_id, question)."
                 )
             }

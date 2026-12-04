@@ -227,7 +227,24 @@ def _scan_custom_modules(repo: Path, config: Dict[str, bool]) -> List[Dict[str, 
             root = theme.parent
             found.append({"name": "/".join(root.relative_to(design).parts), "kind": "theme", "path": root.relative_to(repo).as_posix(), "enabled": None,
                           "evidence": theme.relative_to(repo).as_posix()})
-    return found
+    return _dedupe_by_name(found)
+
+
+def _dedupe_by_name(found: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One entry per module name. Backup copies of a module in dot-prefixed folders (`app/code/Klaviyo/.Reclaim`, `..Reclaim`) declare
+    the same name as the real one; counting them would inflate the number of modules and the facts table keys on the name anyway.
+    The real folder (no leading dot) is kept, the others are listed under `duplicate_paths`."""
+    by_name: Dict[tuple, List[Dict[str, Any]]] = {}
+    for item in found:
+        by_name.setdefault((item["kind"], item["name"]), []).append(item)
+    out: List[Dict[str, Any]] = []
+    for group in by_name.values():
+        group.sort(key=lambda m: (Path(m["path"]).name.startswith("."), len(m["path"]), m["path"]))
+        keep = dict(group[0])
+        if len(group) > 1:
+            keep["duplicate_paths"] = [m["path"] for m in group[1:]]
+        out.append(keep)
+    return sorted(out, key=lambda m: (m["kind"] != "module", m["path"]))
 
 
 def _pkg_dir(repo: Path, pkg: Package, installed_paths: Dict[str, str]) -> Optional[Path]:
