@@ -34,6 +34,7 @@ from src.retrieval.grounding import (
 )
 from src.retrieval.customizations import customizations
 from src.retrieval.data_query import ask_data
+from src.ingestion.agent_memory import memory_context
 from src.retrieval.memory_tools import recall_memory, remember
 from src.retrieval.tools import graph, list_projects, query_facts, read_source, search
 from src.retrieval.query_cache import (
@@ -253,7 +254,7 @@ async def ask_agent_async(
                 return verify_answer_citations(answer, ledger=ledger), "ledger"
             return verify_answer_citations(answer, repo_dir=repo_dir), "bounds_only"
 
-        prompt_text = f"[project_id: {project_id}]\n{question}" if project_id else question
+        prompt_text = f"[project_id: {project_id}]\n{memory_context(project_id, settings)}{question}" if project_id else question
         t_gen = time.perf_counter()
         final_answer = await _run_turn(prompt_text, runner)
         t_ver = time.perf_counter()
@@ -285,6 +286,13 @@ async def ask_agent_async(
 
         verification_ms = round((time.perf_counter() - t_ver) * 1000.0, 2)
         rejected_draft: Optional[str] = None
+        if verdict == NEEDS_RETRY:  # a status question ("what is going on?") has no span to cite: separate, labelled, never-grounded path
+            from src.retrieval.grounding import WORKING_MEMORY
+            from src.retrieval.working_memory_answer import working_memory_fallback
+
+            wm_answer = working_memory_fallback(project_id, question, reason, settings)
+            if wm_answer is not None:
+                final_answer, verdict, reason = wm_answer, WORKING_MEMORY, "working_memory_only"
         if verdict == NEEDS_RETRY:
             verdict = REJECTED
             if grounding_locked(settings):
@@ -295,12 +303,18 @@ async def ask_agent_async(
                 else:
                     final_answer = abstention_answer(reason, citation_check, ledger)
 
+        if project_id and not _is_shadow:  # the system keeps the notebook: an abstained question becomes an open_question note
+            from src.ingestion.auto_memory import note_turn_outcome
+
+            note_turn_outcome(project_id, question, verdict, reason, list(ledger.searches), settings)
+
         total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
         out: Dict[str, Any] = {
             "answer": final_answer,
             "agent_mode": resolved_mode,
             "agents_invoked": agents_invoked,
             "grounded": verdict == GROUNDED,
+            "working_memory": verdict == "working_memory",
             "verdict": verdict,
             "verdict_reason": reason,
             "verification_mode": verification_mode,

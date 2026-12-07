@@ -619,6 +619,18 @@ def ingest_repository(
                 conn.commit()
             except Exception as exc:
                 stats["glossary_check"] = {"error": f"{type(exc).__name__}: {exc}"}
+            try:
+                from src.ingestion.saved_concepts import sync_concepts
+
+                stats["saved_concepts"] = sync_concepts(project_id, snapshot_id, settings)
+            except Exception as exc:
+                stats["saved_concepts"] = {"error": f"{type(exc).__name__}: {exc}"}
+            try:
+                from src.ingestion.memory_hygiene import sweep_memory
+
+                stats["memory_sweep"] = sweep_memory(project_id, settings)
+            except Exception as exc:
+                stats["memory_sweep"] = {"error": f"{type(exc).__name__}: {exc}"}
             fw_research = _auto_framework_research(
                 detected_frameworks,
                 mirror.repo_dir,
@@ -891,6 +903,18 @@ def ingest_brd(
                 conn.commit()
             except Exception as exc:
                 stats["glossary_check"] = {"error": f"{type(exc).__name__}: {exc}"}
+            try:
+                from src.ingestion.saved_concepts import sync_concepts
+
+                stats["saved_concepts"] = sync_concepts(project_id, snapshot_id, settings)
+            except Exception as exc:
+                stats["saved_concepts"] = {"error": f"{type(exc).__name__}: {exc}"}
+            try:
+                from src.ingestion.memory_hygiene import sweep_memory
+
+                stats["memory_sweep"] = sweep_memory(project_id, settings)
+            except Exception as exc:
+                stats["memory_sweep"] = {"error": f"{type(exc).__name__}: {exc}"}
 
             sources, facts, req_count, mod_count = _fetch_project_overview_inputs(conn, project_id, snapshot_id)
             compiler.append_log(
@@ -1208,6 +1232,18 @@ def ingest_project(
                 conn.commit()
             except Exception as exc:
                 stats["glossary_check"] = {"error": f"{type(exc).__name__}: {exc}"}
+            try:
+                from src.ingestion.saved_concepts import sync_concepts
+
+                stats["saved_concepts"] = sync_concepts(project_id, snapshot_id, settings)
+            except Exception as exc:
+                stats["saved_concepts"] = {"error": f"{type(exc).__name__}: {exc}"}
+            try:
+                from src.ingestion.memory_hygiene import sweep_memory
+
+                stats["memory_sweep"] = sweep_memory(project_id, settings)
+            except Exception as exc:
+                stats["memory_sweep"] = {"error": f"{type(exc).__name__}: {exc}"}
             fw_research = _auto_framework_research(
                 detected_frameworks,
                 mirror.repo_dir,

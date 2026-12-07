@@ -432,6 +432,12 @@ def record_publish(conn: Any, project_id: str, kind: str, stats: Dict[str, Any])
         summary = {k: stats.get(k) for k in ("commit_sha", "incremental", "frameworks", "units_stored", "file", "version") if k in stats}
         eid = append_event(conn, project_id, f"{kind}_ingested", stats.get("commit_sha") or stats.get("file"), summary)
         result = refresh_suspect_links(conn, project_id)
+        try:  # the system writes the "Last ingest" working-memory note itself (best effort, never fails the ingest)
+            from src.ingestion.auto_memory import note_ingest
+
+            note_ingest(project_id, kind, stats, conn=conn)
+        except Exception:
+            pass
         return {"event_id": eid, **result}
     except Exception as exc:  # the ingest itself already succeeded
         try:

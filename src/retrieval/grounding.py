@@ -19,6 +19,7 @@ ABSTAINED = "abstained"
 NEEDS_RETRY = "needs_retry"
 REJECTED = "rejected"
 CLARIFICATION = "clarification"  # CRAG_ON_LOW=clarify: the agent asked the user instead of answering
+WORKING_MEMORY = "working_memory"  # a status question answered from the notes only, labelled unverified, never grounded (working_memory_answer.py)
 
 CLARIFY_PREFIX = "Clarification needed:"
 

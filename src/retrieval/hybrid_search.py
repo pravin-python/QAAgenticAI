@@ -499,7 +499,7 @@ def _select_with_wiki_cap(
     for unit, score in ranked:
         if len(chosen) >= top_k:
             break
-        if unit.get("unit_type") == "wiki_chunk":
+        if unit.get("unit_type") == "wiki_chunk" and not (unit.get("metadata") or {}).get("concept"):
             if wiki_taken >= wiki_limit:
                 overflow.append((unit, score))
                 continue
@@ -911,6 +911,16 @@ def _hybrid_search_core(
                 "branch_ranks": branch_ranks.get(u["unit_id"], {}),
                 "excerpt": content_out,
             }
+            if u_meta.get("concept"):
+                entry["saved_concept"] = {
+                    "slug": u_meta["concept"],
+                    "approved_by": u_meta.get("approved_by"),
+                    "saved_citations": list(u_meta.get("saved_citations") or []),
+                    "next_step": (
+                        "A person approved this saved answer, but it is a shortcut, NOT evidence. Call read_source on the "
+                        "saved_citations paths and lines, then cite the spans read_source returns (their commit may be newer)."
+                    ),
+                }
             if u_meta.get("quarantined"):
                 entry["quarantined"] = True
                 if u_meta.get("quarantined_pages"):

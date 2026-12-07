@@ -555,7 +555,18 @@ BEGIN
         ARRAY['knowledge_units', 'contradiction_count', 'INT NOT NULL DEFAULT 0'],
         ARRAY['facts', 'trust_tier', 'TEXT NOT NULL DEFAULT ''raw_authoritative'''],
         ARRAY['facts', 'confidence_score', 'DOUBLE PRECISION NOT NULL DEFAULT 1.0'],
-        ARRAY['facts', 'contradiction_count', 'INT NOT NULL DEFAULT 0']
+        ARRAY['facts', 'contradiction_count', 'INT NOT NULL DEFAULT 0'],
+        -- review items 6 and 7: what kind of answer a concept came from, and when it stops being trusted
+        ARRAY['saved_concepts', 'verdict', 'TEXT'],
+        ARRAY['saved_concepts', 'volatility', 'TEXT'],
+        ARRAY['saved_concepts', 'expires_at', 'TIMESTAMPTZ'],
+        -- review item 7: agent notes expire, wait for a person (review queue) and are tied to a snapshot and commit
+        ARRAY['agent_memory', 'review_status', 'TEXT NOT NULL DEFAULT ''approved'''],
+        ARRAY['agent_memory', 'reviewed_by', 'TEXT'],
+        ARRAY['agent_memory', 'reviewed_at', 'TIMESTAMPTZ'],
+        ARRAY['agent_memory', 'expires_at', 'TIMESTAMPTZ'],
+        ARRAY['agent_memory', 'snapshot_id', 'BIGINT'],
+        ARRAY['agent_memory', 'commit_sha', 'TEXT']
     ] LOOP
         IF to_regclass(spec[1]) IS NOT NULL AND NOT EXISTS (
             SELECT 1 FROM information_schema.columns

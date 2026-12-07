@@ -171,6 +171,13 @@ class AppSettings(BaseSettings):
     enable_ask_data: bool = Field(default=True, alias="ENABLE_ASK_DATA")
     ask_data_max_rows: int = Field(default=100, alias="ASK_DATA_MAX_ROWS")
     ask_data_timeout_ms: int = Field(default=8000, alias="ASK_DATA_TIMEOUT_MS")
+    # The working-memory index (short notes from people and earlier sessions) is put in front of every question as untrusted context.
+    memory_auto_inject: bool = Field(default=True, alias="MEMORY_AUTO_INJECT")
+    memory_inject_max_chars: int = Field(default=1500, alias="MEMORY_INJECT_MAX_CHARS")
+    # The system writes working-memory notes itself (ingest result, task, abstained question, concept approved / stale): src/ingestion/auto_memory.py
+    auto_memory_notes: bool = Field(default=True, alias="AUTO_MEMORY_NOTES")
+    # "What is going on?" questions get a separate answer built from the notes, labelled "Working memory se (unverified)", never grounded
+    allow_working_memory_answers: bool = Field(default=True, alias="ALLOW_WORKING_MEMORY_ANSWERS")
     # Optional OCR for image-only PDF pages (needs the tesseract binary + pytesseract/Pillow + a renderer; skipped if absent)
     enable_pdf_ocr: bool = Field(default=False, alias="ENABLE_PDF_OCR")
     enable_context_prefixes: bool = Field(default=False, alias="ENABLE_CONTEXT_PREFIXES")

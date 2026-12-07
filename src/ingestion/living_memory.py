@@ -103,13 +103,20 @@ updated_at: {_utc_now()}
         eid = lc.append_event(conn, project_id, "task_recorded", safe_id, {"status": status, "requirements": reqs, "commit": commit_sha, "test_result": test_result})
         return {"event_id": eid, "links": links}
 
+    db_result = _db_sync(settings, project_id, _mirror)
+    try:  # the system keeps the working-memory notebook: one progress note per task (best effort)
+        from src.ingestion.auto_memory import note_task
+
+        note_task(project_id, safe_id, title, status, reqs, test_result, settings)
+    except Exception:
+        pass
     return {
         "project_id": project_id,
         "task_id": safe_id,
         "status": status,
         "wiki_file": rel_path,
         "wiki_commit": wiki_commit,
-        "database": _db_sync(settings, project_id, _mirror),
+        "database": db_result,
     }
 
 

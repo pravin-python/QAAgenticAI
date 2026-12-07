@@ -34,8 +34,11 @@ def recall_memory(project_id: str, query: str = "") -> Dict[str, Any]:
         notes = _recall(project_id, query, limit=10, settings=get_settings())
     except Exception as exc:
         return {"error": f"{type(exc).__name__}: {exc}"}
+    from src.ingestion.memory_hygiene import count_pending
+
     return {
         "notice": MEMORY_NOTICE,
+        "awaiting_review": count_pending(project_id),  # agent notes a person has not approved yet are not shown
         "count": len(notes),
         "notes": [
             {
@@ -55,7 +58,8 @@ def remember(project_id: str, title: str, note: str, kind: str = "status") -> Di
     """
     Save a short working note for the next session: what you are doing (`status`), what is finished or blocked
     (`progress`), or something still unanswered (`open_question`). Same title updates the same note.
-    Do NOT put facts here as if they were proven; notes are context, not evidence.
+    A note expires (status 3 days, progress 7, open_question 14), is hidden when a new snapshot is published, and is not shown to
+    later sessions until a person approves it. Do NOT put facts here as if they were proven; notes are context, not evidence.
 
     Args:
         project_id: Project slug.

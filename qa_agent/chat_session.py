@@ -24,6 +24,7 @@ from qa_agent.team.orchestrator import (
     build_parallel_research_pipeline,
     classify_query_complexity,
 )
+from src.ingestion.agent_memory import memory_context
 from src.config import get_settings
 from src.db.connection import get_connection
 from src.providers.registry import get_provider_registry
@@ -454,10 +455,11 @@ class KnowledgeChatSession:
                     return verify_answer_citations(answer, ledger=ledger), "ledger"
                 return verify_answer_citations(answer, repo_dir=repo_dir), "bounds_only"
 
-            prompt_text = f"[project_id: {self.project_id}]\n{question}"
+            memory_block = memory_context(self.project_id, settings)
+            prompt_text = f"[project_id: {self.project_id}]\n{memory_block}{question}"
             if self._pending_context:
                 # first turn after a restart: restored Q/A text (no evidence) is context only; this turn re-retrieves
-                prompt_text = f"[project_id: {self.project_id}]\n{self._pending_context}\n\nCurrent question: {question}"
+                prompt_text = f"[project_id: {self.project_id}]\n{memory_block}{self._pending_context}\n\nCurrent question: {question}"
                 self._pending_context = None
             final_answer = await _run_turn(prompt_text, runner)
             citation_check, verification_mode = _verify(final_answer)
@@ -498,6 +500,13 @@ class KnowledgeChatSession:
                         verdict, reason = NEEDS_RETRY, "unsupported_claims"
 
             rejected_draft: Optional[str] = None
+            if verdict == NEEDS_RETRY:  # a status question ("what is going on?") has no span to cite: separate, labelled, never-grounded path
+                from src.retrieval.grounding import WORKING_MEMORY
+                from src.retrieval.working_memory_answer import working_memory_fallback
+
+                wm_answer = working_memory_fallback(self.project_id, question, reason, settings)
+                if wm_answer is not None:
+                    final_answer, verdict, reason = wm_answer, WORKING_MEMORY, "working_memory_only"
             if verdict == NEEDS_RETRY:
                 verdict = REJECTED
                 if settings.strict_grounding:
@@ -507,6 +516,11 @@ class KnowledgeChatSession:
                         final_answer, verdict, reason = salvaged, PARTIAL, "invalid_citations_removed"
                     else:
                         final_answer = abstention_answer(reason, citation_check, ledger)
+
+            if self.project_id:  # the system keeps the notebook: an abstained question becomes an open_question note
+                from src.ingestion.auto_memory import note_turn_outcome
+
+                note_turn_outcome(self.project_id, question, verdict, reason, list(ledger.searches), settings)
 
             total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
             prompt_tokens_est = session_tokens_after + estimate_tokens(prompt_text)
@@ -521,6 +535,7 @@ class KnowledgeChatSession:
                 "agent_mode": resolved_mode,
                 "agents_invoked": agents_invoked,
                 "grounded": verdict == GROUNDED,
+                "working_memory": verdict == "working_memory",
                 "verdict": verdict,
                 "verdict_reason": reason,
                 "verification_mode": verification_mode,

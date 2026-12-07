@@ -177,11 +177,13 @@ def cmd_propose_concept(
     turn: int = typer.Option(..., "--turn", "-t", help="Turn number inside that session"),
     title: str = typer.Option("", "--title", help="Concept title (default: the question)"),
     by: str = typer.Option("", "--by", help="Who proposes it"),
+    allow_volatile: bool = typer.Option(False, "--allow-volatile", help="Save a count or a long listing anyway; it then expires"),
 ) -> None:
-    """Propose a grounded chat answer as a wiki concept. Nothing is written to the wiki until a person approves it."""
+    """Propose a grounded chat answer as a wiki concept. Nothing is written to the wiki until a person approves it.
+    Counts and long listings are refused (they go stale at once) unless --allow-volatile is given."""
     from src.ingestion.saved_concepts import propose_concept
 
-    out = _run_cli(propose_concept, project, session, turn, title or None, by or None)
+    out = _run_cli(propose_concept, project, session, turn, title or None, by or None, None, allow_volatile)
     console.print(Panel(JSON.from_data(out), title=f"Concept proposed: {out['slug']}"))
 
 
@@ -202,6 +204,27 @@ def cmd_concepts(
     console.print(Panel(JSON.from_data(rows), title=f"Saved concepts ({len(rows)})"))
 
 
+@app.command("review-concept")
+def cmd_review_concept(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    slug: str = typer.Option(..., "--slug", help="Concept slug (see `concepts`)"),
+    chars: int = typer.Option(1500, "--chars", help="Max characters of cited text shown per citation"),
+) -> None:
+    """Read-only: the saved answer, the TEXT each citation points at, whether it still verifies, and whether it supports the claim."""
+    from rich.markdown import Markdown
+
+    from src.ingestion.saved_concepts import review_concept
+
+    out = _run_cli(review_concept, project, slug, chars)
+    console.print(Panel(Markdown(out["answer"]), title=f"Answer: {out['question'][:80]}"))
+    for ev in out["evidence"]:
+        mark = "[green]OK[/green]" if ev["verifies"] else f"[red]FAILS: {ev['problem']}[/red]"
+        console.print(Panel(ev["text"] or "(cannot read)", title=f"{ev['citation']}  {mark}", border_style="green" if ev["verifies"] else "red"))
+    sup = out["support"]
+    console.print(Panel(JSON.from_data(sup), title="Support check (does the cited text back each claim?)"))
+    console.print(f"[bold]{'Can be approved.' if out['can_approve'] else 'NOT ready.'}[/bold]  {out['how_to_approve']}")
+
+
 @app.command("approve-concept")
 def cmd_approve_concept(
     project: str = typer.Option(..., "--project", "-p", help="Project slug"),
@@ -209,11 +232,15 @@ def cmd_approve_concept(
     by: str = typer.Option(..., "--by", help="Name of the person approving/rejecting"),
     reject: bool = typer.Option(False, "--reject", help="Reject instead of approve"),
     note: str = typer.Option("", "--note", help="Optional reason"),
+    accept_unsupported: bool = typer.Option(
+        False, "--accept-unsupported", help="Approve although the support check found claims the cited text does not back (you read it yourself)"
+    ),
 ) -> None:
-    """Human-only approval. Every cited span is re-read from source first; only then is concepts/<slug>.md written."""
+    """Human-only approval. Every cited span is re-read, each claim is checked against its span, then concepts/<slug>.md is written
+    and the concept becomes searchable. Run `review-concept` first to see the evidence."""
     from src.ingestion.saved_concepts import approve_concept
 
-    out = _run_cli(approve_concept, project, slug, by, reject, note)
+    out = _run_cli(approve_concept, project, slug, by, reject, note, accept_unsupported)
     console.print(Panel(JSON.from_data(out), title=f"Concept {out['status']}: {slug}"))
 
 
@@ -233,11 +260,12 @@ def cmd_memory_add(
     body: str = typer.Option(..., "--body", help="The note"),
     kind: str = typer.Option("note", "--kind", help="status | progress | open_question | feedback | decision | note"),
     by: str = typer.Option("", "--by", help="Who writes it"),
+    ttl_days: int = typer.Option(0, "--ttl-days", help="Expire the note after this many days (default: never, for notes written by a person)"),
 ) -> None:
     """Write a working-memory note that agents can recall in later chats (context only, never evidence)."""
     from src.ingestion.agent_memory import add_memory
 
-    out = _run_cli(add_memory, project, title, body, kind, "human", by or None)
+    out = _run_cli(add_memory, project, title, body, kind, "human", by or None, None, None, None, ttl_days or None)
     console.print(Panel(JSON.from_data(out), title=f"Memory saved: {out['slug']}"))
 
 
@@ -252,6 +280,38 @@ def cmd_memory(
 
     rows = _run_cli(list_memory, project, kind or None, archived)
     console.print(Panel(JSON.from_data(rows), title=f"Agent memory ({len(rows)})"))
+
+
+@app.command("memory-review")
+def cmd_memory_review(project: str = typer.Option(..., "--project", "-p", help="Project slug")) -> None:
+    """The review queue: notes written by agents that no later session sees until a person approves them."""
+    from src.ingestion.memory_hygiene import review_queue
+
+    rows = _run_cli(review_queue, project)
+    console.print(Panel(JSON.from_data(rows), title=f"Agent notes waiting for review ({len(rows)})"))
+
+
+@app.command("memory-approve")
+def cmd_memory_approve(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    slug: str = typer.Option(..., "--slug", help="Note slug (see `memory-review`)"),
+    by: str = typer.Option(..., "--by", help="Name of the person approving"),
+    reject: bool = typer.Option(False, "--reject", help="Reject (archive) the note instead"),
+    reason: str = typer.Option("", "--reason", help="Why it was rejected"),
+) -> None:
+    """Approve (or reject) a pending agent note. Approved notes are recalled, injected and mirrored to the wiki until they expire."""
+    from src.ingestion.memory_hygiene import approve_memory, reject_memory
+
+    out = _run_cli(reject_memory, project, slug, by, reason) if reject else _run_cli(approve_memory, project, slug, by)
+    console.print(Panel(JSON.from_data(out), title=f"Memory note {out['review_status']}"))
+
+
+@app.command("memory-sweep")
+def cmd_memory_sweep(project: str = typer.Option(..., "--project", "-p", help="Project slug")) -> None:
+    """Archive expired notes and agent status/progress notes written against an older snapshot (also runs after every ingest)."""
+    from src.ingestion.memory_hygiene import sweep_memory
+
+    console.print(Panel(JSON.from_data(_run_cli(sweep_memory, project)), title="Memory sweep"))
 
 
 @app.command("memory-forget")
@@ -483,6 +543,7 @@ def cmd_chat(
                     title=user_input[5:].strip() or None,
                 )
                 console.print(Panel(JSON.from_data(out), title="Concept proposed (not in the wiki until a person approves it)"))
+                console.print(f"[dim]Next: qa_kb.py review-concept -p {session.project_id} --slug {out['slug']}[/dim]")
             except (KeyError, ValueError) as exc:
                 console.print(f"[red]{exc}[/red]")
             continue
