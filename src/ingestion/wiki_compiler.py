@@ -122,6 +122,7 @@ class WikiCompiler:
                 "# Concepts & Worked Examples\n\n"
                 "Cross-module domain concepts and reference-book worked solutions.\n"
                 "Every article MUST cite raw source pages or code spans.\n"
+                "Approved chat answers land here too (`qa_kb.py approve-concept`); each was re-verified against source.\n"
             ),
             "tasks/_README.md": (
                 "# Engineering & QA Tasks\n\n"

@@ -383,6 +383,50 @@ CREATE TABLE IF NOT EXISTS chat_turn_log (
 );
 CREATE INDEX IF NOT EXISTS idx_chat_turn_log_sess ON chat_turn_log (session_id, turn_no);
 
+-- 19b. Chat answers proposed as wiki concepts. Human-only approval; approval re-verifies every cited span.
+-- `citations` holds [{citation, kind, sha256}] taken when the answer was proposed (sha256 = hash of the cited lines).
+CREATE TABLE IF NOT EXISTS saved_concepts (
+    concept_id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    project_id            TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    slug                  TEXT NOT NULL,
+    title                 TEXT NOT NULL,
+    status                TEXT NOT NULL DEFAULT 'proposed' CHECK (status IN ('proposed','approved','rejected','stale')),
+    question              TEXT NOT NULL,
+    answer                TEXT NOT NULL,
+    citations             JSONB NOT NULL DEFAULT '[]'::jsonb,
+    source_session_id     TEXT,
+    source_turn_no        INT,
+    snapshot_id           BIGINT,
+    proposed_by           TEXT,
+    decided_by            TEXT,
+    decision_note         TEXT,
+    wiki_path             TEXT,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+    decided_at            TIMESTAMPTZ,
+    updated_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (project_id, slug)
+);
+CREATE INDEX IF NOT EXISTS idx_saved_concepts_status ON saved_concepts (project_id, status);
+
+-- 19c. Agent working memory (what is going on / what is not), a notebook that agents and people share.
+-- Notes are context, never evidence: they cannot be cited and answers must still be confirmed from source.
+CREATE TABLE IF NOT EXISTS agent_memory (
+    memory_id             BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    project_id            TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    slug                  TEXT NOT NULL,
+    mem_type              TEXT NOT NULL CHECK (mem_type IN ('status','progress','open_question','feedback','decision','note')),
+    title                 TEXT NOT NULL,
+    body                  TEXT NOT NULL,
+    status                TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','archived')),
+    source                TEXT NOT NULL DEFAULT 'human' CHECK (source IN ('human','agent','system')),
+    author                TEXT,
+    session_id            TEXT,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (project_id, slug)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_memory_proj ON agent_memory (project_id, status, updated_at DESC);
+
 -- 20. Ingest Runs & Step Checkpoints (Phase 5B durability; see src/db/checkpoints.py).
 -- A run records who is building a snapshot (host, pid, heartbeat); a checkpoint records one completed step.
 -- Readers never look at these tables: only the atomic snapshot publish changes what they see.

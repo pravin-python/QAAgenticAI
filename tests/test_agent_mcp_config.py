@@ -111,7 +111,8 @@ def test_agent_builder_uses_the_configured_servers(cfg, monkeypatch):
         from qa_agent.agent import build_qa_agent
 
         agent = build_qa_agent(provider_name="ollama", model_name="llama3")
-        assert len(agent.tools) == 5 + 2
+        native = [t for t in agent.tools if getattr(t, "__module__", "").startswith("src.retrieval")]
+        assert len(native) >= 5 and len(agent.tools) == len(native) + 2  # the built-in read tools plus the 2 MCP tools
         assert "External MCP tools" in agent.instruction
     finally:
         monkeypatch.undo()

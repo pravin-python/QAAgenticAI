@@ -158,6 +158,115 @@ def cmd_record_decision(
     console.print(Panel(JSON.from_data(out), title=f"ADR Recorded: {out['adr_id']}"))
 
 
+def _run_cli(fn, *args, **kwargs):
+    """Run one saved-concept / memory call; show a clean message for the expected errors."""
+    from src.db.schema import init_database
+
+    init_database(get_settings().database_url)
+    try:
+        return fn(*args, **kwargs)
+    except (KeyError, ValueError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1)
+
+
+@app.command("propose-concept")
+def cmd_propose_concept(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    session: str = typer.Option(..., "--session", "-s", help="Chat session id (see `chat-sessions`)"),
+    turn: int = typer.Option(..., "--turn", "-t", help="Turn number inside that session"),
+    title: str = typer.Option("", "--title", help="Concept title (default: the question)"),
+    by: str = typer.Option("", "--by", help="Who proposes it"),
+) -> None:
+    """Propose a grounded chat answer as a wiki concept. Nothing is written to the wiki until a person approves it."""
+    from src.ingestion.saved_concepts import propose_concept
+
+    out = _run_cli(propose_concept, project, session, turn, title or None, by or None)
+    console.print(Panel(JSON.from_data(out), title=f"Concept proposed: {out['slug']}"))
+
+
+@app.command("concepts")
+def cmd_concepts(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    status: str = typer.Option("", "--status", help="proposed | approved | rejected | stale"),
+    show: str = typer.Option("", "--show", help="Show one concept by slug"),
+) -> None:
+    """List saved concepts (or show one in full)."""
+    from src.ingestion.saved_concepts import get_concept, list_concepts
+
+    if show:
+        row = _run_cli(get_concept, project, show)
+        console.print(Panel(JSON.from_data(row), title=f"Concept: {show}"))
+        return
+    rows = _run_cli(list_concepts, project, status or None)
+    console.print(Panel(JSON.from_data(rows), title=f"Saved concepts ({len(rows)})"))
+
+
+@app.command("approve-concept")
+def cmd_approve_concept(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    slug: str = typer.Option(..., "--slug", help="Concept slug (see `concepts`)"),
+    by: str = typer.Option(..., "--by", help="Name of the person approving/rejecting"),
+    reject: bool = typer.Option(False, "--reject", help="Reject instead of approve"),
+    note: str = typer.Option("", "--note", help="Optional reason"),
+) -> None:
+    """Human-only approval. Every cited span is re-read from source first; only then is concepts/<slug>.md written."""
+    from src.ingestion.saved_concepts import approve_concept
+
+    out = _run_cli(approve_concept, project, slug, by, reject, note)
+    console.print(Panel(JSON.from_data(out), title=f"Concept {out['status']}: {slug}"))
+
+
+@app.command("concept-check")
+def cmd_concept_check(project: str = typer.Option(..., "--project", "-p", help="Project slug")) -> None:
+    """Re-check approved concepts against the active snapshot; mark the ones whose cited code changed as stale."""
+    from src.ingestion.saved_concepts import check_concepts
+
+    out = _run_cli(check_concepts, project)
+    console.print(Panel(JSON.from_data(out), title="Concept check"))
+
+
+@app.command("memory-add")
+def cmd_memory_add(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    title: str = typer.Option(..., "--title", help="Short topic"),
+    body: str = typer.Option(..., "--body", help="The note"),
+    kind: str = typer.Option("note", "--kind", help="status | progress | open_question | feedback | decision | note"),
+    by: str = typer.Option("", "--by", help="Who writes it"),
+) -> None:
+    """Write a working-memory note that agents can recall in later chats (context only, never evidence)."""
+    from src.ingestion.agent_memory import add_memory
+
+    out = _run_cli(add_memory, project, title, body, kind, "human", by or None)
+    console.print(Panel(JSON.from_data(out), title=f"Memory saved: {out['slug']}"))
+
+
+@app.command("memory")
+def cmd_memory(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    kind: str = typer.Option("", "--kind", help="Only this kind of note"),
+    archived: bool = typer.Option(False, "--archived", help="Include archived notes"),
+) -> None:
+    """List the working-memory notes (what is going on, what is open)."""
+    from src.ingestion.agent_memory import list_memory
+
+    rows = _run_cli(list_memory, project, kind or None, archived)
+    console.print(Panel(JSON.from_data(rows), title=f"Agent memory ({len(rows)})"))
+
+
+@app.command("memory-forget")
+def cmd_memory_forget(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    slug: str = typer.Option(..., "--slug", help="Note slug (see `memory`)"),
+    by: str = typer.Option(..., "--by", help="Name of the person archiving it"),
+) -> None:
+    """Archive a note (human-only). Agents can not delete notes."""
+    from src.ingestion.agent_memory import forget_memory
+
+    out = _run_cli(forget_memory, project, slug, by)
+    console.print(Panel(JSON.from_data(out), title="Memory archived"))
+
+
 @app.command("generate-tests")
 def cmd_generate_tests(
     project: str = typer.Option(..., "--project", "-p", help="Project slug"),
@@ -332,7 +441,7 @@ def cmd_chat(
             f"[bold green]QAAgenticAI Interactive Q&A Chat[/bold green]\n"
             f"Project: [cyan]{session.project_id}[/cyan] · Session: [cyan]{session.session_id}[/cyan] · Mode: [cyan]{session.mode}[/cyan] · "
             f"Provider: [cyan]{session.provider_name or 'default (.env)'}[/cyan]\n"
-            f"[dim]Commands: /mode <auto|single|team|teach>  /provider <name>  /project <slug>  /projects  /status  /clear  /exit[/dim]",
+            f"[dim]Commands: /mode <auto|single|team|teach>  /provider <name>  /project <slug>  /projects  /status  /save [title]  /remember <note>  /memory  /clear  /exit[/dim]",
             title="Live Grounded Knowledge Base",
         )
     )
@@ -360,6 +469,37 @@ def cmd_chat(
         if low == "/status":
             summary = tool_query_facts(project_id=session.project_id, query_type="summary")
             console.print(Panel(JSON.from_data(summary), title=f"Status: {session.project_id}"))
+            continue
+        if low == "/save" or low.startswith("/save "):
+            from src.ingestion.saved_concepts import propose_concept
+
+            last = session.history[-1] if session.history else None
+            if not last:
+                console.print("[yellow]Nothing to save yet: ask a question first.[/yellow]")
+                continue
+            try:
+                out = propose_concept(
+                    session.project_id, session.session_id, int(last["turn_no"]),
+                    title=user_input[5:].strip() or None,
+                )
+                console.print(Panel(JSON.from_data(out), title="Concept proposed (not in the wiki until a person approves it)"))
+            except (KeyError, ValueError) as exc:
+                console.print(f"[red]{exc}[/red]")
+            continue
+        if low.startswith("/remember "):
+            from src.ingestion.agent_memory import add_memory
+
+            text = user_input.split(None, 1)[1].strip()
+            try:
+                out = add_memory(session.project_id, text[:80], text, "note", "human", None, session.session_id)
+                console.print(f"[green]Remembered `{out['slug']}`. Agents can recall it in later chats.[/green]")
+            except (KeyError, ValueError) as exc:
+                console.print(f"[red]{exc}[/red]")
+            continue
+        if low == "/memory":
+            from src.ingestion.agent_memory import list_memory
+
+            console.print(Panel(JSON.from_data(list_memory(session.project_id)), title=f"Agent memory: {session.project_id}"))
             continue
         if low.startswith("/mode "):
             new_mode = user_input.split(None, 1)[1].strip().lower()

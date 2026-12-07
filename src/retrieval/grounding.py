@@ -11,6 +11,9 @@ ABSTAIN_TEXT = "No evidence found in the knowledge base."
 # Tools whose results are raw spans and therefore must be cited when used.
 EVIDENCE_TOOLS = {"search", "read_source"}
 
+# Working-memory tools. Their notes are context, never evidence: an answer built only from them is not grounded.
+MEMORY_TOOLS = {"recall_memory", "remember"}
+
 GROUNDED = "grounded"
 ABSTAINED = "abstained"
 NEEDS_RETRY = "needs_retry"
@@ -47,6 +50,7 @@ def decide_grounding(
     - An explicit abstention always passes.
     - Any citation the tools did not return fails.
     - An answer produced without calling any tool fails (it came from model memory).
+    - An answer built only from the working-memory tools fails: notes are context, never evidence.
     - An answer that used search/read_source must carry at least one verified citation.
       Answers built only from list_projects / query_facts / graph need none, because those
       return exact structured rows rather than spans.
@@ -62,6 +66,8 @@ def decide_grounding(
         return NEEDS_RETRY, "invalid_citations"
     if not tool_calls:
         return NEEDS_RETRY, "no_tools_used"
+    if set(tool_calls) <= MEMORY_TOOLS:
+        return NEEDS_RETRY, "memory_only"
     if EVIDENCE_TOOLS & set(tool_calls) and not report.valid_citations:
         return NEEDS_RETRY, "no_citations"
     return GROUNDED, "citations_verified" if report.valid_citations else "structured_tools_only"
@@ -74,6 +80,11 @@ def build_retry_prompt(reason: str, report: CitationCheckReport) -> str:
         lines.extend(f"- {c}" for c in report.invalid_citations[:12])
     elif reason == "no_tools_used":
         lines.append("You answered without calling any tool. Answers from memory are not allowed.")
+    elif reason == "memory_only":
+        lines.append(
+            "You used only the working memory. Memory notes are context, not evidence. Confirm the facts from source "
+            "with search / read_source and cite those spans."
+        )
     elif reason == "no_citations":
         lines.append("You used search/read_source but cited nothing.")
     else:
