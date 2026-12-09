@@ -1,0 +1,8 @@
+# Test generation settings per project (src/qa_gen/agentic). Site configuration the code does not hold.
+#   theme: the live storefront theme (Vendor/name). It decides which template file the site really renders.
+#          Check it on the site: static asset paths read /static/.../frontend/<Vendor>/<name>/...
+#          Leave it out when stores use different themes: every theme in app/design/frontend is then checked.
+projects:
+  car:
+    theme: Mgs/unero   # seen on https://mycarspares.co.uk/ (59 asset paths under frontend/Mgs/unero/), 2026-12-09
+  # wpro: three child themes (Gifts4u, Wilkeshop, Wpro), one per store; not set, so all three are checked.

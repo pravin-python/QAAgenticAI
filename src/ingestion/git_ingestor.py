@@ -232,6 +232,14 @@ def sync_git_repository(
     )
 
 
+def diff_commits(repo_dir: Path, old: str, new: str, paths: Optional[List[str]] = None) -> str:
+    """Unified diff (3 lines of context) between two commits of a mirror. Read-only: no checkout, no fetch."""
+    args = ["diff", "--no-color", "--no-ext-diff", "-U3", "-M", f"{old}..{new}"]
+    if paths:
+        args += ["--", *paths]
+    return _run_git(args, cwd=repo_dir)
+
+
 def read_repo_lines(
     repo_dir: Path,
     rel_path: str,

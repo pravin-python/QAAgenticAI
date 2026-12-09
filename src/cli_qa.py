@@ -347,6 +347,47 @@ def cmd_generate_tests(
     console.print(Panel(JSON.from_data(out), title="Generated tests"))
 
 
+@app.command("testgen-context")
+def cmd_testgen_context(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    task: str = typer.Option("", "--task", help="Task mode: the task description"),
+    url: str = typer.Option("", "--url", help="Site under test (staging URL)"),
+    from_sha: str = typer.Option("", "--from", help="Change mode: old commit"),
+    to_sha: str = typer.Option("", "--to", help="Change mode: new commit"),
+    patch: Optional[Path] = typer.Option(None, "--patch", help="Change mode: a unified diff file instead of two commits (its '-' side must be the KB commit)"),
+    pr_title: str = typer.Option("", "--pr-title", help="Change mode: PR title"),
+    pr_body: str = typer.Option("", "--pr-body", help="Change mode: PR body"),
+    run_id: str = typer.Option("", "--run-id", help="Run folder name (default: time + task)"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Base folder for runs (default DATA_DIR/testgen)"),
+    provider: Optional[str] = typer.Option(None, "--provider", help="LLM provider override (task mode)"),
+    model: Optional[str] = typer.Option(None, "--model", help="LLM model override (task mode)"),
+    theme: str = typer.Option("", "--theme", help="Live storefront theme, e.g. Mgs/unero (default: testgen.yaml)"),
+) -> None:
+    """Test generation, stage 1 (Context): requirements with code citations -> requirements.json. Task mode (--task) or change mode (--from/--to or --patch)."""
+    from src.qa_gen.agentic.context_stage import run_change_context, run_task_context
+
+    if bool(task) == bool(from_sha or to_sha or patch):
+        console.print("[red]Give either --task (task mode) or --from/--to or --patch (change mode).[/red]")
+        raise typer.Exit(2)
+    if task:
+        res = run_task_context(project, task, url or None, run_id or None, out, provider, model, theme or None)
+    else:
+        res = run_change_context(project, from_sha or None, to_sha or None,
+                                 patch.read_text(encoding="utf-8") if patch else None, pr_title, pr_body, url or None,
+                                 run_id or None, out, theme or None)
+    b = res["brief"]
+    v = b.validation
+    console.print(Panel(JSON.from_data({
+        "requirements_json": res["path"],
+        "requirements": [{"id": r.id, "status": r.status, "text": r.text, "citations": len(r.code), "pages": r.pages} for r in b.requirements],
+        "not_ui_testable": [n.item for n in b.not_ui_testable],
+        "done_when": b.done_when,
+        "checks_ok": v.get("ok"),
+        "citations_dropped": len(v.get("citations_dropped") or []),
+        "urls_needing_attention": v.get("urls_needing_attention"),
+    }), title=f"Context stage: {b.project} ({b.mode})"))
+
+
 @app.command("run-generated-tests")
 def cmd_run_generated_tests(
     project: str = typer.Option(..., "--project", "-p", help="Project slug"),

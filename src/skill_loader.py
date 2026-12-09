@@ -33,6 +33,7 @@ AGENT_SKILLS: Dict[str, Tuple[str, ...]] = {
     "framework_researcher": ("deep-research/references/researcher.md",),
     "report_writer": ("deep-research/references/report-writer.md",),
     "pack_synthesizer": ("framework-pack-synthesizer/SKILL.md",),
+    "testgen_researcher": ("testgen-researcher/SKILL.md",),
 }
 
 
