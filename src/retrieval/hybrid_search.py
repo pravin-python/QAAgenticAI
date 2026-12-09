@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import logging
 import re
 import time
@@ -17,8 +18,33 @@ from src.providers.usage_tracker import usage_scope
 from src.providers.temperature import factual_complete
 from src.retrieval.evidence import code_citation, doc_citation, get_ledger
 from src.retrieval.crag import crag_search, score_kind
+from src.retrieval.path_state import disabled_module_for, is_inactive_path, module_roots
 
 logger = logging.getLogger(__name__)
+
+RERANK_ATTEMPTS = 2  # one retry before falling back to the fusion order
+# Candidates that go to the reranker. Count / list questions get a wider pool: on wpro only 6-8 of the 11 live events.xml files
+# reached a pool of 50. Both can be set by env; the reranker scores the whole pool in one request.
+CANDIDATE_POOL = int(os.getenv("SEARCH_CANDIDATE_POOL", "50") or 50)
+ENUM_CANDIDATE_POOL = int(os.getenv("SEARCH_ENUM_CANDIDATE_POOL", "150") or 150)
+RERANK_RETRY_DELAY_S = 0.8
+_NAMES_INACTIVE = re.compile(r"(\bold\b|backup|\bbak\b|view---|dot[- ]?folder|\.[A-Za-z]\w+/)", re.IGNORECASE)
+
+
+# `path/File.php::Vendor\\Module\\Helper\\Data::method` in a context prefix is refused by the provider's content-safety filter
+# (measured: 39 of 40 units of one Helper/Data.php; the path alone, the class alone and `path::method` are all accepted), so the
+# unit was dropped from the reranked results. The class name is repeated in the path, so it is cut from the prefix sent to the reranker.
+_FQCN_SYMBOL = re.compile(r"(\S+\.\w+)::[\w\\]+::(\w+)")
+
+
+def _rerank_prefix(prefix: Optional[str]) -> str:
+    return _FQCN_SYMBOL.sub(r"\1::\2", prefix or "")
+
+
+def _query_names_inactive(query: str) -> bool:
+    """A question that is itself about an old / backup / dot folder must not have those results pushed down."""
+    return bool(_NAMES_INACTIVE.search(query or ""))
+
 
 # Words that are Hindi in practice. One is enough to treat the query as Hinglish.
 HINGLISH_STRONG_HINTS = {
@@ -792,7 +818,14 @@ def _hybrid_search_core(
                 "message": "No matching units found.",
             }
 
-        fused_ids = [uid for uid, _ in sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True)[:50]]
+        # Candidate pool. A count / list question gets a wider pool (the answer needs breadth, not the best 8), and leftover copies
+        # are removed BEFORE the pool is cut, so they no longer take slots from live code.
+        from src.retrieval.answer_checks import is_enumeration_question
+
+        enumeration = is_enumeration_question(query)
+        pool_size = ENUM_CANDIDATE_POOL if enumeration else CANDIDATE_POOL
+        ranked_all = [uid for uid, _ in sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True)]
+        prefetch = ranked_all[: pool_size * 3]
 
         with conn.cursor() as cur:
             cur.execute(
@@ -804,10 +837,26 @@ def _hybrid_search_core(
                 FROM knowledge_units
                 WHERE project_id = %s AND snapshot_id = %s AND unit_id = ANY(%s)
                 """,
-                (project_id, snapshot_id, fused_ids),
+                (project_id, snapshot_id, prefetch),
             )
             by_id = {r["unit_id"]: r for r in cur.fetchall()}
+            module_roots_map = module_roots(cur, project_id, snapshot_id)
 
+        names_inactive = _query_names_inactive(query)
+        excluded_inactive = 0
+        if not names_inactive:
+            kept_ids = []
+            for uid in prefetch:
+                u = by_id.get(uid)
+                if u is not None and (is_inactive_path((u.get("symbol_or_path") or "").split("::")[0]) or (u.get("metadata") or {}).get("inactive_path")):
+                    excluded_inactive += 1
+                    continue
+                kept_ids.append(uid)
+            if kept_ids:  # only leftover copies matched: keep them (each result is labelled inactive_path) rather than return nothing
+                prefetch = kept_ids
+            else:
+                excluded_inactive = 0
+        fused_ids = prefetch[:pool_size]
         ordered_units = [by_id[uid] for uid in fused_ids if uid in by_id]
 
         # Cross-Encoder Reranking over top candidates
@@ -818,18 +867,43 @@ def _hybrid_search_core(
         cap_wiki = unit_types is None
         # Rerank a wider pool than top_k so the wiki cap can drop chunks without starving results.
         rerank_pool = min(len(ordered_units), top_k * 2 if cap_wiki else top_k)
-        try:
-            passages = [
-                f"{u.get('context_prefix') or ''}\n{u['content'][:3500]}".strip()
-                for u in ordered_units
-            ]
-            reranked = reranker.rerank(rerank_query, passages, top_k=rerank_pool)
-            ranked_pairs = [(ordered_units[item.index], item.score) for item in reranked]
-        except Exception as exc:
+        retrieval_warning: Optional[str] = None
+        passages = [
+            f"{_rerank_prefix(u.get('context_prefix'))}\n{u['content'][:3500]}".strip()
+            for u in ordered_units
+        ]
+        ranked_pairs = []
+        rerank_error: Optional[Exception] = None
+        for attempt in range(RERANK_ATTEMPTS):  # a transient 5xx / timeout used to silently drop to the far weaker RRF order
+            try:
+                reranked = reranker.rerank(rerank_query, passages, top_k=rerank_pool)
+                ranked_pairs = [(ordered_units[item.index], item.score) for item in reranked]
+                rerank_error = None
+                break
+            except Exception as exc:
+                rerank_error = exc
+                logger.warning("Reranker attempt %d/%d failed: %s", attempt + 1, RERANK_ATTEMPTS, exc)
+                if attempt + 1 < RERANK_ATTEMPTS:
+                    time.sleep(RERANK_RETRY_DELAY_S * (attempt + 1))
+        if rerank_error is not None:
             rerank_used = "rrf_fallback"
-            degraded.append(f"rerank_failed:{type(exc).__name__}")
-            logger.warning("Reranker failed, using RRF order: %s", exc)
+            degraded.append(f"rerank_failed:{type(rerank_error).__name__}")
+            retrieval_warning = (
+                "The reranker failed, so these passages are in un-reranked fusion order (measurably weaker). "
+                "Treat a missing item as 'not found yet', not as 'does not exist', and cross-check with query_facts / graph."
+            )
             ranked_pairs = [(u, rrf_scores[u["unit_id"]]) for u in ordered_units[:rerank_pool]]
+        # code of a module that app/etc/config.php disables is not live: rank it below live code unless the question names the module
+        off_ids = {}
+        for u, _s in ranked_pairs:
+            mod = disabled_module_for((u.get("symbol_or_path") or "").split("::")[0], module_roots_map)
+            if mod:
+                off_ids[u["unit_id"]] = mod
+        q_low = (rerank_query or "").lower().replace(" ", "")
+        named = {m for m in set(off_ids.values()) if m.lower() in q_low or m.split("_", 1)[-1].lower() in q_low}
+        demote = {uid for uid, m in off_ids.items() if m not in named}
+        if demote and len(demote) < len(ranked_pairs):
+            ranked_pairs = [p for p in ranked_pairs if p[0]["unit_id"] not in demote] + [p for p in ranked_pairs if p[0]["unit_id"] in demote]
         rerank_ms = round((time.perf_counter() - t_rerank) * 1000.0, 2)
         engines["reranker"] = rerank_used
         final_pairs = _select_with_wiki_cap(ranked_pairs, top_k, cap_wiki)
@@ -911,6 +985,15 @@ def _hybrid_search_core(
                 "branch_ranks": branch_ranks.get(u["unit_id"], {}),
                 "excerpt": content_out,
             }
+            path_only_for_state = (u.get("symbol_or_path") or "").split("::")[0]
+            if is_inactive_path(path_only_for_state):
+                entry["inactive_path"] = True
+                entry["inactive_note"] = "Leftover copy (dot-prefixed, old or backup folder): Magento does not load it. Do not present it as live behaviour."
+            disabled_mod = disabled_module_for(path_only_for_state, module_roots_map)
+            if disabled_mod:
+                entry["module_state"] = "disabled"
+                entry["module"] = disabled_mod
+                entry["module_note"] = f"{disabled_mod} is set to 0 in app/etc/config.php: this code is not active. Say 'disabled' when you mention it."
             if u_meta.get("concept"):
                 entry["saved_concept"] = {
                     "slug": u_meta["concept"],
@@ -950,6 +1033,19 @@ def _hybrid_search_core(
             "rerank_scores": rerank_scores,
             "results": results,
         }
+        if excluded_inactive:
+            out["excluded_inactive"] = excluded_inactive
+        out["candidate_pool"] = {"size": len(fused_ids), "enumeration_question": enumeration}
+        out["coverage_note"] = (
+            f"partial: {len(results)} of {len(fused_ids)} candidates returned ({len(ranked_all)} matched). Search ranks the best passages, "
+            "it is NOT an exhaustive list"
+            + (f"; {excluded_inactive} leftover-copy passages (dot / old / backup folders) were left out" if excluded_inactive else "")
+            + ". "
+            "For counts and 'all / which / how many' questions use query_facts (observers, di_plugins, cron_jobs, module_state, disabled_modules, ...), "
+            "ask_data or graph instead of counting passages."
+        )
+        if retrieval_warning:
+            out["retrieval_warning"] = retrieval_warning
         if glossary_info.get("matched_entries"):
             out["glossary_matches"] = glossary_info["matched_entries"]
         if expand_graph:

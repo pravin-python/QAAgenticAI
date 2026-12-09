@@ -50,8 +50,8 @@ def search(project_id: str, query: str, scope: str = "all", top_k: int = 8) -> D
 
 
 @server.tool()
-def read_source(project_id: str, ref: str, start_line: int = 1, end_line: int = 120) -> Dict[str, Any]:
-    """Read verbatim lines (`path`, pinned to the active commit) or document pages (`doc:<source_id> p.N`). Read before citing."""
+def read_source(project_id: str, ref: str, start_line: int = 1, end_line: int = 300) -> Dict[str, Any]:
+    """Read verbatim lines (`path`, pinned to the active commit; 300 lines by default, at most 600 per call) or document pages (`doc:<source_id> p.N`). Read before citing."""
     return kb.read_source(project_id, ref, start_line, end_line)
 
 
@@ -60,6 +60,8 @@ def graph(project_id: str, operation: str, target: str = "", depth: int = 2) -> 
     """
     Code graph. operation: callers | callees | affected | community_members | communities, and framework wiring:
     plugins_for | preference_for | observers_for | route_trace | template_chain | mixins_for | wiring.
+    Exact lists by name prefix (use for "list all / how many"): list_events | list_observers | list_cron | list_plugins |
+    list_preferences | list_routes (target = prefix such as 'checkout_' or 'Dolphin_', '' = all).
     Wiring rows are declared configuration; read the cited lines with read_source before citing.
     """
     return kb.graph(project_id, operation, target, depth)

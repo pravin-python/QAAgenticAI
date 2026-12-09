@@ -16,6 +16,7 @@ from src.adk_compat import parallel, sequential
 from src.config import get_settings
 from src.providers.registry import get_provider_registry
 from src.providers.temperature import factual_generate_config
+from src.retrieval.answer_checks import is_enumeration_question
 from src.retrieval.sandbox import SOURCE_DATA_RULE
 from src.retrieval.tools import list_projects, query_facts
 from src.skill_loader import load_skill
@@ -39,15 +40,25 @@ _TEACH_PATTERNS = [
 ]
 
 
+_PLANNING_PATTERNS = [
+    r"\b(design|architect|architecture|plan|refactor|migrate|migration)\b",
+    r"\b(blast\s*radius|impact\s*analysis|what\s+will\s+break|kya\s+break)\b",
+    r"\b(test\s*plan|test\s*cases|edge\s*cases|regression)\b",
+    r"\b(brd.*code|code.*brd|requirements?.*implement|implement.*requirements?)\b",
+]
+
+
 def classify_query_complexity(question: str) -> str:
     """
     Deterministic intent router for Workflow 2:
     Returns 'teach' for questions about an ingested reference book, 'team' for multi-domain design / audit / blast-radius / QA planning queries,
-    or 'single' for fast direct lookups (saving ~3x tokens on simple queries).
+    or 'single' for fast direct lookups and for count / list questions (exact tools, saving ~3x tokens on simple queries).
     """
     text = (question or "").lower()
     if any(re.search(pat, text) for pat in _TEACH_PATTERNS):
         return "teach"
+    if is_enumeration_question(text) and not any(re.search(pat, text) for pat in _PLANNING_PATTERNS):
+        return "single"
     hits = sum(1 for pat in _MULTI_DOMAIN_PATTERNS if re.search(pat, text))
     if hits >= 1:
         return "team"

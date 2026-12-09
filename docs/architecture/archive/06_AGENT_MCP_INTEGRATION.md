@@ -76,7 +76,7 @@ Prefer the config file: it keeps the allowlist, the secrets handling and the per
 
 ## 5. Claude Code (not the ADK agents)
 
-Claude Code reads `.mcp.json`, not `agent_mcp.yaml`. The entry `qa-agentic-knowledge` there starts our knowledge-base server with `cmd /c .venv\Scripts\python.exe -m mcp_servers.knowledge_mcp.server`. Add other servers for Claude Code in the same file.
+Claude Code reads `.mcp.json`, not `agent_mcp.yaml`. The entry `qa-agentic-knowledge` there runs `node mcp_servers/launch_knowledge_mcp.mjs`, which starts `-m mcp_servers.knowledge_mcp.server` with the project venv's interpreter on any OS (`.venv\Scripts\python.exe` on Windows, `.venv/bin/python` elsewhere; set `QA_KB_PYTHON` to use another one). Add other servers for Claude Code in the same file.
 
 ## 6. Known limits
 

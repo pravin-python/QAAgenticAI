@@ -402,3 +402,93 @@ def cmd_gc(
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1)
     console.print(Panel(JSON.from_data(out), title=f"GC ({action}): {project}"))
+
+
+@app.command("embed-missing")
+def cmd_embed_missing(
+    project: str = typer.Option(..., "--project", "-p", help="Project slug"),
+    limit: int = typer.Option(0, "--limit", help="Only try the first N missing units (0 = all)"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Only count the units that have no vector"),
+) -> None:
+    """Give a vector to units the provider's content filter refused (no vector, so the vector branch never finds them).
+    Goes straight to the reduced-text ladder (half, body without header, header, pooled line pieces): it does not re-send the full text
+    that was already refused, and it never touches units that already have a vector."""
+    from src.db.connection import get_connection
+    from src.db.repository import KnowledgeRepository
+    from src.ingestion.pipeline import _embed_units_with_cache
+    from src.providers.registry import get_provider_registry
+
+    settings = get_settings()
+    init_database(settings.database_url)
+    with get_connection(settings.database_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT active_snapshot_id, active_embed_model FROM projects WHERE project_id = %s", (project,))
+            proj = cur.fetchone()
+            if not proj or not proj["active_snapshot_id"] or not proj["active_embed_model"]:
+                console.print("[red]No active snapshot or embedding model for this project.[/red]")
+                raise typer.Exit(1)
+            cur.execute(
+                """
+                SELECT u.unit_id, u.unit_type, u.symbol_or_path, u.content, u.indexed_text, u.metadata
+                FROM knowledge_units u
+                LEFT JOIN unit_embeddings e ON e.unit_id = u.unit_id AND e.project_id = u.project_id AND e.model_id = %s
+                WHERE u.project_id = %s AND u.snapshot_id = %s AND u.valid_until IS NULL AND e.unit_id IS NULL
+                ORDER BY u.unit_id
+                """,
+                (proj["active_embed_model"], project, proj["active_snapshot_id"]),
+            )
+            missing = [dict(r) for r in cur.fetchall()]
+        total_missing = len(missing)
+        if limit and limit > 0:
+            missing = missing[:limit]
+        if dry_run or not missing:
+            console.print(Panel(JSON.from_data({"project": project, "missing_vectors": total_missing, "would_try": len(missing)}), title="embed-missing"))
+            return
+        skips: dict = {}
+        model_id, new, _hits = _embed_units_with_cache(
+            KnowledgeRepository(), conn, project, missing, get_provider_registry(), allow_offline_fallback=False,
+            skip_report=skips, retry_only=True,
+        )
+        conn.commit()
+    console.print(Panel(JSON.from_data({"project": project, "model_id": model_id, "missing_before": total_missing, "tried": len(missing),
+                                        "new_vectors": new, "report": skips}), title="embed-missing"))
+
+
+@app.command("embed-status")
+def cmd_embed_status(project: str = typer.Option(..., "--project", "-p", help="Project slug")) -> None:
+    """Units with and without a vector in the active embedding model (pending = invisible to the vector branch)."""
+    from src.retrieval.tools import query_facts
+
+    out = query_facts.__wrapped__(project, "summary")
+    console.print(Panel(JSON.from_data(out.get("embeddings") or out), title=f"embed-status: {project}"))
+
+
+@app.command("lint")
+def cmd_lint(project: str = typer.Option(..., "--project", "-p", help="Project slug")) -> None:
+    """Run the deterministic Magento wiring lint on the active snapshot and store it as `lint_finding` facts
+    (duplicate cron names, cron jobs without a default schedule, module-name case mismatches, plugin-name collisions with
+    vendor plugins, no-op plugins, duplicated modules). Read the result with query_facts 'lint'."""
+    from src.ingestion.magento_lint import run_lint
+
+    out = run_lint(project, get_settings())
+    console.print(Panel(JSON.from_data(out), title=f"lint: {project}"))
+    if out.get("status") not in {"ok"}:
+        raise typer.Exit(1)
+
+
+@app.command("mark-path-state")
+def cmd_mark_path_state(project: str = typer.Option(..., "--project", "-p", help="Project slug")) -> None:
+    """Flag the active snapshot's units that are leftover copies (inactive_path) or belong to a module config.php disables
+    (module_enabled=false). Runs after every ingest; use this to backfill a snapshot ingested before the step existed."""
+    from src.db.repository import KnowledgeRepository
+    from src.ingestion import lifecycle as lc
+    from src.retrieval.path_state import mark_unit_states
+
+    settings = get_settings()
+    with KnowledgeRepository(settings.database_url).connect() as conn:
+        snap = lc.active_snapshot(conn, project)
+        if snap is None:
+            console.print("[red]No active snapshot.[/red]")
+            raise typer.Exit(1)
+        out = mark_unit_states(conn, project, int(snap))
+    console.print(Panel(JSON.from_data({"project": project, "snapshot_id": int(snap), **out}), title="mark-path-state"))

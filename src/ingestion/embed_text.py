@@ -47,6 +47,8 @@ BLOB_STRIPPED = "blob_stripped"
 PROVIDER_LIMIT_TRUNCATED = "provider_limit_truncated"  # longer than the provider accepts: embedded as its first 16,000 characters
 PROVIDER_RETRY_HALF = "provider_retry_half"
 PROVIDER_RETRY_HEADER = "provider_retry_header"
+PROVIDER_RETRY_BODY = "provider_retry_body"  # the header line itself was refused (the provider's filter flags some path/symbol names): body only
+PROVIDER_PIECE_POOLED = "provider_piece_pooled"  # body refused as a whole: embedded in line pieces, vectors averaged
 PROVIDER_REJECTED = "provider_rejected"  # no vector at all, even after the retries
 
 
@@ -109,13 +111,36 @@ def plan_embed_text(unit: Dict[str, Any]) -> EmbedPlan:
 
 
 def retry_plans(plan: EmbedPlan) -> List[Tuple[str, str]]:
-    """Reduced texts to try, in order, when the provider refuses `plan.text` (content-safety 400/422): the first half of the
-    text, then the header alone. Derived from the text only, so units that share a text share their retries."""
+    """Reduced texts to try, in order, when the provider refuses `plan.text` (content-safety 400/422): the body without its header line, the first half of
+    the text, then the header alone. Measured on car: every one of the 542 units left without a
+    vector was refused because of its HEADER line (the body embeds fine), so the body stage recovers them with real content.
+    Derived from the text only, so units that share a text share their retries."""
     text = plan.text
     header = text.split("\n", 1)[0][:HEADER_MAX_CHARS]
+    body = text.split("\n", 1)[1].strip() if "\n" in text else ""
     out: List[Tuple[str, str]] = []
+    if body:  # first: when the header was the trigger this succeeds at once; trying the half (which contains the header) first would waste a bisection chain
+        out.append((PROVIDER_RETRY_BODY, body[:EMBED_MAX_CHARS]))
     if len(text) > 2 * HEADER_MAX_CHARS:
         out.append((PROVIDER_RETRY_HALF, text[: len(text) // 2]))
     if header and header != text:
         out.append((PROVIDER_RETRY_HEADER, header))
     return out
+
+
+PIECE_LINES = 6
+
+
+def body_pieces(text: str) -> List[str]:
+    """The body (everything after the header line) cut into pieces of PIECE_LINES lines, for the last-resort pooled embedding."""
+    lines = text.split("\n")[1:]
+    return [p for p in ("\n".join(lines[i : i + PIECE_LINES]).strip() for i in range(0, len(lines), PIECE_LINES)) if p]
+
+
+def pool_vectors(vectors: List[List[float]]) -> List[float]:
+    """Mean of the piece vectors, re-normalised to unit length (the embedding space is cosine)."""
+    n = len(vectors)
+    dim = len(vectors[0])
+    mean = [sum(v[i] for v in vectors) / n for i in range(dim)]
+    norm = sum(x * x for x in mean) ** 0.5 or 1.0
+    return [x / norm for x in mean]

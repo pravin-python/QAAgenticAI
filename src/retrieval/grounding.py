@@ -7,6 +7,9 @@ from src.retrieval.citation_verifier import CitationCheckReport
 from src.retrieval.evidence import EvidenceLedger, get_ledger
 
 ABSTAIN_TEXT = "No evidence found in the knowledge base."
+# Shown instead of ABSTAIN_TEXT when the tools DID return evidence but the draft failed the gate: "no evidence found" would be
+# false there (the real cause is a wrong tool, dropped passages or an uncited draft) and sent people looking for missing data.
+WITHHELD_TEXT = "Answer withheld:"
 
 # Tools whose results are raw spans and therefore must be cited when used.
 EVIDENCE_TOOLS = {"search", "read_source"}
@@ -37,7 +40,7 @@ def is_clarification(answer: str) -> bool:
 
 def is_abstention(answer: str) -> bool:
     text = (answer or "").lower()
-    return "no evidence found" in text or "no verified evidence found" in text
+    return "no evidence found" in text or "no verified evidence found" in text or text.lstrip().startswith(WITHHELD_TEXT.lower())
 
 
 def decide_grounding(
@@ -149,20 +152,42 @@ def abstention_answer(
     reason: str,
     report: CitationCheckReport,
     ledger: Optional[EvidenceLedger],
+    question: str = "",
 ) -> str:
-    """The text shown when the gate rejects an answer after the retry."""
-    parts = [ABSTAIN_TEXT]
+    """The text shown when the gate rejects an answer after the retry. It says what actually happened:
+
+    * nothing was retrieved -> ABSTAIN_TEXT ("No evidence found in the knowledge base.") is true and is kept;
+    * evidence WAS retrieved but the draft failed -> "Answer withheld: <cause>", what was searched, and the retry to try
+      (a structured query through query_facts / ask_data / graph list_* for counts and lists)."""
+    retrieved = bool(ledger is not None and ledger.spans)
+    causes = {
+        "invalid_citations": "the draft cited spans the tools never returned"
+        + (f" ({', '.join(report.invalid_citations[:6])})" if report.invalid_citations else "")
+        + ", so the cited lines were not retrieved in this run",
+        "no_citations": "the draft used retrieved passages but cited none of them",
+        "no_tools_used": "the draft was written without calling any tool (from model memory)",
+        "memory_only": "the draft relied only on working-memory notes, which are context, not evidence",
+        "unsupported_claims": "the cited spans do not support the sentences that cite them",
+        "empty_answer": "the model returned an empty answer",
+    }
+    cause = causes.get(reason, f"the draft failed the citation check ({reason})")
+    if retrieved:
+        parts = [f"{WITHHELD_TEXT} {cause}."]
+    else:
+        parts = [ABSTAIN_TEXT]
+        if reason in causes and reason != "empty_answer":
+            parts.append(f"A draft answer was withheld because {cause}.")
     if ledger is not None and ledger.searches:
         shown = "; ".join(f'"{q}"' for q in ledger.searches[:6])
         parts.append(f"Searched: {shown}.")
-    if reason == "invalid_citations":
-        parts.append(
-            "A draft answer was withheld because it cited spans the tools never returned: "
-            + ", ".join(report.invalid_citations[:6])
-            + "."
-        )
-    elif reason == "no_citations":
-        parts.append("A draft answer was withheld because it cited no retrieved source.")
-    elif reason == "no_tools_used":
-        parts.append("A draft answer was withheld because it was not based on any tool result.")
+    if retrieved or reason in {"invalid_citations", "no_citations"}:
+        from src.retrieval.answer_checks import is_enumeration_question
+
+        if is_enumeration_question(question):
+            parts.append(
+                "This is a count / list question: search returns only the best few passages, so a structured query is needed. "
+                "Retry with query_facts (observers, di_plugins, cron_jobs, module_state, files, ...), graph list_* or ask_data."
+            )
+        else:
+            parts.append("The evidence may exist: retry with a narrower question, or with ask_data / query_facts for exact rows.")
     return " ".join(parts)

@@ -54,6 +54,7 @@ def _embed_units_with_cache(
     batch_size: Optional[int] = None,
     skip_report: Optional[Dict[str, Any]] = None,
     flush_size: Optional[int] = None,
+    retry_only: bool = False,
 ) -> Tuple[str, int, int]:
     """
     Embed units using the active dynamic embedding provider with a content-addressed vector cache.
@@ -118,6 +119,7 @@ def _embed_units_with_cache(
             skip_report=skip_report,
             report=report,
             _note=_note,
+            retry_only=retry_only,
         )
 
 
@@ -135,8 +137,17 @@ def _embed_units_loop(
     skip_report: Optional[Dict[str, Any]],
     report: Dict[str, Any],
     _note: Any,
+    retry_only: bool = False,
 ) -> Tuple[str, int, int]:
-    from src.ingestion.embed_text import PROVIDER_REJECTED, embed_key, plan_embed_text, retry_plans
+    from src.ingestion.embed_text import (
+        PROVIDER_PIECE_POOLED,
+        PROVIDER_REJECTED,
+        body_pieces,
+        embed_key,
+        plan_embed_text,
+        pool_vectors,
+        retry_plans,
+    )
 
     new_count = 0
     cache_hits = 0
@@ -169,7 +180,7 @@ def _embed_units_loop(
 
         # ---- main pass: every uncached text once, in batches; every batch is written and committed before the next one
         # starts (all callers, not only the resumable ingest), so a crash loses at most the batch that was in flight
-        pending = list(text_by_key.keys())
+        pending = [] if retry_only else list(text_by_key.keys())  # retry_only: the full text was already refused once, go straight to the ladder
         use_full_slice = bool(getattr(embedder, "uses_async_batch_api", False))
         step = max(1, len(pending)) if (use_full_slice or not batch_size) else max(1, int(batch_size))
         for b in range(0, len(pending), step):
@@ -199,7 +210,7 @@ def _embed_units_loop(
             from src.ingestion.embed_text import EmbedPlan
 
             ladders = {k: retry_plans(EmbedPlan(text_by_key[k])) for k in refused}
-            for stage in range(2):
+            for stage in range(3):
                 todo = {k: ladders[k][stage] for k in refused if k not in retried and len(ladders[k]) > stage}
                 if not todo:
                     continue
@@ -218,6 +229,24 @@ def _embed_units_loop(
                     vec = rcached.get(rk) or rfresh.get(rk)
                     if vec:
                         retried[k] = (rk, vec, todo[k][0])
+
+            # last resort: the body as a whole is refused, so embed it in small line pieces, drop the pieces the provider refuses
+            # and average the rest. A vector of part of the unit finds it far better than no vector at all.
+            still = [k for k in refused if k not in retried]
+            piece_texts = {k: body_pieces(text_by_key[k]) for k in still}
+            flat = [(k, pt) for k, pts in piece_texts.items() for pt in pts]
+            if flat:
+                pvecs = embedder.embed_texts([pt for _k, pt in flat], input_type="passage")
+                if len(pvecs) != len(flat):
+                    pvecs = [None] * len(flat)
+                accepted: Dict[str, List[Tuple[str, List[float]]]] = {}
+                for (k, pt), v in zip(flat, pvecs):
+                    if v:
+                        accepted.setdefault(k, []).append((pt, v))
+                for k, got in accepted.items():
+                    pooled = pool_vectors([v for _pt, v in got])
+                    retried[k] = (embed_key("\n".join(pt for pt, _v in got)), pooled, PROVIDER_PIECE_POOLED)
+                    new_count += 1
 
         # ---- store one row per unit and account for every unit that is not embedded as its full text
         rows = []
@@ -291,6 +320,28 @@ def _fetch_project_overview_inputs(conn: Any, project_id: str, snapshot_id: int)
         )
         mod_count = int(cur.fetchone()["cnt"])
     return sources, facts, req_count, mod_count
+
+
+def _auto_path_state_and_lint(project_id: str, settings: AppSettings) -> Dict[str, Any]:
+    """After publish: flag units of leftover copies / disabled modules in their metadata, and store the Magento wiring lint as
+    `lint_finding` facts. Both are deterministic and cheap; neither ever fails an ingest."""
+    out: Dict[str, Any] = {}
+    try:
+        from src.ingestion import lifecycle as lc
+        from src.retrieval.path_state import mark_unit_states
+
+        with KnowledgeRepository(settings.database_url).connect() as conn:
+            snap = lc.active_snapshot(conn, project_id)
+            out["unit_path_state"] = mark_unit_states(conn, project_id, int(snap)) if snap is not None else {"status": "no_active_snapshot"}
+    except Exception as exc:
+        out["unit_path_state"] = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+    try:
+        from src.ingestion.magento_lint import run_lint
+
+        out["wiring_lint"] = run_lint(project_id, settings)
+    except Exception as exc:
+        out["wiring_lint"] = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+    return out
 
 
 def _auto_conformance(project_id: str, settings: AppSettings) -> Dict[str, Any]:
@@ -641,6 +692,7 @@ def ingest_repository(
             if fw_research:
                 stats["framework_research"] = fw_research
             stats["conformance"] = _auto_conformance(project_id, settings)
+            stats.update(_auto_path_state_and_lint(project_id, settings))
 
             sources, facts, req_count, mod_count = _fetch_project_overview_inputs(conn, project_id, snapshot_id)
             graph_html_path = render_graph_html(
@@ -1254,6 +1306,7 @@ def ingest_project(
             if fw_research:
                 stats["framework_research"] = fw_research
             stats["conformance"] = _auto_conformance(project_id, settings)
+            stats.update(_auto_path_state_and_lint(project_id, settings))
             return {"project_id": project_id, "snapshot_id": snapshot_id, **stats}
         except Exception as exc:
             if not run.published:

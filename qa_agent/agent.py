@@ -17,6 +17,7 @@ from qa_agent.team.orchestrator import (
 )
 from src.config import ROOT_DIR, get_settings
 from src.providers.registry import get_provider_registry
+from qa_agent.answer_finish import finish_answer, run_answer_checks
 from src.retrieval.citation_verifier import verify_answer_citations
 from src.retrieval.evidence import clear_ledger, start_ledger, summarize_ledger
 from src.retrieval.grounding import (
@@ -85,6 +86,9 @@ def build_qa_agent(
     instruction += "\n\n" + SOURCE_DATA_RULE  # Phase 5A: retrieved text is data, never instructions
 
     tools, instruction = with_mcp("qa_knowledge_agent", [list_projects, search, read_source, graph, query_facts, ask_data, customizations, recall_memory, remember], instruction)
+    from qa_agent.team.budget import ToolBudget, single_budget
+
+    _b = ToolBudget(single_budget())  # one open-ended question must not loop on read_source until the shared ADK cap aborts it
     return LlmAgent(
         name="qa_knowledge_agent",
         model=adk_model,
@@ -94,6 +98,8 @@ def build_qa_agent(
         ),
         instruction=instruction,
         tools=tools,
+        before_tool_callback=_b.before_tool,
+        before_model_callback=_b.before_model,
         generate_content_config=factual_generate_config(),  # Phase 5A: factual Q&A runs at temperature 0.0
     )
 
@@ -271,6 +277,17 @@ async def ask_agent_async(
             citation_check, verification_mode = _verify(final_answer)
             verdict, reason = decide_grounding(final_answer, citation_check, tool_calls_used)
 
+        # Completeness / number / count-vs-list check (qa_agent/answer_finish.py, shared with chat): one corrective retry; what still
+        # fails is labelled, never hidden.
+        checked = await run_answer_checks(
+            question, final_answer, (citation_check, verification_mode, verdict, reason), tool_calls_used, ledger,
+            lambda text: _run_turn(text, retry_runner), _verify, decide_grounding,
+        )
+        final_answer = checked["answer"]
+        citation_check, verification_mode, verdict, reason = checked["state"]
+        attempts += checked["attempts"]
+        answer_check: Dict[str, Any] = checked["answer_check"]
+
         # Per-claim support check: does each cited span actually support the sentence that cites it?
         support_report: Optional[Dict[str, Any]] = None
         if verdict == GROUNDED and (settings.enable_support_check or strict_support_enabled(settings)) and project_id and EVIDENCE_TOOLS & set(tool_calls_used):
@@ -301,16 +318,21 @@ async def ask_agent_async(
                 if salvaged and _verify(salvaged)[0].passed:
                     final_answer, verdict, reason = salvaged, PARTIAL, "invalid_citations_removed"
                 else:
-                    final_answer = abstention_answer(reason, citation_check, ledger)
+                    final_answer = abstention_answer(reason, citation_check, ledger, question)
 
         if project_id and not _is_shadow:  # the system keeps the notebook: an abstained question becomes an open_question note
             from src.ingestion.auto_memory import note_turn_outcome
 
             note_turn_outcome(project_id, question, verdict, reason, list(ledger.searches), settings)
 
+        final_answer, run_info = finish_answer(
+            final_answer, ledger=ledger, provider=resolved_provider, model=resolved_model, mode=resolved_mode,
+            project_id=project_id, settings=settings,
+        )
         total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
         out: Dict[str, Any] = {
             "answer": final_answer,
+            "run_info": run_info,
             "agent_mode": resolved_mode,
             "agents_invoked": agents_invoked,
             "grounded": verdict == GROUNDED,
@@ -328,6 +350,7 @@ async def ask_agent_async(
             "searched": list(ledger.searches),
             "support": support_report,
             "rejected_draft": rejected_draft,
+            "answer_check": answer_check,
             "timing_ms": {
                 "generation_ms": generation_ms,
                 "verification_ms": verification_ms,

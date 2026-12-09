@@ -149,13 +149,26 @@ def sandbox_mcp_result(result: Any, origin: str = "mcp") -> Any:
     return wrapped
 
 
+_EXACT_TOOL_ORIGINS = {"query_facts", "ask_data", "graph", "customizations"}
+
+
 def sandboxed(origin: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorator for the read-only tools: the public function returns sandboxed output, `fn.__wrapped__` stays raw."""
 
     def deco(fn: Callable[..., Any]) -> Callable[..., Any]:
         @functools.wraps(fn)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            return sandbox_result(fn(*args, **kwargs), origin)
+            result = fn(*args, **kwargs)
+            if origin in _EXACT_TOOL_ORIGINS:
+                try:
+                    from src.retrieval.evidence import get_ledger
+
+                    ledger = get_ledger()
+                    if ledger is not None:
+                        ledger.note_tool_numbers(result)
+                except Exception:
+                    pass  # recording numbers must never break a tool
+            return sandbox_result(result, origin)
 
         return wrapper
 

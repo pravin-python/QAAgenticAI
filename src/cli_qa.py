@@ -62,12 +62,16 @@ def cmd_ask(
         mode=mode,
         use_cache=cache,
     )
+    from rich.markdown import Markdown
+    from rich.markup import escape
+
     title = (
         f"Grounded Answer [{result.get('agent_mode', mode)}]"
         if result["grounded"]
         else f"Answer ({result['verdict']})"
     )
-    console.print(Panel(result["answer"], title=title))
+    # Markdown, not console markup: citations like [path:1-9@sha] would be eaten as markup tags.
+    console.print(Panel(Markdown(result["answer"]), title=escape(title)))
     meta = {
         "agent_mode": result.get("agent_mode"),
         "agents_invoked": result.get("agents_invoked", []),
@@ -212,6 +216,8 @@ def cmd_review_concept(
 ) -> None:
     """Read-only: the saved answer, the TEXT each citation points at, whether it still verifies, and whether it supports the claim."""
     from rich.markdown import Markdown
+    from rich.markup import escape
+    from rich.text import Text
 
     from src.ingestion.saved_concepts import review_concept
 
@@ -219,7 +225,7 @@ def cmd_review_concept(
     console.print(Panel(Markdown(out["answer"]), title=f"Answer: {out['question'][:80]}"))
     for ev in out["evidence"]:
         mark = "[green]OK[/green]" if ev["verifies"] else f"[red]FAILS: {ev['problem']}[/red]"
-        console.print(Panel(ev["text"] or "(cannot read)", title=f"{ev['citation']}  {mark}", border_style="green" if ev["verifies"] else "red"))
+        console.print(Panel(Text(ev["text"] or "(cannot read)"), title=f"{escape(ev['citation'])}  {mark}", border_style="green" if ev["verifies"] else "red"))
     sup = out["support"]
     console.print(Panel(JSON.from_data(sup), title="Support check (does the cited text back each claim?)"))
     console.print(f"[bold]{'Can be approved.' if out['can_approve'] else 'NOT ready.'}[/bold]  {out['how_to_approve']}")

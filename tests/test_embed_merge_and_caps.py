@@ -102,11 +102,12 @@ def test_plan_header_only_for_generated_assets_and_blob_stripping_keeps_the_pros
     assert "payment window is 14 days" in brd.text  # the prose around the blob survives
 
 
-def test_retry_ladder_is_half_then_header():
+def test_retry_ladder_is_body_then_half_then_header():
     plan = et.EmbedPlan("File: x.py (lang: py)\n" + "line of code\n" * 200)
     ladder = et.retry_plans(plan)
-    assert [reason for reason, _ in ladder] == [et.PROVIDER_RETRY_HALF, et.PROVIDER_RETRY_HEADER]
-    assert ladder[0][1] == plan.text[: len(plan.text) // 2] and ladder[1][1] == "File: x.py (lang: py)"
+    assert [reason for reason, _ in ladder] == [et.PROVIDER_RETRY_BODY, et.PROVIDER_RETRY_HALF, et.PROVIDER_RETRY_HEADER]
+    assert ladder[0][1] == ("line of code\n" * 200).strip()  # the body, without the header line the provider's filter often refuses
+    assert ladder[1][1] == plan.text[: len(plan.text) // 2] and ladder[2][1] == "File: x.py (lang: py)"
     assert et.retry_plans(et.EmbedPlan("File: x.py (lang: py)")) == []  # a header-only text has nothing left to reduce
 
 
@@ -268,16 +269,19 @@ class _FlakyRegistry:
         return _FlakyEmbedder(self._inner.get_embedder(allow_offline_fallback=allow_offline_fallback))
 
 
-def test_refused_chunks_are_retried_half_then_header_and_only_then_reported_missing(kb_env, tmp_path: Path):
+def test_refused_chunks_are_retried_body_half_header_pieces_and_only_then_reported_missing(kb_env, tmp_path: Path):
     pid = "proj_retry"
     _ingest(kb_env, tmp_path, pid)
     repo = KnowledgeRepository(kb_env.database_url)
     body = "fine words here " * 100  # 1,600 characters, so a half text exists
+    clean_lines = "\n".join(f"line {i} of clean code" for i in range(14))
     units = [
         _unit("r_ok", "File: r_ok\n" + body),
-        _unit("r_half", "File: r_half\n" + body + "REJECT in the tail " + body),          # refused whole, the first half is clean
-        _unit("r_head", "File: r_head\nREJECT at the start " + body),                       # refused whole and as a half, the header is clean
-        _unit("r_none", "File: r_none REJECT\n" + body),                                    # even the header is refused
+        _unit("r_body", "File: r_body REJECT\n" + body),                                   # only the header line is refused: the body stage recovers it
+        _unit("r_half", "File: r_half\n" + body + "REJECT in the tail " + body),          # refused whole and as a body, the first half is clean
+        _unit("r_head", "File: r_head\nREJECT at the start " + body),                       # refused whole, as a body and as a half, the header is clean
+        _unit("r_pool", "File: r_pool REJECT\nREJECT first line\n" + clean_lines),         # header and body refused: embedded in line pieces and averaged
+        _unit("r_none", "File: r_none REJECT\n" + "REJECT\n" * 30),                        # every part is refused
     ]
     rep: dict = {}
     registry = _FlakyRegistry(get_provider_registry())
@@ -285,21 +289,28 @@ def test_refused_chunks_are_retried_half_then_header_and_only_then_reported_miss
         _m, new, _h = _embed_units_with_cache(repo, conn, pid, units, registry, skip_report=rep)
         stored = _stored(conn, pid, "r_")
         keys = _keys(conn, pid, "r_")
-    assert stored == {"r_ok", "r_half", "r_head"}  # r_none has no vector at all
-    assert new == 3
-    assert rep["reasons"] == {et.PROVIDER_RETRY_HALF: 1, et.PROVIDER_RETRY_HEADER: 1, et.PROVIDER_REJECTED: 1}
-    assert rep["reduced"] == 2 and rep["missing"] == 1 and rep["count"] == 3
+    assert stored == {"r_ok", "r_body", "r_half", "r_head", "r_pool"}  # r_none has no vector at all
+    assert rep["reasons"] == {et.PROVIDER_RETRY_BODY: 1, et.PROVIDER_RETRY_HALF: 1, et.PROVIDER_RETRY_HEADER: 1,
+                              et.PROVIDER_PIECE_POOLED: 1, et.PROVIDER_REJECTED: 1}
+    assert rep["reduced"] == 4 and rep["missing"] == 1 and rep["count"] == 5
     # the retry vectors are keyed by the text that was really embedded
-    half_text = units[1]["indexed_text"][: len(units[1]["indexed_text"]) // 2]
+    half_text = units[2]["indexed_text"][: len(units[2]["indexed_text"]) // 2]
+    assert keys["r_body"] == et.embed_key(units[1]["indexed_text"].split("\n", 1)[1].strip())
     assert keys["r_half"] == et.embed_key(half_text) and keys["r_head"] == et.embed_key("File: r_head")
-    assert {e["unit_id"] for e in rep["examples"]} == {"r_half", "r_head", "r_none"}
+    assert {e["unit_id"] for e in rep["examples"]} == {"r_body", "r_half", "r_head", "r_pool", "r_none"}
+
+
+def test_pool_vectors_is_a_unit_length_mean():
+    pooled = et.pool_vectors([[1.0, 0.0], [0.0, 1.0]])
+    assert abs(sum(x * x for x in pooled) - 1.0) < 1e-9 and abs(pooled[0] - pooled[1]) < 1e-9
+    assert et.body_pieces("File: x\n" + "\n".join(f"l{i}" for i in range(13))) == ["l0\nl1\nl2\nl3\nl4\nl5", "l6\nl7\nl8\nl9\nl10\nl11", "l12"]
 
 
 def test_resumable_mode_commits_each_batch_and_keeps_the_retry_accounting(kb_env, tmp_path: Path):
     pid = "proj_retry_run"
     _ingest(kb_env, tmp_path, pid)
     repo = KnowledgeRepository(kb_env.database_url)
-    units = [_unit(f"s{i}", f"File: s{i}\nvalue {i}") for i in range(6)] + [_unit("s_bad", "File: s_bad REJECT\nbody")]
+    units = [_unit(f"s{i}", f"File: s{i}\nvalue {i}") for i in range(6)] + [_unit("s_bad", "File: s_bad REJECT\nREJECT body")]
     run, rep = _Run(), {}
     with repo.connect() as conn:
         _embed_units_with_cache(repo, conn, pid, units, _FlakyRegistry(get_provider_registry()), run=run, batch_size=2, flush_size=4, skip_report=rep)
@@ -598,7 +609,7 @@ def test_a_unit_whose_new_text_cannot_be_embedded_does_not_keep_the_vector_of_it
         _embed_units_with_cache(repo, conn, pid, [_unit("sv_x", "File: x\nold text that embeds fine")], registry)
         assert _stored(conn, pid, "sv_") == {"sv_x"}
         rep: dict = {}
-        changed = _unit("sv_x", "File: x REJECT\nnew text the provider refuses")  # same unit id, new text, refused at every stage
+        changed = _unit("sv_x", "File: x REJECT\nREJECT new text the provider refuses")  # same unit id, new text, refused at every stage
         _embed_units_with_cache(repo, conn, pid, [changed], _FlakyRegistry(registry), skip_report=rep)
         assert rep["missing"] == 1
         assert _stored(conn, pid, "sv_") == set(), "no stale vector: search, coverage and reconcile agree with the report"
@@ -650,7 +661,7 @@ def test_systemic_failure_is_flagged_when_most_units_get_no_vector(kb_env, tmp_p
     pid = "proj_systemic"
     _ingest(kb_env, tmp_path, pid)
     repo = KnowledgeRepository(kb_env.database_url)
-    units = [_unit(f"sy{i}", f"File: sy{i} REJECT\nbody {i}") for i in range(12)]
+    units = [_unit(f"sy{i}", f"File: sy{i} REJECT\nREJECT body {i}") for i in range(12)]
     rep: dict = {}
     with repo.connect() as conn:
         _embed_units_with_cache(repo, conn, pid, units, _FlakyRegistry(get_provider_registry()), skip_report=rep)

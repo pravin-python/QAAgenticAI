@@ -100,7 +100,7 @@ def _bulk_units(n: int, seed: int) -> tuple:
     for j in range(10):
         special.append(_unit(f"sp_head{j}", f"File: sp/head{j}\nREJECT at the start {body}"))            # only the header is accepted
     for j in range(5):
-        special.append(_unit(f"sp_none{j}", f"File: sp/none{j} REJECT\n{body}"))                          # refused at every stage
+        special.append(_unit(f"sp_none{j}", f"File: sp/none{j} REJECT\nREJECT {body}"))                    # refused at every stage
         never.add(f"sp_none{j}")
     for j in range(30):
         special.append(_unit(f"sp_long{j}", f"File: sp/long{j}.py\nDATA = '" + ("word " * 1200) + f"{j}'"))  # over-long code line

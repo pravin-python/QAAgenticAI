@@ -20,6 +20,7 @@ from qa_agent.session_memory import (
     rebuild_history,
     sanitize_summary,
 )
+from qa_agent.answer_finish import finish_answer, run_answer_checks
 from qa_agent.team.orchestrator import (
     build_parallel_research_pipeline,
     classify_query_complexity,
@@ -474,6 +475,16 @@ class KnowledgeChatSession:
                 citation_check, verification_mode = _verify(final_answer)
                 verdict, reason = decide_grounding(final_answer, citation_check, tool_calls_used)
 
+            # Same completeness / number / count-vs-list check as `ask` (qa_agent/answer_finish.py): it used to run only there.
+            checked = await run_answer_checks(
+                question, final_answer, (citation_check, verification_mode, verdict, reason), tool_calls_used, ledger,
+                lambda text: _run_turn(text, retry_runner), _verify, decide_grounding,
+            )
+            final_answer = checked["answer"]
+            citation_check, verification_mode, verdict, reason = checked["state"]
+            attempts += checked["attempts"]
+            answer_check = checked["answer_check"]
+
             support_report: Optional[Dict[str, Any]] = None
             if (
                 verdict == GROUNDED
@@ -515,13 +526,24 @@ class KnowledgeChatSession:
                     if salvaged and _verify(salvaged)[0].passed:
                         final_answer, verdict, reason = salvaged, PARTIAL, "invalid_citations_removed"
                     else:
-                        final_answer = abstention_answer(reason, citation_check, ledger)
+                        final_answer = abstention_answer(reason, citation_check, ledger, question)
 
             if self.project_id:  # the system keeps the notebook: an abstained question becomes an open_question note
                 from src.ingestion.auto_memory import note_turn_outcome
 
                 note_turn_outcome(self.project_id, question, verdict, reason, list(ledger.searches), settings)
 
+            try:
+                prov, mod = get_provider_registry().resolve_llm_model(
+                    provider_name=self.provider_name, model_name=self.model_name, fast=False
+                )
+            except Exception:
+                prov = self.provider_name or "default"
+                mod = self.model_name or "default"
+            final_answer, run_info = finish_answer(
+                final_answer, ledger=ledger, provider=prov, model=mod, mode=resolved_mode,
+                project_id=self.project_id, settings=settings,
+            )
             total_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
             prompt_tokens_est = session_tokens_after + estimate_tokens(prompt_text)
             completion_tokens_est = estimate_tokens(final_answer)
@@ -532,6 +554,8 @@ class KnowledgeChatSession:
                 "turn_no": turn_no,
                 "question": question,
                 "answer": final_answer,
+                "run_info": run_info,
+                "answer_check": answer_check,
                 "agent_mode": resolved_mode,
                 "agents_invoked": agents_invoked,
                 "grounded": verdict == GROUNDED,
@@ -574,14 +598,6 @@ class KnowledgeChatSession:
                 prompt_tokens_est=prompt_tokens_est,
                 tool_results_cleared=cleared_count > 0,
             )
-            try:
-                reg = get_provider_registry()
-                prov, mod = reg.resolve_llm_model(
-                    provider_name=self.provider_name, model_name=self.model_name, fast=False
-                )
-            except Exception:
-                prov = self.provider_name or "default"
-                mod = self.model_name or "default"
             record_query_telemetry(
                 project_id=self.project_id,
                 question=question,

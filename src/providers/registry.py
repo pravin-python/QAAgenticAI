@@ -104,18 +104,24 @@ class ProviderRegistry:
             os.environ.setdefault("GOOGLE_API_KEY", api_key)
             return mname
 
-        # OpenAI-compatible (NVIDIA NIM, OpenAI GPT, Ollama, OpenRouter, vLLM)
-        from google.adk.models.lite_llm import LiteLlm
+        # OpenAI-compatible (NVIDIA NIM, OpenAI GPT, Ollama, OpenRouter, vLLM). A retired model (HTTP 410) falls back to the
+        # next model listed in providers.yaml `llm.models` (src/providers/model_fallback.py); the footer names the one that answered.
+        from src.providers.model_fallback import fallback_lite_llm
 
         api_key = self._resolve_api_key(spec, required=not spec.api_key_optional)
-        litellm_model = mname if mname.startswith("openai/") else f"openai/{mname}"
+
+        def _lite(name: str) -> str:
+            return name if name.startswith("openai/") else f"openai/{name}"
+
+        litellm_model = _lite(mname)
         kwargs: Dict[str, Any] = {
             "model": litellm_model,
             "api_key": api_key or "ollama",
         }
         if spec.api_base:
             kwargs["api_base"] = spec.api_base
-        return LiteLlm(**kwargs)
+        fallbacks = [] if model_name else [_lite(m) for m in (spec.llm.models or []) if _lite(m) != litellm_model]
+        return fallback_lite_llm(fallbacks, **kwargs)
 
     # ------------------------------------------------------------------
     # 2. Direct LLM Client Factory (for query rewriting & wiki compilation)

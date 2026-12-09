@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -11,6 +13,7 @@ from src.retrieval.evidence import code_citation, doc_citation, get_ledger, norm
 from src.retrieval.hybrid_search import hybrid_search
 from src.retrieval.area_resolution import apply_area_resolution
 from src.retrieval.sandbox import sandboxed
+from src.retrieval.wiring_lists import WIRING_LIST_KINDS, wiring_list
 
 
 def _count(cur: Any, sql: str, params: tuple) -> int:
@@ -124,12 +127,18 @@ def framework_search(
             "citation_rule": "Copy a result's `citation` verbatim. Only citable=true results are evidence; pack articles are navigation aids."}
 
 
+# One read_source call returns at most this many lines. The old 120-line default made a 1,000-line file cost ~9 calls; 300 is the
+# default window now, and the cap keeps one call from flooding the model's context.
+READ_DEFAULT_LINES = 300
+READ_MAX_LINES = int(os.getenv("READ_SOURCE_MAX_LINES", "600") or 600)
+
+
 @sandboxed("read_source")
 def read_source(
     project_id: str,
     ref: str,
     start_line: int = 1,
-    end_line: int = 120,
+    end_line: int = 300,
 ) -> Dict[str, Any]:
     """
     Read exact verbatim source evidence from the immutable raw store or active snapshot.
@@ -141,7 +150,8 @@ def read_source(
         ref: Either a `unit_id` (starts with 'u_'), a wiki path ('PROJECT_OVERVIEW.md', 'INDEX.md', 'modules/...'),
              a code file path ('src/auth/login.py'), or a BRD page reference ('brd_page:12').
         start_line: 1-based starting line number (for code files).
-        end_line: 1-based ending line number (for code files).
+        end_line: 1-based ending line number (for code files). One call returns at most READ_MAX_LINES (600) lines; a wider
+            range is cut and the result says `truncated` and where to continue (`next_start_line`).
     """
     settings = get_settings()
     with get_connection(settings.database_url) as conn:
@@ -322,6 +332,9 @@ def read_source(
             mirror_dir = Path((src.get("metadata") or {}).get("mirror_dir") or (settings.raw_dir / project_id / "git_mirror"))
             first = max(1, int(start_line))
             last = max(first, int(end_line))
+            capped = last - first + 1 > READ_MAX_LINES
+            if capped:
+                last = first + READ_MAX_LINES - 1
             try:
                 numbered = read_repo_lines(
                     mirror_dir,
@@ -341,13 +354,68 @@ def read_source(
             ledger = get_ledger()
             if ledger is not None:
                 ledger.add_code(clean_path, first, actual_last, commit_sha, origin="read_source")
-            return {
+            out_code: Dict[str, Any] = {
                 "source_type": "raw_code",
                 "citation": code_citation(clean_path, first, actual_last, commit_sha),
                 "citable": True,
                 "commit_sha": commit_sha,
                 "content": numbered,
             }
+            if capped and actual_last == last:
+                out_code["truncated"] = True
+                out_code["next_start_line"] = last + 1
+                out_code["note"] = f"Only {READ_MAX_LINES} lines per call: continue with start_line={last + 1} if you need more."
+            return out_code
+
+
+def _embedding_status(cur: Any, project_id: str, snap_id: int, model_id: str, unit_count: int) -> Dict[str, Any]:
+    """Units with and without a vector in the active model. A unit without one is invisible to the vector branch."""
+    cur.execute(
+        """
+        SELECT COUNT(*) AS cnt FROM knowledge_units u
+        JOIN unit_embeddings e ON e.unit_id = u.unit_id AND e.project_id = u.project_id AND e.model_id = %s AND e.embed_status = 'ready'
+        WHERE u.project_id = %s AND u.snapshot_id = %s AND u.valid_until IS NULL
+        """,
+        (model_id, project_id, snap_id),
+    )
+    with_vec = int(cur.fetchone()["cnt"])
+    pending = max(0, int(unit_count) - with_vec)
+    out: Dict[str, Any] = {"model": model_id, "units_with_vector": with_vec, "pending": pending}
+    if pending:
+        out["note"] = f"{pending} units have no vector (refused by the provider or not embedded yet). Run: qa_kb.py embed-missing --project {project_id}"
+    return out
+
+
+def _repo_file_coverage(cur: Any, project_id: str, snap_id: int, folder: str, indexed: set, indexed_total: int) -> Dict[str, Any]:
+    """Files in the repository under `folder` at the snapshot commit that the index does not hold (composer.json, images, ...).
+    'How many files does module X have' was answered 7 where the repository has 8, because composer.json is not indexed."""
+    from src.ingestion.git_ingestor import _run_git
+
+    try:
+        cur.execute("SELECT commit_sha FROM knowledge_units WHERE project_id = %s AND snapshot_id = %s AND commit_sha IS NOT NULL LIMIT 1",
+                    (project_id, snap_id))
+        row = cur.fetchone()
+        mirror = get_settings().raw_dir / project_id / "git_mirror"
+        if not row or not (mirror / ".git").exists() and not (mirror / "HEAD").exists():
+            return {}
+        listing = _run_git(["ls-tree", "-r", "--name-only", row["commit_sha"], "--", folder.strip().rstrip("/")], cwd=mirror)
+        repo_files = [f for f in listing.splitlines() if f.strip()]
+    except Exception:
+        return {}
+    if not repo_files:
+        return {}
+    missing = sorted(f for f in repo_files if f not in indexed)
+    if indexed_total > len(indexed):  # only part of the index was listed: cannot tell which repo files are missing
+        return {"repo_files_at_commit": len(repo_files)}
+    return {
+        "repo_files_at_commit": len(repo_files),
+        "not_indexed": missing[:50],
+        "count_note": (
+            f"The repository has {len(repo_files)} files under {folder} at commit {row['commit_sha'][:10]}; {indexed_total} are indexed"
+            + (f" (not indexed: {', '.join(m.rsplit('/', 1)[-1] for m in missing[:6])})" if missing else "")
+            + ". Say which number you report, e.g. 'excluding composer.json'."
+        ),
+    }
 
 
 def _like(text: str) -> str:
@@ -356,6 +424,41 @@ def _like(text: str) -> str:
 
 
 WIRING_OPERATIONS = ("plugins_for", "preference_for", "observers_for", "route_trace", "template_chain", "mixins_for", "wiring")
+# Enumeration by name prefix ("all checkout_* events", "every Dolphin cron job"): exact SQL lists from wiring_lists, never search.
+LIST_OPERATIONS = {
+    "list_events": "events", "list_observers": "observers", "list_cron": "cron_jobs", "list_plugins": "di_plugins",
+    "list_preferences": "preferences", "list_routes": "routes",
+}
+
+
+def _drop_inactive_rows(result: Any, keep: bool = False) -> Any:
+    """Remove rows that come from leftover copies (dot / old / backup folders) from a graph result, and say how many.
+
+    Magento never loads those folders, but the graph of an older ingest still holds their edges (wpro: 4,270). `keep=True`
+    (the target itself names such a folder) returns the result unchanged."""
+    from src.retrieval.path_state import is_inactive_path, path_of
+
+    if keep or not isinstance(result, dict):
+        return result
+    dropped = 0
+    for key, rows in list(result.items()):
+        if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+            continue
+        kept = []
+        for r in rows:
+            paths = [r.get("source_path"), path_of(r.get("evidence_span"))]
+            if any(p and is_inactive_path(p) for p in paths):
+                dropped += 1
+            else:
+                kept.append(r)
+        result[key] = kept
+    if dropped:
+        result["excluded_inactive"] = {
+            "rows": dropped,
+            "note": "Rows from leftover copies (dot-prefixed, old/, backup or view--- folders) were removed: Magento never loads them. "
+                    "Name the folder in the target to see them.",
+        }
+    return result
 ROUTE_TRACE_KINDS = [
     "routes_to", "uses_handle", "includes_handle", "declares_block", "references_block", "block_class",
     "uses_template", "view_model", "initializes_js", "renders_template", "calls_block_method",
@@ -548,6 +651,11 @@ def graph(
             'route_trace' (route id, front name or controller: route -> controller -> layout handle ->
             blocks -> templates -> JS), 'template_chain' (template id), 'mixins_for' (JS module id),
             'wiring' (every non-structural edge of a node).
+            Enumeration (exact, use these for "list all / how many"): 'list_events', 'list_observers', 'list_cron',
+            'list_plugins' (di.xml plugins), 'list_preferences', 'list_routes'. `target` is a name PREFIX
+            ('checkout_', 'sales_order', 'Dolphin_'; '' or '*' = everything); `area` narrows to one area. Each row carries
+            its area (`scope`) and citation; disabled modules are excluded and named in `disabled_modules`.
+            Rows from leftover copies (dot / old / backup folders) are left out unless the target names such a folder.
         target: Symbol name, fully qualified class name, file path, node_id, or community slug.
         depth: Traversal hops (1-4) for 'affected'; up to 8 for 'route_trace'.
         area: Optional configuration area for wiring ('frontend', 'adminhtml', 'graphql', ...). Without it, every area is
@@ -564,8 +672,22 @@ def graph(
             snap_id = int(proj["active_snapshot_id"])
 
             op = operation.lower().strip()
+            from src.retrieval.path_state import is_inactive_path
+
+            keep_inactive = is_inactive_path((target or "").split("::")[0] + "/x")
+            if op in LIST_OPERATIONS:
+                flt = " ".join(t for t in ((f"prefix:{target.strip()}" if (target or "").strip() not in ("", "*") else ""),
+                                           (f"scope:{area.strip().lower()}" if (area or "").strip() else "")) if t)
+                out = wiring_list(cur, project_id, snap_id, LIST_OPERATIONS[op], flt)
+                out["operation"] = op
+                out["how_to_read"] = (
+                    "Exact list from the wiring graph: copy `count` verbatim. `scope` is the area (frontend, adminhtml, global, ...). "
+                    "Only enabled modules are listed; `disabled_modules` names the ones config.php switches off."
+                )
+                return out
             if op in WIRING_OPERATIONS:
-                return apply_area_resolution(_wiring_operation(cur, op, project_id, snap_id, target, int(depth), area=area), area)
+                return _drop_inactive_rows(
+                    apply_area_resolution(_wiring_operation(cur, op, project_id, snap_id, target, int(depth), area=area), area), keep_inactive)
             if op == "communities":
                 cur.execute(
                     """
@@ -590,7 +712,7 @@ def graph(
                     """,
                     (project_id, snap_id, f"%{_like(target)}%"),
                 )
-                return {"community": target, "members": list(cur.fetchall())}
+                return _drop_inactive_rows({"community": target, "members": list(cur.fetchall())}, keep_inactive)
 
             # Resolve target node(s)
             cur.execute(
@@ -622,7 +744,7 @@ def graph(
                     """,
                     (project_id, snap_id, node_ids),
                 )
-                return {"operation": op, "matched_nodes": matched_nodes, "callers": list(cur.fetchall())}
+                return _drop_inactive_rows({"operation": op, "matched_nodes": matched_nodes, "callers": list(cur.fetchall())}, keep_inactive)
 
             if op == "callees":
                 cur.execute(
@@ -637,7 +759,7 @@ def graph(
                     """,
                     (project_id, snap_id, node_ids),
                 )
-                return {"operation": op, "matched_nodes": matched_nodes, "callees": list(cur.fetchall())}
+                return _drop_inactive_rows({"operation": op, "matched_nodes": matched_nodes, "callees": list(cur.fetchall())}, keep_inactive)
 
             if op == "affected":
                 hops = max(1, min(int(depth), 4))
@@ -663,12 +785,12 @@ def graph(
                     """,
                     (node_ids, project_id, snap_id, hops, project_id, snap_id),
                 )
-                return {"operation": op, "matched_nodes": matched_nodes, "affected": list(cur.fetchall())}
+                return _drop_inactive_rows({"operation": op, "matched_nodes": matched_nodes, "affected": list(cur.fetchall())}, keep_inactive)
 
             return {
                 "error": (
                     f"Unknown graph operation '{operation}'. Use callers|callees|affected|community_members|communities"
-                    f"|{'|'.join(WIRING_OPERATIONS)}."
+                    f"|{'|'.join(WIRING_OPERATIONS)}|{'|'.join(LIST_OPERATIONS)}."
                 )
             }
 
@@ -686,10 +808,21 @@ def query_facts(
 
     Args:
         project_id: Project slug.
-        query_type: One of 'summary', 'sources', 'requirements', 'outline', 'endpoints', 'tech_stack', 'frameworks', 'conformance' (findings against approved framework rules), 'files', 'modules', 'custom_modules', 'plugins', 'packages'.
+        query_type: One of 'summary', 'sources', 'requirements', 'outline', 'endpoints', 'tech_stack', 'frameworks', 'conformance' (findings against approved framework rules), 'lint' (deterministic Magento defects:
+            duplicate cron names, cron jobs with no default schedule, module-name case mismatches, plugin-name collisions with
+            vendor plugins, no-op plugins, duplicated modules), 'files', 'modules', 'custom_modules', 'plugins', 'packages'.
             HOW MANY MODULES / PLUGINS / PACKAGES: use 'custom_modules' (code in app/code and app/design, with a per-vendor count),
             'plugins' (paid and free third-party composer plugins) or 'packages' (every composer package, with counts per tier).
             'modules' is NOT that: it lists graph clusters (communities of the code graph), which include framework and system groups.
+            EXACT MAGENTO WIRING LISTS (use these for "how many" / "list all" / "which are disabled"; never count passages by hand):
+            'observers' (events.xml <observer>), 'events' (distinct event names), 'di_plugins' (di.xml <plugin> declarations; NOT the
+            composer 'plugins' above), 'preferences', 'cron_jobs', 'routes', 'webapi_routes', 'module_state' (the installed modules = every
+            module app/etc/config.php lists, each with its state and config.php line, tier `not_indexed` when its vendor code is
+            not in the KB; names seen in code but not installed are apart under `not_installed`, never list those as installed.
+            Filter `vendor:Amasty` for one vendor. NOT the graph-cluster 'modules'),
+            'disabled_modules' (modules set to 0 in app/etc/config.php, each with its config.php line). The result carries an exact
+            `count`, `by_tier` (custom_module = project code vs vendor code), `by_module`, `items` with citations and the
+            `disabled_modules` that were left out. filter_value accepts `tier:custom_module`, `module:Vendor_Module`, `scope:frontend`.
         filter_value: Optional substring filter (e.g., requirement ID 'REQ-001', category, or file path filter).
         as_of_snapshot: 0 (default) answers from the active snapshot. A snapshot id answers from that archived snapshot
             ("what did the endpoints look like then?"); supported for summary, endpoints, tech_stack, frameworks, conformance,
@@ -757,6 +890,8 @@ def query_facts(
                 }
                 if manifest and isinstance(manifest["object_value"], dict):
                     out["composer_packages_by_tier"] = (manifest["object_value"].get("counts") or {})
+                if proj.get("active_embed_model"):
+                    out["embeddings"] = _embedding_status(cur, project_id, snap_id, proj["active_embed_model"], unit_cnt)
                 return out
 
             if qt in {"custom_modules", "plugins", "packages"}:
@@ -862,14 +997,15 @@ def query_facts(
                 )
                 return {"outline": list(cur.fetchall())}
 
-            if qt in {"endpoints", "tech_stack", "frameworks", "conformance"}:
-                ft = {"endpoints": "endpoint", "tech_stack": "tech_stack", "frameworks": "framework", "conformance": "conformance_finding"}[qt]
+            if qt in {"endpoints", "tech_stack", "frameworks", "conformance", "lint"}:
+                fts = {"endpoints": ["endpoint"], "tech_stack": ["tech_stack"], "frameworks": ["framework"],
+                       "conformance": ["conformance_finding"], "lint": ["lint_finding"]}[qt]
                 where = """
                     FROM facts
-                    WHERE project_id = %s AND snapshot_id = %s AND valid_until IS NULL AND fact_type = %s
-                      AND (%s = '' OR subject_key ILIKE %s)
+                    WHERE project_id = %s AND snapshot_id = %s AND valid_until IS NULL AND fact_type = ANY(%s)
+                      AND (%s = '' OR subject_key ILIKE %s OR predicate ILIKE %s OR evidence_span ILIKE %s)
                 """
-                params = (project_id, snap_id, ft, flt, f"%{flt}%")
+                params = (project_id, snap_id, fts, flt, f"%{flt}%", flt, f"%{flt}%")
                 total = _count(cur, "SELECT COUNT(*) AS cnt " + where, params)
                 cur.execute(
                     "SELECT subject_key, predicate, object_value, evidence_span, confidence_tag "
@@ -883,7 +1019,26 @@ def query_facts(
                     for r in rows:
                         # evidence_span is a parser-written `path:line@commit` pointer
                         ledger.add_citation_string(r.get("evidence_span"), origin="facts")
-                return {"count": total, "returned": len(rows), "truncated": total > len(rows), qt: rows}
+                out_f: Dict[str, Any] = {"count": total, "returned": len(rows), "truncated": total > len(rows), qt: rows}
+                if qt == "conformance":
+                    cur.execute("SELECT COUNT(*) AS cnt FROM facts WHERE project_id = %s AND snapshot_id = %s AND valid_until IS NULL AND fact_type = 'lint_finding'",
+                                (project_id, snap_id))
+                    n_lint = int(cur.fetchone()["cnt"])
+                    if n_lint:
+                        out_f["wiring_lint"] = f"{n_lint} deterministic wiring defects are listed separately: query_facts(project_id, 'lint')."
+                if qt == "lint":
+                    by_rule: Dict[str, int] = {}
+                    cur.execute("SELECT subject_key, COUNT(*) AS n " + where + " GROUP BY subject_key ORDER BY n DESC", params)
+                    for r in cur.fetchall():
+                        by_rule[r["subject_key"]] = int(r["n"])
+                    out_f["by_rule"] = by_rule
+                    out_f["how_to_read"] = (
+                        "lint.* rows are deterministic checks of the repository (src/ingestion/magento_lint.py): duplicate cron names, jobs "
+                        "with no default schedule, module-name case mismatches, plugins that replace a vendor plugin by name, no-op plugins. "
+                        "`predicate` is the severity. Report them as defects with their citation; filter_value takes a rule id, a "
+                        "severity (error / warning / info) or a path."
+                    )
+                return out_f
 
             if qt == "files":
                 where = """
@@ -900,7 +1055,11 @@ def query_facts(
                     params,
                 )
                 rows = list(cur.fetchall())
-                return {"count": total, "returned": len(rows), "truncated": total > len(rows), "files": rows}
+                out_files: Dict[str, Any] = {"count": total, "returned": len(rows), "truncated": total > len(rows), "files": rows,
+                                             "definition": "Indexed files (kg_nodes 'file'). Composer manifests and binary/asset files are not indexed."}
+                if "/" in flt:  # a folder or module path: compare with the repository tree at the snapshot's commit
+                    out_files.update(_repo_file_coverage(cur, project_id, snap_id, flt, {r["source_path"] for r in rows}, total))
+                return out_files
 
             if qt == "modules":
                 cur.execute(
@@ -918,10 +1077,14 @@ def query_facts(
                 rows = list(cur.fetchall())
                 return {"count": len(rows), "modules": rows}
 
+            if qt in WIRING_LIST_KINDS:
+                return wiring_list(cur, project_id, snap_id, qt, flt)
+
             return {
                 "error": (
                     f"Unknown query_type '{query_type}'. "
-                    "Use: summary | sources | requirements | outline | endpoints | tech_stack | frameworks | conformance | files | modules | custom_modules | plugins | packages. "
+                    "Use: summary | sources | requirements | outline | endpoints | tech_stack | frameworks | conformance | lint | files | modules | custom_modules | plugins | packages | "
+                    + " | ".join(WIRING_LIST_KINDS) + ". "
                     "For any other exact count or list, call ask_data(project_id, question)."
                 )
             }

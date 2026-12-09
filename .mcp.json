@@ -2,8 +2,8 @@
   "mcpServers": {
     "qa-agentic-knowledge": {
       "type": "stdio",
-      "command": "cmd",
-      "args": ["/c", ".venv\\Scripts\\python.exe", "-m", "mcp_servers.knowledge_mcp.server"],
+      "command": "node",
+      "args": ["mcp_servers/launch_knowledge_mcp.mjs"],
       "env": {
         "PYTHONUTF8": "1"
       }

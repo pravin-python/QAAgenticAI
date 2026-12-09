@@ -37,9 +37,11 @@ from src.retrieval.grounding import (
     ABSTAINED,
     GROUNDED,
     NEEDS_RETRY,
+    WITHHELD_TEXT,
     abstention_answer,
     build_retry_prompt,
     decide_grounding,
+    is_abstention,
 )
 
 
@@ -406,7 +408,9 @@ def test_agent_abstains_when_citations_stay_invalid(monkeypatch):
         ],
     )
     assert res["grounded"] is False and res["verdict"] == "rejected"
-    assert res["answer"].startswith(ABSTAIN_TEXT) and "ghost.py" in res["answer"]
+    # evidence was retrieved (the search returned spans), so the message names the real cause instead of "No evidence found"
+    assert res["answer"].startswith(WITHHELD_TEXT) and "ghost.py" in res["answer"] and "not retrieved" in res["answer"]
+    assert is_abstention(res["answer"])
     assert res["rejected_draft"].startswith("Definitely")
 
 
@@ -536,3 +540,10 @@ def test_crag_empty_first_pass_with_real_reranker_triggers_hyde_second_pass(monk
     assert out["crag"]["status"] == "recovered" and out["crag"]["passes"] == 2
     assert len(out["results"]) == 1 and out["results"][0]["citation"] == "src/refund.py:10-40@abc1234567"
     assert ledger.covers_code("src/refund.py", 10, 40, "abc1234567")
+
+
+def test_backticked_citation_with_commit_is_a_citation_but_plain_code_span_is_not():
+    from src.retrieval.evidence import extract_citations
+
+    text = "Disabled at `app/etc/config.php:368-368@b429e727de`, see also `config.php:63` and `foo.php:12-20`."
+    assert [c.raw for c in extract_citations(text)] == ["app/etc/config.php:368-368@b429e727de"]

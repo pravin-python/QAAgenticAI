@@ -28,11 +28,17 @@ def test_mcp_server_exposes_only_read_tools():
 def test_project_mcp_and_plugin_config_point_at_real_files():
     mcp = json.loads((ROOT / ".mcp.json").read_text(encoding="utf-8"))
     entry = mcp["mcpServers"]["qa-agentic-knowledge"]
-    assert entry["args"][-2:] == ["-m", "mcp_servers.knowledge_mcp.server"] and entry["command"] == "cmd"
-    plugin = json.loads((ROOT / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
-    assert (ROOT / plugin["skills"]).is_dir() and (ROOT / plugin["mcpServers"]).is_file()
+    # one config for Linux, macOS and Windows: node runs a launcher that picks the venv interpreter for the platform
+    assert entry["command"] == "node" and entry["args"] == ["mcp_servers/launch_knowledge_mcp.mjs"]
+    launcher = (ROOT / entry["args"][0]).read_text(encoding="utf-8")
+    assert "mcp_servers.knowledge_mcp.server" in launcher and "Scripts" in launcher and "bin" in launcher
     assert (ROOT / "src/skill/deep-research/SKILL.md").is_file()  # the skill the Framework Knowledge Agent loads
-    assert (ROOT / ".claude/skills/qa-kb-framework/SKILL.md").is_file()
+    plugin_file = ROOT / ".claude-plugin/plugin.json"
+    if plugin_file.is_file():  # not tracked in git: present only where the plugin was set up
+        plugin = json.loads(plugin_file.read_text(encoding="utf-8"))
+        assert (ROOT / plugin["skills"]).is_dir() and (ROOT / plugin["mcpServers"]).is_file()
+    if (ROOT / ".claude/skills").is_dir():  # not tracked in git either
+        assert (ROOT / ".claude/skills/qa-kb-framework/SKILL.md").is_file()
 
 
 def _make_pack(kb_env):

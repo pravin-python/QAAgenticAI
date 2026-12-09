@@ -64,6 +64,15 @@ class EvidenceLedger:
     searches: List[str] = field(default_factory=list)
     # One entry per retrieval pass: query, reranker top-3 relevance, CRAG status (see hybrid_search.crag_search)
     retrieval_events: List[Dict[str, Any]] = field(default_factory=list)
+    # Every integer an exact tool (query_facts, ask_data, graph, customizations) returned: the number check in
+    # src/retrieval/answer_checks.py accepts a count in an answer only if it is in here.
+    tool_numbers: set = field(default_factory=set)
+    # Agents whose tool budget ran out during this question (qa_agent/team/budget.py): their part of the answer may be partial.
+    budget_exhausted: List[str] = field(default_factory=list)
+
+    def note_budget_exhausted(self, agent: str) -> None:
+        if agent and agent not in self.budget_exhausted:
+            self.budget_exhausted.append(agent)
 
     def add_code(
         self,
@@ -109,6 +118,11 @@ class EvidenceLedger:
         q = (query or "").strip()
         if q and q not in self.searches:
             self.searches.append(q)
+
+    def note_tool_numbers(self, result: Any) -> None:
+        from src.retrieval.answer_checks import numbers_in
+
+        self.tool_numbers |= numbers_in(result)
 
     def note_retrieval(self, event: Dict[str, Any]) -> None:
         self.retrieval_events.append(dict(event))
@@ -181,6 +195,10 @@ def clear_ledger() -> None:
 # with key=None, and are accepted only when exactly one document was retrieved.
 # ----------------------------------------------------------------------
 _BRACKET_RE = re.compile(r"\[([^\[\]\n]{3,200})\]")
+# The model sometimes writes a tool's citation string in backticks instead of brackets (`app/etc/config.php:63-63@b429e727de`), which
+# threw away correct, fully sourced answers ("no_citations"). A backticked span counts only with the @commit suffix, so ordinary
+# code spans like `config.php:63` are not read as citations; it is verified against the ledger exactly like a bracketed one.
+_BACKTICK_RE = re.compile(r"`([^`\n]{3,200})`")
 _CODE_RE = re.compile(
     r"^([A-Za-z0-9_./\\\-]+):(\d+)(?:\s*[-–]\s*(\d+))?(?:@([0-9a-fA-F]{6,40}))?$"
 )
@@ -241,6 +259,11 @@ def extract_citations(answer_text: str) -> List[ParsedCitation]:
             if parsed and parsed.raw not in seen:
                 seen.add(parsed.raw)
                 found.append(parsed)
+    for m in _BACKTICK_RE.finditer(answer_text or ""):
+        parsed = parse_citation(m.group(1))
+        if parsed and parsed.kind == "code" and parsed.commit and parsed.raw not in seen:
+            seen.add(parsed.raw)
+            found.append(parsed)
     return found
 
 

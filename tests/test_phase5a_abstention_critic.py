@@ -319,5 +319,6 @@ def test_strict_support_path_in_the_agent_turns_an_unsupported_answer_into_an_ab
     )
     monkeypatch.setattr(agent_mod, "get_settings", lambda: fake)
     res = asyncio.run(agent_mod.ask_agent_async("When are refunds processed?", project_id="p"))
-    assert res["answer"].startswith(ABSTAIN_TEXT) and res["grounded"] is False
+    assert is_abstention(res["answer"]) and res["grounded"] is False
+    assert "do not support" in res["answer"] or res["answer"].startswith(ABSTAIN_TEXT)  # names the cause when evidence was retrieved
     assert res["verdict_reason"] == "unsupported_claims"  # the lock held although STRICT_GROUNDING=false: production profile

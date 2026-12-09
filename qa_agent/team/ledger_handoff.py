@@ -156,6 +156,32 @@ def sanitize_state_value(state_key: str, raw: Any, ledger: Optional[EvidenceLedg
     return render_specialist(SPECIALIST_KEYS.get(state_key, state_key), parse_specialist_output(raw, ledger))
 
 
+_FALLBACK_MEMORY_HEADER = "[Working memory for this project:"
+_CURRENT_QUESTION = "Current question:"
+
+
+def question_from_prompt(text: str) -> str:
+    """The user's own question, without what the runner put in front of it.
+
+    The prompt can start with the working-memory index (src/ingestion/agent_memory.memory_context, up to MEMORY_INJECT_MAX_CHARS)
+    and, on the first chat turn after a restart, with restored Q/A text ending in "Current question: ...". `_clean_claim` keeps only
+    400 characters, so without this the question itself would be cut off and the synthesizer (no chat history) would never see it.
+    """
+    text = text or ""
+    if _CURRENT_QUESTION in text:
+        text = text.rsplit(_CURRENT_QUESTION, 1)[1]
+    try:
+        from src.ingestion.agent_memory import MEMORY_CONTEXT_HEADER as header
+    except Exception:  # memory module missing or renamed: fall back to the stable start of the header
+        header = _FALLBACK_MEMORY_HEADER
+    start = text.find(header if header in text else _FALLBACK_MEMORY_HEADER)
+    if start != -1:
+        end = text.find("</source_data>", start)
+        if end != -1:
+            text = text[:start] + text[end + len("</source_data>"):]
+    return text.strip()
+
+
 def make_handoff_callback(state_key: str):
     """`after_agent_callback` for one specialist: replaces its free-text brief in the session state by the verified Evidence
     Ledger JSON, so the synthesizer can only ever read the structured form. Also records the user's question once (the
@@ -170,7 +196,7 @@ def make_handoff_callback(state_key: str):
         if not state.get("user_question") or (inv_id and state.get("_user_question_inv") != inv_id):
             content = getattr(callback_context, "user_content", None)
             text = "".join(p.text for p in (content.parts if content and content.parts else []) if getattr(p, "text", None))
-            state["user_question"] = _clean_claim(text) or "(see the evidence ledger)"
+            state["user_question"] = _clean_claim(question_from_prompt(text)) or "(see the evidence ledger)"
             if inv_id:
                 state["_user_question_inv"] = inv_id
         return None

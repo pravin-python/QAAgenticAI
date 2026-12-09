@@ -59,6 +59,7 @@ class WiringContext:
         # extra repo-relative files (selected vendor plugin files) that the directory walk skips
         self.annotations: Dict[str, Dict[str, Any]] = {}
         self.extra_files: List[str] = []
+        self.inactive_files: List[str] = []  # leftover copies skipped by scan_files
         self._build_hierarchy()
 
     # -- discovery ------------------------------------------------------
@@ -80,6 +81,17 @@ class WiringContext:
             if rel not in have and (self.repo_dir / rel).is_file():
                 found.append(rel)
                 have.add(rel)
+        # Leftover copies (dot-prefixed folders, old/, *_backup*, view---/ under app/code or app/design) are never loaded by Magento.
+        # Reading them put a second copy of a module's events, plugins and routes in the graph, and could even replace the live
+        # module's root (the last module.xml read won). They stay searchable as text, flagged `inactive_path`, never as wiring.
+        from src.retrieval.path_state import is_inactive_path
+
+        self.inactive_files = [f for f in found if is_inactive_path(f)]
+        if self.inactive_files:
+            skipped = set(self.inactive_files)
+            found = [f for f in found if f not in skipped]
+            self.note("inactive_leftover_skipped", None, None,
+                      f"{len(skipped)} files under dot / old / backup folders were left out of the wiring graph (Magento never loads them)")
         self.files = found
 
     def _scan_vendor_and_acceptance_mftf(self, have: Set[str]) -> List[str]:

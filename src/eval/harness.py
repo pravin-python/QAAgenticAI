@@ -319,11 +319,11 @@ def score_unanswerable_gate(items: List[EvalItem], draft_fn: Callable[[str], str
     Offline check of the abstention path: for every UNANSWERABLE item the retrieval returns nothing (empty ledger) and the
     stand-in model answers anyway. Expected: every one ends as the 'No evidence found' abstention.
     """
-    from src.retrieval.grounding import ABSTAIN_TEXT
+    from src.retrieval.grounding import is_abstention
 
     unanswerable = [it for it in items if not it.answerable]
     by_question = {it.question: simulate_gate(draft_fn(it.question), ["search"]) for it in unanswerable}
-    abstained = [it.id for it in unanswerable if by_question[it.question]["answer"].startswith(ABSTAIN_TEXT) and not by_question[it.question]["grounded"]]
+    abstained = [it.id for it in unanswerable if is_abstention(by_question[it.question]["answer"]) and not by_question[it.question]["grounded"]]
     report = score_agent(unanswerable, lambda q: by_question[q])
     return {
         "unanswerable": len(unanswerable),

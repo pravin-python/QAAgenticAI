@@ -5,10 +5,13 @@ from typing import Optional
 from google.adk.agents import LlmAgent
 from src.mcp_config import with_mcp
 
+from qa_agent.team.budget import ToolBudget, specialist_budget, synthesizer_budget
 from qa_agent.team.ledger_handoff import SPECIALIST_OUTPUT_CONTRACT, make_handoff_callback
 from src.providers.registry import get_provider_registry
 from src.providers.temperature import factual_generate_config
 from src.retrieval.sandbox import SOURCE_DATA_RULE
+from src.retrieval.customizations import customizations
+from src.retrieval.data_query import ask_data
 from src.retrieval.tools import graph, list_projects, query_facts, read_source, search
 from src.skill_loader import load_skill
 
@@ -50,7 +53,8 @@ def build_ba_agent(
         ),
     )
     instruction = skill + "\n" + SOURCE_DATA_RULE + SPECIALIST_OUTPUT_CONTRACT + "\n" + _project_context_suffix(project_id)
-    tools, instruction = with_mcp("ba_specialist_agent", [list_projects, search, read_source, query_facts], instruction)
+    tools, instruction = with_mcp("ba_specialist_agent", [list_projects, search, read_source, query_facts, ask_data], instruction)
+    _b = ToolBudget(specialist_budget())
     return LlmAgent(
         name="ba_specialist_agent",
         model=adk_model,
@@ -61,6 +65,8 @@ def build_ba_agent(
         instruction=instruction,
         tools=tools,
         output_key="ba_findings",
+        before_tool_callback=_b.before_tool,
+        before_model_callback=_b.before_model,
         generate_content_config=factual_generate_config(),
         after_agent_callback=make_handoff_callback("ba_findings"),  # brief -> verified Evidence Ledger JSON
     )
@@ -83,7 +89,8 @@ def build_tech_lead_agent(
         ),
     )
     instruction = skill + "\n" + SOURCE_DATA_RULE + SPECIALIST_OUTPUT_CONTRACT + "\n" + _project_context_suffix(project_id)
-    tools, instruction = with_mcp("tech_lead_specialist_agent", [list_projects, search, read_source, graph, query_facts], instruction)
+    tools, instruction = with_mcp("tech_lead_specialist_agent", [list_projects, search, read_source, graph, query_facts, ask_data, customizations], instruction)
+    _b = ToolBudget(specialist_budget())
     return LlmAgent(
         name="tech_lead_specialist_agent",
         model=adk_model,
@@ -94,6 +101,8 @@ def build_tech_lead_agent(
         instruction=instruction,
         tools=tools,
         output_key="tech_lead_findings",
+        before_tool_callback=_b.before_tool,
+        before_model_callback=_b.before_model,
         generate_content_config=factual_generate_config(),
         after_agent_callback=make_handoff_callback("tech_lead_findings"),
     )
@@ -116,7 +125,8 @@ def build_qa_troubleshooter_agent(
         ),
     )
     instruction = skill + "\n" + SOURCE_DATA_RULE + SPECIALIST_OUTPUT_CONTRACT + "\n" + _project_context_suffix(project_id)
-    tools, instruction = with_mcp("qa_troubleshooter_agent", [list_projects, search, read_source, graph], instruction)
+    tools, instruction = with_mcp("qa_troubleshooter_agent", [list_projects, search, read_source, graph, query_facts, ask_data], instruction)
+    _b = ToolBudget(specialist_budget())
     return LlmAgent(
         name="qa_troubleshooter_agent",
         model=adk_model,
@@ -127,6 +137,8 @@ def build_qa_troubleshooter_agent(
         instruction=instruction,
         tools=tools,
         output_key="qa_findings",
+        before_tool_callback=_b.before_tool,
+        before_model_callback=_b.before_model,
         generate_content_config=factual_generate_config(),
         after_agent_callback=make_handoff_callback("qa_findings"),
     )
@@ -165,6 +177,7 @@ def build_synthesizer_agent(
         "{qa_findings?}\n"
         + _project_context_suffix(project_id)
     )
+    _sb = ToolBudget(synthesizer_budget())
     return LlmAgent(
         name="solutions_architect_synthesizer",
         model=adk_model,
@@ -173,7 +186,9 @@ def build_synthesizer_agent(
             "into a single citation-verified response or technical plan."
         ),
         instruction=instruction,
-        tools=[read_source, query_facts],
+        tools=[read_source, query_facts, ask_data],
+        before_tool_callback=_sb.before_tool,
+        before_model_callback=_sb.before_model,
         include_contents="none",  # strict isolation: the synthesizer reads the instruction, not the conversation
         generate_content_config=factual_generate_config(),
     )

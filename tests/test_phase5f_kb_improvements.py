@@ -342,7 +342,7 @@ def test_fast_model_resolution_and_hinglish_rewrite(kb_env, monkeypatch: pytest.
     reg = ProviderRegistry(settings=kb_env)
     prov, fast_mod = reg.resolve_llm_model(provider_name="nvidia", fast=True)
     assert prov == "nvidia"
-    assert fast_mod == "meta/llama-3.1-8b-instruct"
+    assert fast_mod == "nvidia/nemotron-3.5-bolt-e4b"
 
     prov_g, fast_g = reg.resolve_llm_model(provider_name="gemini", fast=True)
     assert prov_g == "gemini"
