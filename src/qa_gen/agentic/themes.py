@@ -45,6 +45,37 @@ def configured_theme(project_id: str) -> Optional[str]:
     return theme or None
 
 
+def _host(url: str) -> str:
+    from urllib.parse import urlsplit
+
+    u = (url or "").strip()
+    if u and "://" not in u:
+        u = "https://" + u
+    try:
+        host = (urlsplit(u).hostname or "").lower()
+    except ValueError:
+        return ""
+    return host[4:] if host.startswith("www.") else host
+
+
+def project_for_url(url: str) -> Optional[str]:
+    """The project whose `projects.<id>.sites` in testgen.yaml lists the URL's host (`www.` ignored); None when no project
+    or more than one does."""
+    path = config_path()
+    host = _host(url)
+    if not host or not path.is_file():
+        return None
+    try:
+        import yaml
+
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except Exception:
+        return None
+    hits = [pid for pid, conf in (data.get("projects") or {}).items()
+            if any(_host(s) == host for s in ((conf or {}).get("sites") or []))]
+    return hits[0] if len(hits) == 1 else None
+
+
 # ----------------------------------------------------------------------------------------------------------------------
 # themes in the repository
 # ----------------------------------------------------------------------------------------------------------------------
@@ -109,8 +140,23 @@ def candidate_themes(repo: Any, configured: Optional[str]) -> List[str]:
 # ----------------------------------------------------------------------------------------------------------------------
 # template identity and fallback
 # ----------------------------------------------------------------------------------------------------------------------
+KO_PREFIX = "web/template/"
+_KO_REF = re.compile(r"^([A-Z][A-Za-z0-9]*_[A-Z][A-Za-z0-9]*)/([\w./-]+?)(?:\.html)?$")
+
+
+def ko_template_id(ref: str) -> Optional[Tuple[str, str]]:
+    """A Knockout template reference as JS components and jsLayout write it (`Vendor_Module/path/name`) ->
+    (Module, 'web/template/path/name.html'), the id `template_id` gives the file; None for anything else."""
+    m = _KO_REF.match((ref or "").strip())
+    if not m or m.group(2).startswith(("js/", "web/")):
+        return None
+    return m.group(1), f"{KO_PREFIX}{m.group(2)}.html"
+
+
 def template_id(path: str, repo: Any) -> Optional[Tuple[str, str]]:
-    """(Module_Name, path inside templates/) for a storefront template file in a theme or a module; else None."""
+    """(Module_Name, path inside templates/) for a storefront template file in a theme or a module; else None.
+    A Knockout template (`<Module>/web/template/x.html` in a theme, `view/<area>/web/template/x.html` in a module) gets
+    (Module_Name, 'web/template/x.html'), so theme overrides of KO templates are found the same way."""
     from src.qa_gen.agentic.context_checks import _module_dirs, repo_key
 
     p = path.replace("\\", "/").lstrip("/")
@@ -120,6 +166,8 @@ def template_id(path: str, repo: Any) -> Optional[Tuple[str, str]]:
             parts = p[len(prefix):].split("/")
             if len(parts) >= 3 and _MODULE_NAME.match(parts[0]) and parts[1] == "templates":
                 return parts[0], "/".join(parts[2:])
+            if len(parts) >= 4 and _MODULE_NAME.match(parts[0]) and parts[1:3] == ["web", "template"] and p.endswith(".html"):
+                return parts[0], KO_PREFIX + "/".join(parts[3:])
             return None
     if repo.repo_dir is None:
         return None
@@ -128,7 +176,15 @@ def template_id(path: str, repo: Any) -> Optional[Tuple[str, str]]:
             prefix = f"{d}/view/{area}/templates/"
             if p.startswith(prefix):
                 return name, p[len(prefix):]
+            ko = f"{d}/view/{area}/{KO_PREFIX}"
+            if p.startswith(ko) and p.endswith(".html"):
+                return name, KO_PREFIX + p[len(ko):]
     return None
+
+
+def _in_theme(rel: str) -> str:
+    """Where a template id's file sits inside `<theme>/<Module>/` and inside `<module>/view/<area>/`."""
+    return rel if rel.startswith(KO_PREFIX) else f"templates/{rel}"
 
 
 def rendered_file(tid: Tuple[str, str], theme: str, repo: Any) -> Optional[str]:
@@ -137,12 +193,13 @@ def rendered_file(tid: Tuple[str, str], theme: str, repo: Any) -> Optional[str]:
 
     module, rel = tid
     known = themes(repo)
+    inner = _in_theme(rel)
     for t in chain(theme, repo):
-        f = f"{known[t]['dir']}/{module}/templates/{rel}"
+        f = f"{known[t]['dir']}/{module}/{inner}"
         if repo.exists(f):
             return f
     d = _module_dirs(repo_key(repo)).get(module)
     for area in ("frontend", "base"):
-        if d and repo.exists(f"{d}/view/{area}/templates/{rel}"):
-            return f"{d}/view/{area}/templates/{rel}"
+        if d and repo.exists(f"{d}/view/{area}/{inner}"):
+            return f"{d}/view/{area}/{inner}"
     return None

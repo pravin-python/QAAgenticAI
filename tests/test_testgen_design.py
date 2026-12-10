@@ -1,0 +1,552 @@
+"""Offline tests of test-generation stages 3-4 (Designer + Judge): the deterministic gates, the judge's reply checks and
+final statuses, the designer's revision loop and the stage runner. No database, no network, no model, no git commits."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+
+from src.qa_gen.agentic import designer as dz
+from src.qa_gen.agentic import judge as jz
+from src.qa_gen.agentic.context_checks import RepoAtCommit
+from src.qa_gen.agentic.design_checks import (issues_for_revision, literal_fragments, load_test_data, set_from_output,
+                                              validate_cases)
+from src.qa_gen.agentic.design_stage import render_csv, render_md, run_design, seed_ledger
+from src.qa_gen.agentic.models import (ContextBrief, DesignerOutput, JudgeOutput, Requirement, UiMap, UiPage, UiTarget)
+from src.retrieval.evidence import EvidenceLedger
+
+C = "abc1234567"
+T = "app/design/frontend/V/child/Acme_Brand/templates/list.phtml"
+CFG = "app/code/Acme/Brand/etc/config.xml"
+ROUTES = "app/code/Acme/Brand/etc/frontend/routes.xml"
+
+LIST_T = """<form id="brand_form" action="" method="get">
+    <input id="brand_q" type="text" name="keyword" placeholder="<?php echo __('Search brand here...'); ?>"/>
+    <button type="submit" title="Search" class="action search"><span><?php echo __('Search'); ?></span></button>
+</form>
+<?php if ($collection->count()): ?>
+    <ul class="brand-list">
+        <li class="item"><a class="name" href="<?= $b->getUrl() ?>"><?= $b->getName() ?></a>
+            <?php if ($this->getConfig('list/show_count')) { ?><div class="count">n</div><?php } ?>
+            <?php if ($this->getConfig('list/show_logo')) { ?><img class="logo" src="x"/><?php } ?>
+        </li>
+    </ul>
+<?php else: ?>
+    <div class="message warning">
+        <div><?php echo __('Have no brands.') ?></div>
+    </div>
+<?php endif; ?>
+"""
+CFG_T = """<?xml version="1.0"?>
+<config>
+    <default>
+        <brand>
+            <list>
+                <show_count>1</show_count>
+            </list>
+        </brand>
+    </default>
+</config>
+"""
+TASK = "Check the brands page: the brand search box filters brands by name and a search with no match shows the empty message."
+
+
+def _w(root: Path, rel: str, text: str) -> None:
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8")
+
+
+@pytest.fixture()
+def repo(tmp_path: Path) -> RepoAtCommit:
+    from src.qa_gen.agentic import explore_checks as ec
+    from src.qa_gen.agentic import themes as th
+    from src.qa_gen.agentic.context_checks import _module_dirs
+
+    _w(tmp_path, "app/code/Acme/Brand/registration.php",
+       "<?php\nComponentRegistrar::register(ComponentRegistrar::MODULE, 'Acme_Brand', __DIR__);\n")
+    _w(tmp_path, "app/etc/config.php", "<?php\nreturn ['modules' => [\n'Acme_Brand' => 1,\n]];\n")
+    _w(tmp_path, "app/design/frontend/V/child/theme.xml", "<theme><title>c</title></theme>\n")
+    _w(tmp_path, T, LIST_T)
+    _w(tmp_path, CFG, CFG_T)
+    th._themes.cache_clear()
+    _module_dirs.cache_clear()
+    ec._config_defaults.cache_clear()
+    return RepoAtCommit(tmp_path, C, worktree_is_commit=True)
+
+
+def _brief() -> ContextBrief:
+    reqs = [
+        Requirement(id="R1", text="The brand search box filters brands by name.", task_quote="the brand search box filters brands by name",
+                    pages=["/brands"], code=[f"{T}:1-3@{C}"]),
+        Requirement(id="R2", text="A search with no match shows the empty message.", task_quote="a search with no match shows the empty message",
+                    pages=["/brands"], code=[f"{T}:12-14@{C}"]),
+    ]
+    return ContextBrief(run_id="r", project="p", mode="task", task=TASK, url="https://shop.test/brands",
+                        kb={"theme": "V/child", "commit": C, "snapshot": 1}, stage={}, requirements=reqs, candidate_urls=["/brands"])
+
+
+def _map() -> UiMap:
+    targets = [
+        UiTarget(id="T1", requirement_ids=["R1"], page="/brands", kind="field", locator="page.locator('#brand_q')",
+                 locator_basis="kb_selector", code=[f"{T}:2-2@{C}"]),
+        UiTarget(id="T2", requirement_ids=["R1"], page="/brands", kind="button", locator="page.locator('#brand_form').getByRole('button', { name: 'Search' })",
+                 alternatives=["page.locator('button.action.search')"], locator_basis="semantic", code=[f"{T}:3-3@{C}"]),
+        UiTarget(id="T3", requirement_ids=["R2"], page="/brands", kind="message", locator="page.locator('div.message.warning')",
+                 locator_basis="css", code=[f"{T}:13-13@{C}"]),
+        UiTarget(id="T4", requirement_ids=["R1"], page="/brands", kind="element", locator="page.locator('ul.brand-list div.count')",
+                 locator_basis="css", code=[f"{T}:8-8@{C}"]),
+        UiTarget(id="T5", requirement_ids=["R1"], page="/brands", kind="element", locator="page.locator('img.logo')",
+                 locator_basis="css", code=[f"{T}:9-9@{C}"]),
+        UiTarget(id="T6", requirement_ids=["R1"], page="/brand/result", kind="list", locator="page.locator('ul.brand-list')",
+                 locator_basis="css", code=[f"{T}:6-6@{C}"]),
+    ]
+    return UiMap(run_id="r", project="p", kb={"commit": C}, stage={}, targets=targets,
+                 pages=[UiPage(path="/brands", how_to_reach=["open /brands"]), UiPage(path="/brand/result")],
+                 validation={
+                     "config_dependent": [{"target": "T4", "conditions": ["if $this->getConfig('list/show_count')"]},
+                                          {"target": "T5", "conditions": ["if $this->getConfig('list/show_logo')"]}],
+                     "pages_behind_a_setting": [{"page": "/brand/result", "conditions": ["if getStoreConfig('brand/result/on')"],
+                                                 "defaults": [{"setting": "brand/result/on", "default": None}],
+                                                 "default_takes_this_branch": False}],
+                 })
+
+
+def _ledger(brief: ContextBrief, m: UiMap) -> EvidenceLedger:
+    led = EvidenceLedger()
+    seed_ledger(led, brief, m)
+    return led
+
+
+def _case(cid="C1", reqs=("R2",), steps=None, assertions=None, **kw):
+    return {"id": cid, "title": f"case {cid}", "type": kw.pop("type", "negative"), "requirement_ids": list(reqs),
+            "steps": steps if steps is not None else [{"action": "goto", "url": "/brands"},
+                                                       {"action": "fill", "target": "T1", "data": "zzqxwv"},
+                                                       {"action": "click", "target": "T2"}],
+            "assertions": assertions if assertions is not None else [
+                {"kind": "text_contains", "target": "T3", "expected": "Have no brands.", "source": "kb", "ref": f"{T}:14-14@{C}"}],
+            **kw}
+
+
+def _gate(repo, cases, not_covered=(), test_data=None, ledger=None):
+    brief, m = _brief(), _map()
+    out = DesignerOutput.model_validate({"cases": cases, "not_covered": list(not_covered)})
+    cs = set_from_output(out, brief, m, {}, test_data)
+    return validate_cases(cs, brief, m, repo, ledger if ledger is not None else _ledger(brief, m), test_data)
+
+
+def _codes(cs, skip=("duplicate_case",)):
+    """Problems as (case, item, code); cases built from the same default steps are duplicates, skipped unless asked."""
+    return sorted((p["case"], p["item"], p["code"]) for p in cs.validation["problems"] if p["code"] not in skip)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# assertions: sources and literal values
+# ----------------------------------------------------------------------------------------------------------------------
+def test_expected_values_must_be_written_in_their_cited_code_or_task_quote(repo):
+    cs = _gate(repo, [
+        _case("C1"),  # right: the message is on the cited line
+        _case("C2", assertions=[{"kind": "text_contains", "target": "T3", "expected": "No brands found", "source": "kb", "ref": f"{T}:14-14@{C}"}]),
+        _case("C3", assertions=[{"kind": "visible", "target": "T3", "source": "observed", "ref": "live site, 2026-12-09"}]),
+        _case("C4", assertions=[{"kind": "visible", "target": "T3", "source": "task", "ref": "shows a friendly empty message"}]),
+        _case("C5", reqs=("R1",), assertions=[{"kind": "url_contains", "expected": "keyword=", "source": "task", "ref": "filters brands by name"}]),
+        _case("C6", reqs=("R1",), assertions=[{"kind": "url_contains", "expected": "keyword=", "source": "kb", "ref": f"{T}:2-2@{C}"}]),
+        _case("C7", assertions=[{"kind": "visible", "target": "T3", "source": "kb", "ref": f"{T}:1-99@{C}"}]),
+    ])
+    assert _codes(cs) == [("C2", "A1", "literal_not_in_source"), ("C3", "A1", "source_not_task_or_kb"),
+                          ("C4", "A1", "task_quote_not_in_task"), ("C5", "A1", "literal_not_in_source"),
+                          ("C7", "A1", "citation_invalid")]
+    c1 = cs.cases[0]
+    assert c1.steps[1].locator == "page.locator('#brand_q')" and c1.trace.ui_target_ids == ["T1", "T2", "T3"]
+    assert c1.trace.kb_citations == [f"{T}:14-14@{C}"] and c1.expected[0].startswith("A1: ")
+    assert literal_fragments("Search results for: '{{data.term}}'", "text_contains") == ["Search results for:"]
+    assert literal_fragments("/catalogsearch/result/?q=", "url_contains") == ["catalogsearch/result/?q"]
+
+
+def test_a_citation_next_to_the_value_moves_to_the_line_that_holds_it(repo):
+    led = _ledger(_brief(), _map())  # stage 1 read lines 12-14
+    cs = _gate(repo, [_case("C1", assertions=[{"kind": "text_contains", "target": "T3", "expected": "Have no brands.",
+                                                 "source": "kb", "ref": f"{T}:12-12@{C}"}])], ledger=led)
+    assert not cs.validation["problems"]
+    assert cs.cases[0].assertions[0].ref == f"{T}:12-14@{C}"
+    far = _gate(repo, [_case("C1", assertions=[{"kind": "text_contains", "target": "T3", "expected": "Have no brands.",
+                                                  "source": "kb", "ref": f"{T}:2-2@{C}"}])], ledger=led)
+    assert _codes(far) == [("C1", "A1", "literal_not_in_source")]
+    assert [w["code"] for w in cs.validation["warnings"]].count("citation_widened") == 1
+
+
+def test_a_value_not_read_in_this_run_is_not_accepted(repo):
+    led = EvidenceLedger()  # nothing read
+    cs = _gate(repo, [_case("C1")], ledger=led)
+    assert _codes(cs) == [("C1", "A1", "citation_invalid")]
+    assert "not_retrieved" in cs.validation["problems"][0]["detail"]
+
+
+def test_derived_values_need_a_formula_cited_inputs_and_a_cited_rule(repo):
+    good = {"kind": "text_contains", "target": "T3", "source": "kb", "ref": f"{T}:13-13@{C}",
+            "derived": {"formula": "round(subtotal * (1 - pct / 100), 2)",
+                        "inputs": [{"name": "pct", "value": 1, "source": "kb", "ref": f"{CFG}:6-6@{C}"},
+                                   {"name": "subtotal", "data": "subtotal"}], "rule_ref": f"{T}:8-8@{C}"}}
+    bad = {**good, "derived": {"formula": "__import__('os').system('x') + pct", "inputs": [{"name": "pct", "value": 7, "source": "kb", "ref": f"{CFG}:6-6@{C}"}],
+                               "rule_ref": "nowhere"}}
+    led = _ledger(_brief(), _map())
+    led.add_citation_string(f"{CFG}:1-11@{C}", origin="read_source")
+    cs = _gate(repo, [_case("C1", assertions=[good]), _case("C2", assertions=[bad])], test_data={"data": {"subtotal": 50}, "secrets": []}, ledger=led)
+    assert _codes(cs) == [("C2", "A1", "derived_invalid")]
+    detail = cs.validation["problems"][0]["detail"]
+    assert "may call only" in detail and "rule_ref" in detail and "pct=7" in detail
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# steps, targets, pages, data
+# ----------------------------------------------------------------------------------------------------------------------
+def test_steps_must_use_map_targets_known_pages_and_no_fixed_waits(repo):
+    cs = _gate(repo, [_case("C1", steps=[
+        {"action": "goto", "url": "/shop-by-brand"},
+        {"action": "goto", "url": "https://evil.test/brands"},
+        {"action": "wait", "data": "3 seconds"},
+        {"action": "click", "note": "then waitForTimeout(2000)", "target": "T2"},
+        {"action": "click", "target": "the search button"},
+        {"action": "fill", "target": "page.locator('#nope')", "data": "x"},
+        {"action": "fill", "target": "page.locator('input[name=\"keyword\"]')", "data": "abc"},
+        {"action": "fill", "target": "T1"},
+        {"action": "teleport", "target": "T1"},
+        {"action": "goto"},
+        {"action": "click", "target": "T2"},
+    ])])
+    assert _codes(cs) == [("C1", "step 1", "page_not_in_map"), ("C1", "step 10", "goto_without_url"),
+                          ("C1", "step 2", "page_not_in_map"), ("C1", "step 3", "fixed_wait"), ("C1", "step 4", "fixed_wait"),
+                          ("C1", "step 5", "target_not_found"), ("C1", "step 6", "target_not_found"),
+                          ("C1", "step 8", "data_missing"), ("C1", "step 9", "bad_action")]
+    s7 = cs.cases[0].steps[6]  # a locator not in the map but matching the cited template is accepted
+    assert s7.locator == "page.locator('input[name=\"keyword\"]')" and s7.data_source == "generated"
+    assert "T2" in cs.validation["resolve_live"]
+
+
+def test_test_data_names_secret_names_and_generated_values(repo, tmp_path):
+    f = tmp_path / "data.yaml"
+    f.write_text("data:\n  term: filter\nsecrets:\n  admin_pass: hunter2-not-shown\n", encoding="utf-8")
+    td = load_test_data(f)
+    assert td["data"] == {"term": "filter"} and td["secrets"] == ["admin_pass"] and "hunter2" not in json.dumps(td)
+    cs = _gate(repo, [_case("C1", steps=[
+        {"action": "goto", "url": "/brands"},
+        {"action": "fill", "target": "T1", "data": "{{data.term}}"},
+        {"action": "fill", "target": "T1", "data": "filter"},
+        {"action": "fill", "target": "T1", "data": "{{secret.admin_pass}}"},
+        {"action": "fill", "target": "T1", "data": "zzqxwv"},
+        {"action": "fill", "target": "T1", "data": "{{data.nope}} {{secret.other}}"},
+        {"action": "press", "target": "T1", "data": "Enter"},
+    ])], test_data=td)
+    assert _codes(cs) == [("C1", "step 6", "unknown_data_name"), ("C1", "step 6", "unknown_secret_name")]
+    assert [s.data_source for s in cs.cases[0].steps[1:6]] == ["user", "user", "secret", "generated", "secret"]
+    assert cs.cases[0].data_generated == ["zzqxwv"] and cs.validation["data_generated"] == ["zzqxwv"]
+    assert "hunter2" not in json.dumps(cs.model_dump(mode="json"))
+
+
+def test_admin_settings_need_a_precondition_or_are_marked_when_on_by_default(repo):
+    cs = _gate(repo, [
+        _case("C1", reqs=("R1",), assertions=[{"kind": "visible", "target": "T4", "source": "kb", "ref": f"{T}:8-8@{C}"}]),
+        _case("C2", reqs=("R1",), assertions=[{"kind": "visible", "target": "T5", "source": "kb", "ref": f"{T}:9-9@{C}"}]),
+        _case("C3", reqs=("R1",), preconditions=["Admin: brand/list/show_logo = 1"],
+              assertions=[{"kind": "visible", "target": "T5", "source": "kb", "ref": f"{T}:9-9@{C}"}]),
+        _case("C4", reqs=("R1",), steps=[{"action": "goto", "url": "/brand/result"}],
+              assertions=[{"kind": "count", "target": "T6", "expected": 1, "count_op": "gte", "source": "kb", "ref": f"{T}:6-6@{C}"}]),
+    ])
+    assert _codes(cs) == [("C2", "A1", "setting_precondition_missing"), ("C4", "step 1", "setting_precondition_missing")]
+    pre = cs.cases[0].preconditions  # on by default (config.xml): code adds the precondition with its citation
+    assert len(pre) == 1 and "brand/list/show_count = 1" in pre[0] and f"{CFG}:6@" in pre[0]
+    assert not cs.cases[2].review["gate_problems"]
+
+
+def test_coverage_duplicates_writes_and_cases_that_check_nothing(repo):
+    cs = _gate(repo, [
+        _case("C1"),
+        _case("C2"),  # same steps and checks
+        _case("C1", reqs=("R9",), type="smoke"),  # duplicate id, unknown requirement, unknown type
+        _case("C4", assertions=[], writes_data=True),
+        _case("C5", assertions=[], needs_clarification="What should an empty keyword do?"),
+        _case("C6", reqs=(), assertions=[{"kind": "count", "target": "T3", "expected": "many", "source": "kb", "ref": f"{T}:13-13@{C}"},
+                                         {"kind": "glows", "target": "T3", "source": "kb", "ref": f"{T}:13-13@{C}"}]),
+    ])
+    ids = [c.id for c in cs.cases]
+    assert ids == ["C1", "C2", "C1-2", "C4", "C5", "C6"]
+    assert _codes(cs, skip=()) == [("C1-2", "case", "bad_type"), ("C1-2", "case", "duplicate_case"), ("C1-2", "case", "no_requirement"),
+                          ("C1-2", "case", "unknown_requirement_ids"), ("C2", "case", "duplicate_case"),
+                          ("C4", "case", "nothing_checked"), ("C4", "case", "writes_without_cleanup"),
+                          ("C6", "A1", "assertion_incomplete"), ("C6", "A2", "bad_assertion_kind"), ("C6", "case", "no_requirement")]
+    assert cs.cases[4].automatable is False
+    assert cs.validation["requirements_not_covered"] == ["R1"] and not cs.validation["ok"]
+    assert _gate(repo, [_case("C1")], not_covered=[{"requirement_id": "R1", "reason": "manual"}]).validation["ok"]
+    issues = issues_for_revision(cs)
+    assert any(i.startswith("R1: no case") for i in issues) and any("C2 case: same steps" in i for i in issues)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# judge
+# ----------------------------------------------------------------------------------------------------------------------
+def test_judge_sees_the_cited_lines_and_its_reply_is_checked(repo):
+    cs = _gate(repo, [_case("C1"), _case("C2", reqs=("R1",), assertions=[
+        {"kind": "url_contains", "expected": "keyword=", "source": "kb", "ref": f"{T}:2-2@{C}"}]), _case("C3", assertions=[])])
+    payload = jz.judge_payload(cs, _brief(), _map(), repo)
+    assert "Have no brands." in payload["cited_code"][f"{T}:14-14@{C}"] and payload["cited_code"][f"{T}:14-14@{C}"].startswith("14: ")
+    assert [t["id"] for t in payload["ui_targets"]] == ["T1", "T2", "T3"]
+    assert payload["cases"][2]["already_found_by_code"] == ["case: no assertion and no needs_clarification question"]
+    reply = JudgeOutput.model_validate({"cases": [
+        {"case_id": "C1", "relevance": 5, "assertions_follow_source": 5, "clarity": 9, "testability": 4, "verdict": "APPROVE"},
+        {"case_id": "C2", "relevance": 5, "assertions_follow_source": 2, "clarity": 5, "testability": 5, "verdict": "approve"},
+        {"case_id": "C9", "relevance": 5, "verdict": "approve"}],
+        "coverage_gaps": [{"requirement_id": "R1", "missing": "no positive search"}, {"requirement_id": "R7", "missing": "x"}]})
+    checked = jz.check_judge(reply, cs)
+    v = {c["case_id"]: c for c in checked["cases"]}
+    assert v["C1"]["verdict"] == "approve" and v["C1"]["clarity"] == 5
+    assert v["C2"]["verdict"] == "revise"  # a score below 3 cannot approve
+    assert checked["not_judged"] == ["C3"] and checked["unknown_case_ids"] == ["C9"] and len(checked["coverage_gaps"]) == 1
+    jz.finalize(cs, checked)
+    assert [c.review["status"] for c in cs.cases] == ["approved", "revise", "rejected_by_checks"]
+    assert cs.coverage == {"R1": [], "R2": ["C1"]}
+    issues = issues_for_revision(cs, checked)
+    assert any(i.startswith("C2 (judge: revise)") for i in issues) and any("coverage gap" in i for i in issues)
+    md, csv_text = render_md(cs), render_csv(cs)
+    assert "## C1: case C1" in md and "**approved**" in md and csv_text.splitlines()[0].startswith("id,status,title")
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# designer loop and stage runner
+# ----------------------------------------------------------------------------------------------------------------------
+def test_designer_repairs_json_and_revises_at_most_twice(monkeypatch):
+    good = json.dumps({"cases": [_case("C1")]})
+    replies = iter(["not json", good, good, good, good])
+    prompts = []
+
+    async def turn(text):
+        prompts.append(text)
+        return next(replies)
+
+    async def fake_run(agent, flow):
+        return await flow(turn)
+
+    monkeypatch.setattr(dz, "build_designer", lambda *a, **k: object())
+    monkeypatch.setattr(dz, "_run", fake_run)
+    rounds = []
+
+    async def evaluate(out, rnd):
+        rounds.append(rnd)
+        return f"set{rnd}", [f"problem in round {rnd}"]
+
+    res, info = dz.design("p", _brief(), _map(), {}, evaluate)
+    assert res == "set3" and rounds == [1, 2, 3]  # first design + 2 revisions (QA_DESIGN_ROUNDS default 2)
+    assert "STAGE 2 OUTPUT" in prompts[0] and "USER TEST DATA" in prompts[0]
+    assert "problem in round 1" in prompts[2] and "problem in round 2" in prompts[3] and len(prompts) == 4
+
+
+def test_stage_runner_writes_exactly_cases_json_and_cases_md(repo, tmp_path, monkeypatch):
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "requirements.json").write_text(json.dumps(_brief().model_dump(mode="json")), encoding="utf-8")
+    (run / "ui_map.json").write_text(json.dumps(_map().model_dump(mode="json")), encoding="utf-8")
+
+    def fake_design(project, brief, m, test_data, evaluate, *a, **k):
+        # code now plans obligations: R2's main flow is its empty-message check, so the one case covers both (2026-12-10)
+        case = _case("C1", covers=["R2.positive_flow.1", "R2.message_on_no_match.1"])
+        out = DesignerOutput.model_validate({"cases": [case], "not_covered": [{"requirement_id": "R1", "reason": "x"}]})
+        res = asyncio.run(evaluate(out, 1))
+        return res[0], {"rounds": [{"round": 1, "issues": res[1]}], "kb_calls": [], "seconds": 1.0}
+
+    monkeypatch.setattr(dz, "design", fake_design)
+    monkeypatch.setattr("src.qa_gen.agentic.design_stage.RepoAtCommit", lambda d, c: repo)
+    res = run_design(run, use_judge=False, repo_dir=repo.repo_dir)
+    data = json.loads((run / "cases.json").read_text(encoding="utf-8"))
+    assert set(res["paths"]) == {"cases_json", "cases_md"}
+    assert sorted(f.name for f in run.iterdir()) == ["cases.json", "cases.md", "requirements.json", "ui_map.json"]
+    assert data["stage"]["n"] == 3 and data["cases"][0]["review"]["status"] == "not_judged"
+    assert data["validation"]["ok"] and data["done_when"]["every_case_passes_the_code_gates"]
+    assert (run / "cases.md").read_text(encoding="utf-8").startswith("# Test cases: p")
+    assert data["judge"]["rounds"][0]["judge"] is None and data["judge"]["final"][0]["case"] == "C1"
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# fixes from the review of 2026-12-10
+# ----------------------------------------------------------------------------------------------------------------------
+def test_secret_values_never_become_names(tmp_path):
+    for body, names in (("secrets:\n  admin_pass: hunter2\n", ["admin_pass"]),
+                        ("secrets:\n  - admin_pass: hunter2\n  - api_key\n", ["admin_pass", "api_key"]),
+                        ("secrets:\n  - {name: admin_pass, value: hunter2}\n", ["admin_pass"])):
+        f = tmp_path / "td.yaml"
+        f.write_text(body, encoding="utf-8")
+        td = load_test_data(f)
+        assert td["secrets"] == names and "hunter2" not in json.dumps(td)
+    f.write_text("secrets: admin_pass\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_test_data(f)
+
+
+def test_gate_holes_found_by_the_review_are_closed(repo):
+    rule = {"formula": "n", "inputs": [{"name": "n", "value": 1, "source": "kb", "ref": f"{CFG}:6-6@{C}"}],
+            "rule_ref": f"{T}:8-8@{C}"}
+    cs = _gate(repo, [
+        _case("C1", assertions=[{"kind": "text_contains", "target": "T3", "expected": "Free shipping!", "derived": rule,
+                                 "source": "kb", "ref": f"{T}:14-14@{C}"}]),
+        _case("C2", steps=[{"action": "goto", "url": "/brands"}, {"action": "wait_for", "data": "3000"},
+                           {"action": "wait_for", "data": "5s"}, {"action": "wait_for"},
+                           {"action": "press", "target": "page.locator('#made-up')", "data": "Enter"},
+                           {"action": "wait_for", "locator": "page.locator('#made-up')"}]),
+        _case("C3", reqs=("R1",), steps=[{"action": "goto", "url": "https://shop.test.evil.com/brands"},
+                                         {"action": "goto", "url": "https://shop.test@evil.com/brands"},
+                                         {"action": "goto", "url": "https://shop.test/brands/"}],
+              assertions=[{"kind": "url_contains", "expected": "keyword=", "source": "kb", "ref": f"{T}:2-2@{C}"}]),
+        _case("C4", reqs=("R1",), preconditions=["A guest session is open"], steps=[{"action": "goto", "url": "/brand/result"}],
+              assertions=[{"kind": "url_contains", "expected": "keyword=", "source": "kb", "ref": f"{T}:2-2@{C}"}]),
+        _case("C5", writes_data=True, steps=[{"action": "goto", "url": "/brands"},
+                                             {"action": "fill", "target": "T1", "data": "{{data.unique_email}}"},
+                                             {"action": "click", "target": "T2"}]),
+    ], test_data={"data": {"unique_email": "a@b.c"}, "secrets": []})
+    codes = _codes(cs)
+    assert cs.cases[0].assertions[0].expected is None  # the formula is the value: the made-up text is dropped
+    assert ("C2", "step 2", "fixed_wait") in codes and ("C2", "step 3", "fixed_wait") in codes
+    assert ("C2", "step 4", "step_without_target") in codes
+    assert ("C2", "step 5", "target_not_found") in codes and ("C2", "step 6", "target_not_found") in codes
+    assert ("C3", "step 1", "page_not_in_map") in codes and ("C3", "step 2", "page_not_in_map") in codes
+    assert ("C3", "step 3", "page_not_in_map") not in codes  # a trailing slash is the same page
+    assert ("C4", "step 1", "setting_precondition_missing") in codes  # "session" does not name brand/result/on
+    assert ("C5", "case", "writes_without_cleanup") in codes  # {{data.unique_email}} is a fixed value
+
+
+def test_literals_match_like_the_page_shows_them(repo):
+    from src.qa_gen.agentic.design_checks import has_value, task_span
+    from src.qa_gen.agentic.context_checks import quote_in_task
+
+    assert has_value("__('You don\\'t have any brands &amp; logos.')", "You don't have any brands & logos")
+    assert not has_value("Free shipping over $50", "$5") and has_value("Free shipping over $50.", "$50")
+    assert not has_value("1500 items", "50") and has_value("min 3 chars", "3")
+    assert quote_in_task("Нет брендов", "Показать сообщение Нет брендов")
+    assert task_span("over 50", "Orders over €50! get free") == "over €50"
+    cs = _gate(repo, [_case("C1", reqs=("R1",), assertions=[
+        {"kind": "text_contains", "target": "T3", "expected": "filters brands by name!", "source": "task",
+         "ref": "the brand search box filters brands by name!"}])])
+    assert ("C1", "A1", "literal_not_in_source") in _codes(cs)  # checked against the task text, not the model's copy
+
+
+def test_model_scalars_become_text_instead_of_failing_the_reply():
+    out = dz.parse_output(json.dumps({"cases": [{"id": 1, "title": "t", "requirement_ids": ["R1"], "needs_clarification": False,
+                                                 "steps": [{"action": "fill", "target": "T1", "data": 10}],
+                                                 "assertions": [{"id": 1, "kind": "visible", "target": "T3", "ref": None,
+                                                                 "source": None}]}]}))
+    c = out.cases[0]
+    assert c.id == "1" and c.steps[0].data == "10" and c.needs_clarification is None and c.assertions[0].ref == ""
+
+
+def test_judge_verdict_rules_payload_and_not_covered(repo):
+    cs = _gate(repo, [_case("C1"), _case("C2", reqs=("R1",), assertions=[
+        {"kind": "count", "target": "T6", "expected": 1, "count_op": "gte", "source": "kb", "ref": f"`{T}:1-14@{C}`"}],
+        preconditions=["Admin setting brand/result/on = 1"])], not_covered=[{"requirement_id": "R1", "reason": "too hard"}])
+    payload = jz.judge_payload(cs, _brief(), _map(), repo)
+    assert any(k.startswith("`") for k in payload["cited_code"])  # backticked refs still get their lines
+    long = jz.excerpt(f"{T}:1-14@{C}", repo, ["Have no brands."])
+    assert "14: " in long
+    reply = JudgeOutput.model_validate({"cases": [
+        {"case_id": "C1", "relevance": 5, "assertions_follow_source": 5, "clarity": 5, "testability": 5, "verdict": "approve",
+         "bad_assertions": [{"id": "A1", "reason": "x"}]},
+        {"case_id": "C2", "relevance": 5, "assertions_follow_source": 5, "clarity": 5, "testability": 5, "verdict": "approve",
+         "priority_ok": False}],
+        "not_covered": [{"requirement_id": "R1", "accept": False, "reason": "a search box is testable"}]})
+    checked = jz.check_judge(reply, cs)
+    assert [c["verdict"] for c in checked["cases"]] == ["revise", "revise"]
+    assert checked["not_covered_rejected"] == ["R1"]
+    assert any("not accepted" in i for i in issues_for_revision(cs, checked))
+
+
+def test_judge_model_differs_from_the_designers_when_one_is_listed():
+    class Llm:
+        models = ["big", "mid", "tiny"]
+        fast_model = "tiny"
+
+    class Reg:
+        def _get_spec(self, p):
+            return type("S", (), {"llm": Llm})
+
+        def resolve_llm_model(self, provider_name=None, model_name=None, fast=False):
+            return provider_name, model_name or "big"
+
+    assert jz.resolve_judge_model(None, None, ("nv", "big"), Reg()) == ("nv", "mid")
+    assert jz.resolve_judge_model(None, None, ("nv", "mid"), Reg()) == ("nv", "big")
+    assert jz.resolve_judge_model("nv", "x", ("nv", "big"), Reg()) == ("nv", "x")
+
+
+def test_a_failed_judge_keeps_earlier_verdicts_and_the_best_round(repo, tmp_path, monkeypatch):
+    from src.qa_gen.agentic import design_stage as st
+
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "requirements.json").write_text(json.dumps(_brief().model_dump(mode="json")), encoding="utf-8")
+    (run / "ui_map.json").write_text(json.dumps(_map().model_dump(mode="json")), encoding="utf-8")
+    calls = []
+
+    async def fake_judge(cs, *a, **k):
+        calls.append(len(calls))
+        if len(calls) == 1:
+            return {"cases": [{"case_id": "C1", "verdict": "approve"}, {"case_id": "C2", "verdict": "revise"}],
+                    "coverage_gaps": [], "not_judged": [], "not_covered": [], "not_covered_rejected": []}
+        return {"error": "rate limited", "errors": []}
+
+    def fake_design(project, brief, m, test_data, evaluate, *a, **k):
+        c2 = _case("C2", reqs=("R1",), assertions=[{"kind": "url_contains", "expected": "keyword=", "source": "kb",
+                                                    "ref": f"{T}:2-2@{C}"}])
+        out = DesignerOutput.model_validate({"cases": [_case("C1"), c2]})
+        asyncio.run(evaluate(out, 1))
+        c2["title"] = "changed"
+        res = asyncio.run(evaluate(DesignerOutput.model_validate({"cases": [_case("C1"), c2]}), 2))
+        return res[0], {"rounds": [], "kb_calls": [], "seconds": 1.0}
+
+    monkeypatch.setattr(dz, "design", fake_design)
+    monkeypatch.setattr(jz, "judge_async", fake_judge)
+    monkeypatch.setattr("src.qa_gen.agentic.design_stage.RepoAtCommit", lambda d, c: repo)
+    res = st.run_design(run, repo_dir=repo.repo_dir)
+    status = {c.id: c.review["status"] for c in res["cases"].cases}
+    assert len(calls) == 3  # round 1, round 2 and its retry
+    assert status["C1"] == "approved"  # unchanged since round 1: its verdict is carried forward
+
+
+def test_values_the_case_entered_need_no_source_but_the_text_around_them_does(repo):
+    from src.qa_gen.agentic.design_checks import _rest_after_own, case_values
+    from src.qa_gen.agentic.models import TestCase
+
+    tc = TestCase.model_validate({"id": "C9", "title": "t", "setup": ["{'action': 'goto', 'url': '/brands?keyword=test'}"],
+                                  "steps": [{"action": "goto", "url": "/brands?char=0-9&keyword=a%20b"},
+                                            {"action": "fill", "target": "T1", "data": "{{data.term}}"},
+                                            {"action": "fill", "target": "T1", "data": "{{secret.pw}}", "data_source": "secret"},
+                                            {"action": "click", "locator": "page.locator('ul').getByRole('link', { name: 'A', exact: true })"},
+                                            {"action": "click", "locator": "page.getByText('Reset')"}]})
+    assert case_values(tc, {"term": "Ford"}) == ["0-9", "a b", "Ford", "A", "Reset", "test"]
+    assert _rest_after_own("char=A", ["A"], "url_contains") == ["char"]
+    assert _rest_after_own("Have a look", ["A"], "text_contains") is None  # one letter: only in its own case
+    assert _rest_after_own("Results for 'zzqxwv'", ["zzqxwv"], "text_contains") == ["Results for"]
+    assert _rest_after_own("zzqxwvx", ["zzqxwv"], "text_contains") is None  # whole tokens only
+
+    led = _ledger(_brief(), _map())
+    led.add_citation_string(f"{T}:1-14@{C}", origin="test")  # the designer read the whole template
+    cs = _gate(repo, [
+        # typed term + `keyword` four lines below the cited line (S5 live: form line cited for name="keyword")
+        _case("C1", reqs=("R1",), assertions=[{"kind": "url_contains", "expected": "keyword=zzqxwv", "source": "kb",
+                                               "ref": f"{T}:6-6@{C}"}]),
+        # the typed term does not excuse code text that is not there
+        _case("C2", reqs=("R1",), type="functional", assertions=[
+            {"kind": "text_contains", "target": "T3", "expected": "Results for 'zzqxwv'", "source": "kb", "ref": f"{T}:2-2@{C}"}]),
+        # a value the case did not enter is still a literal that needs a source
+        _case("C3", reqs=("R1",), type="boundary", steps=[{"action": "goto", "url": "/brands"},
+                                                         {"action": "fill", "target": "T1", "data": "abc"}, {"action": "click", "target": "T2"}],
+              assertions=[{"kind": "url_contains", "expected": "keyword=zzqxwv", "source": "kb", "ref": f"{T}:2-2@{C}"}]),
+        # more than DESIGN_WIDEN_LINES away: not moved
+        _case("C4", reqs=("R2",), type="boundary", steps=[{"action": "goto", "url": "/brands"}],
+              assertions=[{"kind": "text_contains", "target": "T3", "expected": "Have no brands.", "source": "kb", "ref": f"{T}:1-1@{C}"}]),
+    ], ledger=led)
+    assert _codes(cs) == [("C2", "A1", "literal_not_in_source"), ("C3", "A1", "literal_not_in_source"),
+                          ("C4", "A1", "literal_not_in_source")]
+    assert cs.cases[0].assertions[0].ref == f"{T}:2-6@{C}"  # moved 4 lines (more than stage 1's 3) to `name="keyword"`
+    warned = {(w["case"], w["code"]) for w in cs.validation["warnings"]}
+    assert {("C1", "value_from_case_data"), ("C1", "citation_widened"), ("C2", "value_from_case_data")} <= warned
+    payload = jz.judge_payload(cs, _brief(), _map(), repo)
+    told = {c["id"]: c["values_the_case_entered_itself"] for c in payload["cases"]}
+    assert told["C1"] and "zzqxwv" in told["C1"][0] and not told["C3"]

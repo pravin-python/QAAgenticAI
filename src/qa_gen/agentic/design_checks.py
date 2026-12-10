@@ -1,0 +1,1467 @@
+from __future__ import annotations
+
+"""Stage 4a (Judge, deterministic gates): code checks of the designer's test cases. Nothing the designer wrote is trusted.
+
+Per case:
+1. requirement ids exist; case ids are unique; type and priority are known values;
+2. every step is a known action; `goto` goes to a page of the UI map or the brief; an element step names a UI target
+   (its locator is filled from the map) or a locator that is in the map or matches an element of a cited template;
+   a target whose locator basis is `semantic` / `unknown` is allowed but marked "resolve live";
+3. typed data: `{{data.x}}` must be a name of the user's test data, `{{secret.x}}` a secret NAME (values never reach the
+   model); other literal values are marked "generated"; no fixed waits;
+4. every assertion: a known kind with what that kind needs; `source` is `task` or `kb` (an observation is never a
+   source); a task quote is in the task; a KB citation is real, at the KB commit and read in this run (run ledger); a
+   LITERAL expected value appears in the quote or the cited code (a value found up to DESIGN_WIDEN_LINES lines away moves
+   the citation); a value the case itself entered (typed or selected data, the name of a link or button it clicked, a
+   query value of a URL it opened) needs no source, only the text around it does, and the judge is told to check that the
+   cited code shows such a value back; a DERIVED value has a formula that parses, cited or test-data inputs and a cited rule;
+5. a check on an element or page that an admin setting decides (stage 2 `config_dependent` / `pages_behind_a_setting`)
+   needs a precondition that names the setting (seen live: a count shown only under an admin flag was off on the live
+   store, and a module's result page was used only when its setting was on);
+6. a case checks something (an assertion) or asks a question (`needs_clarification`); a case that writes data has a
+   cleanup or unique per-run data; no duplicate cases;
+7. a case that expects results (a count of at least one, a visible list, a list holding a text) after entering a value
+   it made up must say what store data that needs (`data_dependency_unstated`): a made-up term is not known to match.
+For the set: every cited requirement has a case or a `not_covered` reason; an unclear one a question or a reason; every
+`must` test obligation (obligations.plan) is covered by a case (`covers`) or explained (`obligation_not_covered`).
+
+Before the gates, `autofix_cases` (validate_cases(..., autofix=True)) repairs what code can repair without the model and
+records each repair as a warning `auto_fixed:<code>`: aliases of type / action / assertion kind, requirement-id spellings,
+the source of a citation-shaped ref, a goto without URL, fixed waits, text checks on input fields, assertions that name a
+harvested fact (`fact`: literal and citation filled by code), admin-setting preconditions the map names, and `covers`.
+With autofix on, a literal that is not on the cited lines also moves to the nearest line of the same already-read range,
+or to the harvested fact that holds it. Why: in live runs one LLM revision round per off-by-a-few-lines citation cost
+more than the run's time limit allowed.
+"""
+
+import ast
+import html
+import json
+import re
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
+
+from src.qa_gen.agentic.context_checks import (_CITE_PARTS, RepoAtCommit, _cite, check_citation, quote_in_task,
+                                               value_in)
+from src.qa_gen.agentic.explore_checks import _off, config_defaults, is_template
+from src.qa_gen.agentic.models import (ASSERTION_KINDS, EACH_MATCH_MODES, STEP_ACTIONS, Assertion, CaseSet, ContextBrief,
+                                       DesignerOutput, Step, TestCase, UiMap, UiTarget)
+from src.qa_gen.agentic.ui_scan import match_locator, scan_file
+from src.retrieval.evidence import EvidenceLedger
+
+CASE_TYPES = ("functional", "negative", "boundary", "regression", "ui", "a11y")
+PRIORITIES = ("high", "medium", "low")
+_PRIORITY_ALIASES = {"p1": "high", "p2": "medium", "p3": "low", "critical": "high", "normal": "medium", "minor": "low"}
+ELEMENT_ACTIONS = {"click", "fill", "select", "check", "uncheck", "hover"}
+DATA_ACTIONS = {"fill", "select", "press"}
+NO_TARGET_KINDS = {"url_contains", "response_status"}
+# kinds whose `expected` is a literal checked against the source (accessible_name: only when an expected name is given)
+VALUE_KINDS = {"text_contains", "text_equals", "url_contains", "attribute", "value", "response_status",
+               "each_text_matches", "accessible_name"}
+EXPECTED_OPTIONAL = {"accessible_name"}  # without `expected`: "has a non-empty accessible name"
+TEXT_ON_ELEMENT_KINDS = {"text_contains", "text_equals"}
+# names the model uses for the vocabulary (seen in live runs and in other test tools); normalised by autofix_cases
+TYPE_ALIASES = {"positive": "functional", "happy_path": "functional", "happy": "functional", "smoke": "functional",
+                "validation": "negative", "error": "negative", "invalid": "negative", "edge": "boundary",
+                "edge_case": "boundary", "limit": "boundary", "limits": "boundary", "accessibility": "a11y",
+                "visual": "ui", "layout": "ui", "display": "ui", "change": "regression"}
+ACTION_ALIASES = {"navigate": "goto", "open": "goto", "visit": "goto", "go": "goto", "go_to": "goto", "load": "goto",
+                  "open_url": "goto", "type": "fill", "enter": "fill", "input": "fill", "enter_text": "fill",
+                  "type_text": "fill", "tap": "click", "click_on": "click", "choose": "select", "select_option": "select",
+                  "press_key": "press", "keypress": "press", "key": "press", "mouse_over": "hover", "mouseover": "hover",
+                  "wait_for_selector": "wait_for", "wait_for_element": "wait_for", "wait_for_url": "wait_for",
+                  "waitfor": "wait_for", "back": "go_back", "refresh": "reload", "check_box": "check"}
+DROPPED_ACTIONS = {"scroll", "scroll_to", "scroll_into_view"}  # Playwright scrolls to an element by itself
+KIND_ALIASES = {"contains": "text_contains", "has_text": "text_contains", "contains_text": "text_contains",
+                "text": "text_contains", "equals": "text_equals", "text_is": "text_equals", "url": "url_contains",
+                "url_includes": "url_contains", "exists": "visible", "present": "visible", "displayed": "visible",
+                "is_visible": "visible", "shown": "visible", "absent": "hidden", "not_visible": "hidden",
+                "is_hidden": "hidden", "not_present": "hidden", "status": "response_status", "http_status": "response_status",
+                "input_value": "value", "has_value": "value", "has_attribute": "attribute", "attr": "attribute",
+                "has_count": "count", "count_of": "count", "each_contains": "each_text_matches",
+                "all_contain": "each_text_matches", "all_match": "each_text_matches", "every_item_matches": "each_text_matches",
+                "focus": "focused", "is_focused": "focused", "has_focus": "focused", "name": "accessible_name",
+                "has_accessible_name": "accessible_name", "aria_name": "accessible_name", "has_role": "role"}
+# a condition of a target's `shown_when` that needs store data (a non-empty collection, a loop over items)
+DATA_COND = re.compile(r"count\s*\(|->count\(\)|getSize\(|getResultCount\(|\bforeach\b|\bloop\b|getItems\(|getCollection\(",
+                       re.I)
+# ... unless the condition is negated (the element shows for an EMPTY collection: "not (...)", "!$c->count()", "== 0")
+NEGATED_COND = re.compile(r"\bnot\b|!\s*[$\w(]|[=!]==?\s*0\b|<\s*1\b|<=\s*0\b|\belse\b|\bempty\s*\(|\bhas\s+no\b|"
+                          r"\bno\s+(?:\w+\s+){0,2}(?:items?|results?|matches|products?|entries|records?)\b|\bwithout\b", re.I)
+# What a precondition must say to count as a statement about the STORE'S DATA: a named record (product, item, entry,
+# record, user, account, customer, order ...) that exists / is available / is held by the store, a count of results, a
+# test-data or seed word. Words about the PAGE do not: "the results page exists", "the page with results is open",
+# "the header has a box with a results dropdown" say nothing about matching data. So `results` / `matches`
+# count only next to a number or a quantifier ("3 results", "matching results"), and a data noun followed by a UI noun
+# ("product list", "item page") is not a record. A bare "exists" or "catalog" (also the first part of many admin setting
+# paths) is not enough either.
+_ENTITY = r"(?:products?|items?|entries|entry|records?|users?|accounts?|customers?|orders?|articles?|categories|category)"
+_UI_AFTER = (r"(?!\s+(?:pages?|lists?|listings?|grids?|sections?|blocks?|templates?|forms?|views?|screens?|layouts?|links?|"
+             r"buttons?|dropdowns?|menus?|widgets?|panels?|containers?|areas?|tabs?|popups?|modals?|details?|cards?|images?|"
+             r"titles?|names?\s+(?:fields?|inputs?)|fields?|inputs?|boxe?s?)\b)")
+_QUANT = r"(?:\d+|one|two|three|several|some|many|multiple|matching|enough|more\s+than\s+\w+)"
+DATA_STATED = re.compile(
+    r"\b(?:store\s+(?:has|holds|contains)|at\s+least\s+one|test\s+data|seed(?:ed|ing)?|fixture|data\s*set|"
+    r"(?:has|have|with|contains?|holds?|includes?)\s+(?:\w+\s+){0,2}" + _ENTITY + r"\b" + _UI_AFTER + r"|"
+    + _ENTITY + r"\b" + _UI_AFTER + r"[^.;\n]{0,80}?\b(?:exists?|(?:is|are)\s+(?:available|present|listed|in\s+stock)|in\s+stock)\b|"
+    r"\b(?:exists?|available)\b[^.;\n]{0,40}?\b" + _ENTITY + r"\b" + _UI_AFTER + r"|"
+    r"catalog(?:ue)?\s+(?:has|holds|contains|includes|with)\s+(?:\w+\s+){0,2}(?:" + _ENTITY + r"|results?|matches)\b|"
+    + _QUANT + r"\s+(?:\w+\s+){0,2}(?:results?|matches|" + _ENTITY + r")\b" + _UI_AFTER + r")", re.I)
+# the admin-setting preconditions code adds (_setting_text, note_target): they never state store data
+_CODE_SETTING_PRECONDITION = re.compile(r"^Admin setting \S+ (?:= .*the live store may have changed it|is set so that .*"
+                                        r"\(added by code\))$")
+_SETTING_PATH = re.compile(r"\b[\w-]+(?:/[\w-]+){2,}\b")
+# implicit ARIA roles of HTML elements (WAI-ARIA in HTML), for `role` assertions on a cited element line
+IMPLICIT_ROLES = {"button": r"<button\b|type\s*=\s*[\"'](?:submit|button|reset|image)[\"']", "link": r"<a\b[^>]*href",
+                  "textbox": r"<textarea\b|<input\b(?![^>]*type\s*=\s*[\"'](?:checkbox|radio|submit|button|hidden|reset|image|search|range|number)[\"'])",
+                  "searchbox": r"type\s*=\s*[\"']search[\"']", "checkbox": r"type\s*=\s*[\"']checkbox[\"']",
+                  "radio": r"type\s*=\s*[\"']radio[\"']", "spinbutton": r"type\s*=\s*[\"']number[\"']",
+                  "slider": r"type\s*=\s*[\"']range[\"']", "combobox": r"<select\b", "listbox": r"<select\b[^>]*multiple",
+                  "heading": r"<h[1-6]\b", "list": r"<(?:ul|ol)\b", "listitem": r"<li\b", "img": r"<img\b",
+                  "form": r"<form\b", "navigation": r"<nav\b", "table": r"<table\b", "dialog": r"<dialog\b",
+                  "main": r"<main\b", "banner": r"<header\b", "contentinfo": r"<footer\b"}
+MAX_MOVE_LINES = 400  # how far the read range around a citation is followed when a literal moves inside it
+COUNT_OPS = ("eq", "gte", "lte", "gt", "lt")
+PLACEHOLDER = re.compile(r"\{\{\s*(?:(data|secret)\.([\w-]+)|(unique|run_id))\s*\}\}")
+_WORDS = re.compile(r"[^\W_]+")
+# how far a KB citation may move to the nearest line holding an expected value (stage 1 uses WIDEN_LINES): a test case
+# often cites the start of an element whose attribute holds the value a few lines below (seen live: a `<form ...>` line
+# cited for the `name="<param>"` attribute four lines below it)
+DESIGN_WIDEN_LINES = 10
+# the accessible name or text in Playwright locator code: getByRole('link', { name: 'A' }), getByText('Reset'), hasText
+_LOC_NAME = re.compile(r"""\b(?:name|hasText)\s*:\s*(['"])(.+?)\1|\bgetBy(?:Text|Label|Placeholder|Title|AltText)\(\s*(['"])(.+?)\3""")
+_QUERY_VALUE = re.compile(r"[?&][^=&#\s'\"{}]+=([^&#\s'\"{}]+)")
+DURATION = re.compile(r"^\s*\d+(\.\d+)?\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?)?\s*$", re.I)
+FIXED_WAIT = re.compile(r"\b(waitForTimeout|wait_for_timeout)\s*\(|\bsetTimeout\s*\(|\btime\.sleep\s*\(|"
+                        r"\b(wait|sleep|pause)\s+(for\s+)?\d+(\.\d+)?\s*(ms|milliseconds?|s|secs?|seconds?)\b", re.I)
+_FORMULA_FUNCS = {"min", "max", "round", "abs"}
+_FORMULA_NODES = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Constant, ast.Name, ast.Load, ast.Add, ast.Sub, ast.Mult,
+                  ast.Div, ast.FloorDiv, ast.Mod, ast.Pow, ast.USub, ast.UAdd, ast.Call)
+BLOCKING = ("unknown_requirement_ids", "no_requirement", "bad_type", "bad_action", "goto_without_url", "page_not_in_map",
+            "step_without_target", "target_not_found", "data_missing", "unknown_data_name", "unknown_secret_name",
+            "fixed_wait", "bad_assertion_kind", "assertion_incomplete", "source_not_task_or_kb", "task_quote_not_in_task",
+            "citation_invalid", "literal_not_in_source", "derived_invalid", "setting_precondition_missing",
+            "nothing_checked", "writes_without_cleanup", "duplicate_case", "data_dependency_unstated", "fact_invalid",
+            "obligation_not_covered")
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# test data (only names and non-secret values reach the model)
+# ----------------------------------------------------------------------------------------------------------------------
+def load_test_data(path: Optional[Path]) -> Dict[str, Any]:
+    """`{data: {name: value}, secrets: [names], source}` from a YAML file with `data:` and `secrets:` maps. Secret VALUES
+    are dropped here and never stored or shown: the executor resolves them later."""
+    if not path:
+        return {"data": {}, "secrets": [], "source": None}
+    import yaml
+
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    data = raw.get("data") or {}
+    return {"data": {str(k): v for k, v in data.items()} if isinstance(data, dict) else {},
+            "secrets": secret_names(raw.get("secrets")), "source": str(path)}
+
+
+def secret_names(secrets: Any) -> List[str]:
+    """Only the NAMES of `secrets:`: a map (`name: value`), a list of names, a list of one-key maps, or a list of
+    `{name: x, value: v}` maps. Anything else is refused rather than guessed, so a value is never taken for a name."""
+    if not secrets:
+        return []
+    if isinstance(secrets, dict):
+        return sorted(str(k) for k in secrets)
+    if isinstance(secrets, list):
+        names = []
+        for item in secrets:
+            if isinstance(item, str):
+                names.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("name"), str):  # {name: x, value: ...}
+                names.append(item["name"])
+            elif isinstance(item, dict):  # {x: value}
+                names.extend(str(k) for k in item)
+            else:
+                raise ValueError("test data: each entry of `secrets:` must be a name or a `name: value` map")
+        return sorted(set(names))
+    raise ValueError("test data: `secrets:` must be a map of name: value (or a list of names)")
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# the UI map, indexed
+# ----------------------------------------------------------------------------------------------------------------------
+def _path_of(url: str) -> str:
+    u = re.sub(r"^https?://[^/]+", "", (url or "").strip())
+    path = (u.split("?")[0].split("#")[0] or "/").strip()
+    return path.rstrip("/") or "/"
+
+
+def _same_site(url: str, base: str) -> bool:
+    """Same host and port (http and https count as the same site); a userinfo part (`host@other`) is never the site."""
+    a, b = urlsplit(url), urlsplit(base)
+    if "@" in a.netloc:
+        return False
+    return (a.hostname or "").lower() == (b.hostname or "").lower() and a.port == b.port
+
+
+class MapIndex:
+    def __init__(self, m: UiMap, brief: ContextBrief, repo: Optional[RepoAtCommit] = None) -> None:
+        self.targets: Dict[str, UiTarget] = {t.id: t for t in m.targets}
+        self.by_locator: Dict[str, str] = {}
+        for t in m.targets:
+            for loc in [t.locator, *t.alternatives]:
+                if loc:
+                    self.by_locator.setdefault(_norm_loc(loc), t.id)
+        pages = {p.path for p in m.pages} | {t.page for t in m.targets} | set(brief.candidate_urls)
+        pages |= {p for r in brief.requirements for p in r.pages}
+        pages |= {h for p in m.pages for h in re.findall(r"(?<![\w.])(/[\w./{}-]*)", " ".join(p.how_to_reach))}
+        if brief.url:
+            pages.add(_path_of(brief.url))
+        pages.add("/")
+        self.pages = {_path_of(p) for p in pages if p}
+        v = m.validation or {}
+        self.settings: Dict[str, List[Dict[str, Any]]] = {}
+        for x in v.get("config_dependent") or []:  # maps checked before stage 2 stored the defaults: look them up
+            defaults = x.get("defaults") or (config_defaults(x.get("conditions") or [], repo) if repo is not None else [])
+            for d in defaults:
+                if d not in self.settings.setdefault(x["target"], []):
+                    self.settings[x["target"]].append(d)
+        self.page_settings: Dict[str, List[Dict[str, Any]]] = {}
+        for x in v.get("pages_behind_a_setting") or []:
+            if not x.get("default_takes_this_branch"):
+                self.page_settings.setdefault(_path_of(x["page"]), []).extend(x.get("defaults") or [])
+        self.templates = sorted({c.split(":")[0] for t in m.targets for c in t.code if is_template(c.split(":")[0])})
+
+
+def _norm_loc(loc: str) -> str:
+    return re.sub(r"\s+", "", (loc or "").replace('"', "'")).removeprefix("await")
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# helpers
+# ----------------------------------------------------------------------------------------------------------------------
+def _expected_str(v: Any) -> str:
+    if isinstance(v, bool):
+        return str(v).lower()
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v).strip()
+
+
+def literal_fragments(expected: str, kind: str) -> List[str]:
+    """The parts of an expected value that must be written in the source: placeholders ({{data.x}}) are cut out, quotes,
+    spaces and URL punctuation around each part are dropped."""
+    out = []
+    for part in re.split(r"\{\{[^{}]*\}\}", expected):
+        frag = part.strip().strip("'\"“”‘’").strip()
+        if kind == "url_contains":
+            frag = frag.strip("/?&=#")
+        if re.sub(r"\W", "", frag):
+            out.append(frag)
+    return out
+
+
+def _structural(a: Assertion) -> bool:
+    """Values that need no source text: "at least one" / "more than zero" counts and a 200 page status."""
+    v = _expected_str(a.expected) if a.expected is not None else ""
+    if a.kind == "count":
+        op = (a.count_op or "eq").lower()
+        return (op in {"gte"} and v in {"0", "1"}) or (op == "gt" and v == "0") or (op == "eq" and v == "0" and a.negate)
+    return a.kind == "response_status" and v == "200"
+
+
+def _code_text(text: str) -> str:
+    """Code text as the page shows it: `\\'` -> `'`, HTML entities decoded."""
+    return html.unescape((text or "").replace("\\'", "'").replace('\\"', '"'))
+
+
+def has_value(text: str, needle: str) -> bool:
+    """`needle` is written in `text` (case ignored). A needle with digits must not be part of a longer number:
+    `$5` is not in `$50`, `50` is not in `1500`, but `50` is in `over $50.` ."""
+    hay, n = _code_text(text).lower(), _code_text(needle).lower().strip()
+    if not n:
+        return False
+    if not re.search(r"\d", n):
+        return n in hay
+    pat = re.escape(n)
+    if n[0].isdigit():
+        pat = r"(?<!\d)(?<!\d[.,])" + pat
+    if n[-1].isdigit():
+        pat += r"(?!\d)(?![.,]\d)"
+    return re.search(pat, hay) is not None
+
+
+def task_span(quote: Optional[str], task: Optional[str]) -> Optional[str]:
+    """The part of the task text that the quote matches (by words), so values are checked against what the task really
+    says, not against the model's copy of it."""
+    words = list(_WORDS.finditer((task or "").lower()))
+    q = _WORDS.findall((quote or "").lower())
+    n = len(q)
+    if not n:
+        return None
+    for i in range(len(words) - n + 1):
+        if [w.group(0) for w in words[i:i + n]] == q:
+            return (task or "")[words[i].start():words[i + n - 1].end()]
+    return None
+
+
+def case_values(case: TestCase, data: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Values the case itself enters: data it types or selects ({{data.x}} resolved; secrets never), the accessible name
+    or text of the element it acts on, and query values of the URLs it opens (steps and setup). An expected result may
+    hold them without a source: the case put them there."""
+    from urllib.parse import unquote_plus
+
+    vals: List[str] = []
+
+    def add(v: Any) -> None:
+        v = _expected_str(v) if v is not None else ""
+        if v and v not in vals:
+            vals.append(v)
+
+    def urls(text: str) -> None:
+        for m in _QUERY_VALUE.finditer(text or ""):
+            add(unquote_plus(m.group(1)))
+
+    for st in case.steps:
+        d = (st.data or "").strip()
+        if d and st.data_source != "secret" and (st.action or "") not in {"wait_for"}:
+            m = PLACEHOLDER.fullmatch(d)
+            if m is None and "{{" not in d:
+                add(d)
+            elif m is not None and m.group(1) == "data" and data and m.group(2) in data:
+                add(data[m.group(2)])
+        for loc in (st.locator, st.target):
+            for m in _LOC_NAME.finditer(loc or ""):
+                add(m.group(2) or m.group(4))
+        urls(st.url or "")
+        if (st.action or "") == "goto":
+            urls(st.data or "")
+    for x in case.setup:
+        urls(str(x))
+    return vals
+
+
+def _rest_after_own(fragment: str, own: List[str], kind: str) -> Optional[List[str]]:
+    """The parts of `fragment` left when the case's own values are cut out (each as a whole token), as literal parts that
+    must still be in the source; None when no own value is in it."""
+    rest, hit = fragment, False
+    for v in sorted(own, key=len, reverse=True):
+        flags = 0 if len(v) == 1 else re.I  # a one-letter value (the letter link `A`) counts only in its own case
+        pat = re.compile(r"(?<![^\W_])" + re.escape(v) + r"(?![^\W_])", flags)
+        rest, n = pat.subn("\x00", rest)
+        hit = hit or n > 0
+    if not hit:
+        return None
+    return [f for piece in rest.split("\x00") for f in literal_fragments(piece, kind)]
+
+
+def _formula_problem(formula: str, names: List[str]) -> Optional[str]:
+    try:
+        tree = ast.parse(formula or "", mode="eval")
+    except SyntaxError as exc:
+        return f"the formula does not parse ({exc.msg})"
+    for node in ast.walk(tree):
+        if not isinstance(node, _FORMULA_NODES):
+            return f"the formula may use only numbers, names, + - * / % ** and {sorted(_FORMULA_FUNCS)}"
+        if isinstance(node, ast.Call) and not (isinstance(node.func, ast.Name) and node.func.id in _FORMULA_FUNCS):
+            return f"the formula may call only {sorted(_FORMULA_FUNCS)}"
+        if isinstance(node, ast.Constant) and not isinstance(node.value, (int, float)):
+            return "the formula may hold only numbers"
+    used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id not in _FORMULA_FUNCS}
+    missing = sorted(used - set(names))
+    return f"the formula uses {missing}, which are not in inputs" if missing else None
+
+
+def _mentions_setting(case: TestCase, setting: str) -> bool:
+    text = " ".join([*case.preconditions, *case.state_requirements, *case.setup, case.needs_clarification or ""]).lower()
+    s = setting.lower()
+    parts = [x for x in s.split("/") if x]
+    if s in text or (len(parts) >= 2 and "/".join(parts[-2:]) in text):
+        return True
+    last = parts[-1] if parts else ""
+    return "_" in last and len(last) >= 8 and re.search(rf"(?<![\w/]){re.escape(last)}(?![\w/])", text) is not None
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# the gate
+# ----------------------------------------------------------------------------------------------------------------------
+class _Ctx:
+    def __init__(self, brief: ContextBrief, m: UiMap, repo: RepoAtCommit, ledger: Optional[EvidenceLedger],
+                 test_data: Dict[str, Any], facts: Optional[Sequence[Any]] = None,
+                 obligations: Optional[Sequence[Any]] = None, autofix: bool = False) -> None:
+        from src.qa_gen.agentic.expected_facts import Fact
+        from src.qa_gen.agentic.obligations import Obligation
+
+        self.brief, self.m, self.repo, self.ledger = brief, m, repo, ledger
+        self.idx = MapIndex(m, brief, repo)
+        self.data = (test_data or {}).get("data") or {}
+        self.secrets = set((test_data or {}).get("secrets") or [])
+        self.req = {r.id: r for r in brief.requirements}
+        self._scans: Dict[str, Optional[List[Dict[str, Any]]]] = {}
+        self.facts = [f if isinstance(f, Fact) else Fact.model_validate(f) for f in (facts or [])]
+        self.obligations = [o if isinstance(o, Obligation) else Obligation.model_validate(o) for o in (obligations or [])]
+        self.autofix = autofix
+
+    def scan(self, path: str) -> List[Dict[str, Any]]:
+        if path not in self._scans:
+            self._scans[path] = scan_file(self.repo, path)
+        return self._scans[path] or []
+
+
+def _problem(case: TestCase, code: str, item: str, detail: str) -> Dict[str, Any]:
+    return {"case": case.id, "code": code, "item": item, "detail": detail}
+
+
+def _resolve(ref: Optional[str], case: TestCase, cx: _Ctx) -> Tuple[Optional[UiTarget], Optional[str], Optional[str]]:
+    """(UI target or None, locator, problem). A target id gives its map locator; locator code must be in the map or match an
+    element of a template cited by the case, its requirements or the map."""
+    r = (ref or "").strip()
+    if not r:
+        return None, None, "no target"
+    if r in cx.idx.targets:
+        t = cx.idx.targets[r]
+        return t, t.locator, None if t.locator else f"UI target {r} has no locator"
+    if not r.startswith("page."):
+        return None, None, f"{r!r} is not a UI target id of ui_map.json ({', '.join(sorted(cx.idx.targets)) or 'none'}) nor locator code"
+    tid = cx.idx.by_locator.get(_norm_loc(r))
+    if tid:
+        return cx.idx.targets[tid], r, None
+    files = [c.split(":")[0] for c in case.trace.kb_citations]
+    files += [a.ref.split(":")[0] for a in case.assertions if (a.source or "").strip().lower() == "kb" and a.ref]
+    files += [c.split(":")[0] for rid in case.requirement_ids if rid in cx.req for c in cx.req[rid].code]
+    files += cx.idx.templates
+    for path in dict.fromkeys(f for f in files if is_template(f)):
+        res = match_locator(r, cx.scan(path))
+        if res.get("matches"):
+            return None, r, None
+    return None, r, (f"locator {r} is neither a UI target's locator nor an element of a template the case cites (in "
+                     "trace.kb_citations or an assertion ref); use a target id from ui_map.json")
+
+
+def _check_source(a: Assertion, case: TestCase, cx: _Ctx, out: Dict[str, List[Any]], check_literal: bool = True) -> None:
+    item = a.id
+    src = (a.source or "").strip().lower()
+    if src not in {"task", "kb"}:
+        out["problems"].append(_problem(case, "source_not_task_or_kb", item,
+                                        f"source {a.source!r}: an expected result comes only from the task (source task + "
+                                        "the task quote) or the code (source kb + a citation), never from the live site"))
+        return
+    a.source = src
+    expected = _expected_str(a.expected) if a.expected is not None else ""
+    if src == "task":
+        quotes = [cx.req[r].task_quote for r in case.requirement_ids if r in cx.req and cx.req[r].task_quote]
+        text = task_span(a.ref, cx.brief.task) or next((t for t in (task_span(a.ref, q) for q in quotes) if t), None)
+        if text is None:
+            out["problems"].append(_problem(case, "task_quote_not_in_task", item,
+                                            f"ref {a.ref!r} is not a quote of the task"))
+            return
+    else:
+        problem, text = check_citation(a.ref or "", cx.repo, cx.ledger)
+        if problem:
+            out["problems"].append(_problem(case, "citation_invalid", item, f"citation {a.ref!r}: {problem}"))
+            return
+    if not check_literal or not expected or _structural(a):
+        return
+    if a.kind == "role":  # a role is written (role="x") or implied by the element's tag (<button> is a button)
+        if not role_in(text, expected):
+            out["problems"].append(_problem(case, "literal_not_in_source", item,
+                                            f"role {expected!r} is neither written (role=\"{expected}\") nor implied by an "
+                                            f"element on {a.ref!r}; cite the element's line"))
+        return
+    if a.kind not in VALUE_KINDS and a.kind != "count":
+        return
+    present: List[str] = []
+    missing: List[str] = []
+    own: Optional[List[str]] = None
+    for f in literal_fragments(expected, a.kind):
+        if has_value(text, f):
+            present.append(f)
+            continue
+        own = case_values(case, cx.data) if own is None else own  # values the case entered itself need no source
+        rest = _rest_after_own(f, own, a.kind)
+        if rest is None:
+            missing.append(f)
+            continue
+        out["warnings"].append(_problem(case, "value_from_case_data", item,
+                                        f"{f!r} holds a value the case enters itself ({[v for v in own if v.lower() in f.lower()]}); "
+                                        f"check that {a.ref} shows it back"))
+        for r in rest:
+            (present if has_value(text, r) else missing).append(r)
+    if not missing:
+        return
+    if src == "kb" and _move_citation(a, case, cx, out, present + missing, missing):
+        return
+    out["problems"].append(_problem(case, "literal_not_in_source", item,
+                                    f"expected value(s) {missing} are not written in {a.ref!r}; cite the code line that "
+                                    "holds the text, or use a derived value"))
+
+
+def role_in(text: str, role: str) -> bool:
+    """`role` is on the lines: written as role="x", or the implicit role of an HTML element there."""
+    r = (role or "").strip().lower()
+    if not r:
+        return False
+    if re.search(r"""\brole\s*=\s*["']""" + re.escape(r) + r"""["']""", text or "", re.I):
+        return True
+    pat = IMPLICIT_ROLES.get(r)
+    return bool(pat and re.search(pat, text or "", re.I))
+
+
+def _read_region(cx: _Ctx, path: str, s: int, e: int, commit: str, n_lines: int) -> Tuple[int, int]:
+    """The contiguous range of lines read in this run (run ledger) that holds the cited lines s-e."""
+    if cx.ledger is None:
+        return s, e
+    a, b = s, e
+    while a > 1 and s - a < MAX_MOVE_LINES and cx.ledger.covers_code(path, a - 1, a - 1, commit):
+        a -= 1
+    while b < n_lines and b - e < MAX_MOVE_LINES and cx.ledger.covers_code(path, b + 1, b + 1, commit):
+        b += 1
+    return a, b
+
+
+# comments of PHP / JS / CSS / HTML / Twig on one line: a value written only there is not shown on the page
+_LINE_COMMENT = re.compile(r"/\*.*?\*/|<!--.*?-->|\{#.*?#\}|(?<![:\w\\/\"'])//.*?(?=\?>|$)|^\s*(?:\*|#\s).*$")
+
+
+def holds_as_written(text: str, needle: str) -> bool:
+    """Stricter than has_value, for a citation code MOVES by itself: the value is outside comments and, for words, written
+    with the same case as a whole word (`Go` is not in `// Go ?>`, `$doGo` or `'top.go'`)."""
+    code = "\n".join(_LINE_COMMENT.sub(" ", ln) for ln in (text or "").split("\n"))
+    n = _code_text(needle).strip()
+    if not n:
+        return False
+    if re.search(r"\d", n):
+        return has_value(code, n)
+    return re.search(r"(?<!\w)" + re.escape(n) + r"(?!\w)", _code_text(code)) is not None
+
+
+def _nearest_line(lines: List[str], lo: int, hi: int, s: int, e: int, needed: List[str]) -> Optional[int]:
+    """The line in lo-hi nearest to s-e that holds every value of `needed` as written (holds_as_written; the lower one on
+    a tie)."""
+    best: Optional[Tuple[int, int]] = None
+    for n in range(max(1, lo), min(len(lines), hi) + 1):
+        if all(holds_as_written(lines[n - 1], f) for f in needed):
+            d = 0 if s <= n <= e else (s - n if n < s else n - e)
+            if best is None or d < best[0]:
+                best = (d, n)
+    return best[1] if best else None
+
+
+def _move_citation(a: Assertion, case: TestCase, cx: _Ctx, out: Dict[str, List[Any]], needed: List[str],
+                   missing: List[str]) -> bool:
+    """Repair a kb citation that does not hold its literal, without asking the model again:
+    1. widen it up to DESIGN_WIDEN_LINES to the nearest lines holding the missing values (the range must have been read);
+    2. (autofix) move it to the nearest single line of the same already-read range that holds every needed value;
+    3. (autofix) move it to the citation of a harvested fact whose cited line holds every needed value.
+    True when the citation was repaired (a warning says how)."""
+    mm = _CITE_PARTS.match((a.ref or "").strip())
+    lines = cx.repo.lines(mm.group("path")) if mm else None
+    if not mm or not lines:
+        return False
+    path, commit = mm.group("path"), mm.group("commit")
+    s, e = int(mm.group("a")), int(mm.group("b") or mm.group("a"))
+    s2, e2 = s, e
+    for f in missing:  # the nearest line holding each value, at most DESIGN_WIDEN_LINES away
+        near = sorted((abs(n - (s if n < s else e)), n) for n in range(max(1, s - DESIGN_WIDEN_LINES),
+                                                                        min(len(lines), e + DESIGN_WIDEN_LINES) + 1)
+                      if has_value(lines[n - 1], f))
+        if near:
+            s2, e2 = min(s2, near[0][1]), max(e2, near[0][1])
+    wide = "\n".join(lines[s2 - 1:e2])
+    if (s2, e2) != (s, e) and all(has_value(wide, f) for f in missing) and (
+            cx.ledger is None or cx.ledger.covers_code(path, s2, e2, commit)):
+        new = _cite(path, s2, e2, commit)
+        out["warnings"].append(_problem(case, "citation_widened", a.id, f"{a.ref} -> {new} (holds {missing})"))
+        a.ref = new
+        return True
+    if not cx.autofix:
+        return False
+    lo, hi = _read_region(cx, path, s, e, commit, len(lines))
+    n = _nearest_line(lines, lo, hi, s, e, needed)
+    if n is not None and not (s <= n <= e):
+        new = _cite(path, n, n, commit)
+        out["warnings"].append(_problem(case, "auto_fixed:citation_moved", a.id,
+                                        f"{a.ref} -> {new}: line {n} of the range read ({lo}-{hi}) holds {needed}"))
+        a.ref = new
+        return True
+    new = _fact_citation(a, case, cx, path, s, needed)
+    if new:
+        out["warnings"].append(_problem(case, "auto_fixed:citation_moved_to_fact", a.id,
+                                        f"{a.ref} -> {new}: the harvested fact's line holds {needed}"))
+        a.ref = new
+        return True
+    return False
+
+
+def _fact_citation(a: Assertion, case: TestCase, cx: _Ctx, path: str, line: int, needed: List[str]) -> Optional[str]:
+    """The citation of a harvested text fact whose cited lines hold every needed value as written (holds_as_written): in
+    the cited file (nearest line) first, else one of a fact linked to a target the case uses (a shared requirement alone
+    is not enough: another element's text of the same requirement is not this element's). None when no fact fits."""
+    from src.qa_gen.agentic.expected_facts import TEXT_KINDS, fact_citations
+
+    if not cx.facts or not needed:
+        return None
+    targets = {x for x in [*(s.target for s in case.steps), *(y.target for y in case.assertions)] if x}
+    same_file: List[Tuple[int, str]] = []
+    linked: List[str] = []
+    for f in cx.facts:
+        if f.kind not in TEXT_KINDS:
+            continue
+        for c in fact_citations(f):
+            problem, text = check_citation(c, cx.repo, cx.ledger)
+            if problem or not all(holds_as_written(text, x) for x in needed):
+                continue
+            m2 = _CITE_PARTS.match(c)
+            if m2 and m2.group("path") == path:
+                same_file.append((abs(int(m2.group("a")) - line), c))
+            elif set(f.target_ids) & targets:
+                linked.append(c)
+    if same_file:
+        return sorted(same_file)[0][1]
+    return linked[0] if linked else None
+
+
+def _check_derived(a: Assertion, case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
+    d = a.derived
+    names = [str(i.get("name") or "") for i in d.inputs]
+    problem = _formula_problem(d.formula, names)
+    rule_problem, _ = check_citation(d.rule_ref or "", cx.repo, cx.ledger)
+    if rule_problem:
+        problem = (problem + "; " if problem else "") + f"rule_ref {d.rule_ref!r}: {rule_problem}"
+    for i in d.inputs:
+        if i.get("data"):
+            if str(i["data"]) not in cx.data:
+                problem = (problem + "; " if problem else "") + f"input {i.get('name')}: no test data named {i['data']!r}"
+            continue
+        if str(i.get("source") or "").lower() == "task":
+            span = task_span(str(i.get("ref") or ""), cx.brief.task)
+            ok = span is not None and has_value(span, _expected_str(i.get("value")))
+        else:
+            p, text = check_citation(str(i.get("ref") or ""), cx.repo, cx.ledger)
+            ok = not p and has_value(text, _expected_str(i.get("value")))
+        if not ok:
+            problem = (problem + "; " if problem else "") + (f"input {i.get('name')}={i.get('value')!r} is not written in "
+                                                             f"its ref {i.get('ref')!r}")
+    if problem:
+        out["problems"].append(_problem(case, "derived_invalid", a.id, problem))
+
+
+def _data_source(value: str, cx: _Ctx, case: TestCase, item: str, out: Dict[str, List[Any]]) -> str:
+    kinds = []
+    for m in PLACEHOLDER.finditer(value):
+        if m.group(1) == "data":
+            kinds.append("user")
+            if m.group(2) not in cx.data:
+                out["problems"].append(_problem(case, "unknown_data_name", item,
+                                                f"{{{{data.{m.group(2)}}}}}: the test data has no such name "
+                                                f"({', '.join(sorted(cx.data)) or 'none given'})"))
+        elif m.group(1) == "secret":
+            kinds.append("secret")
+            if m.group(2) not in cx.secrets:
+                out["problems"].append(_problem(case, "unknown_secret_name", item,
+                                                f"{{{{secret.{m.group(2)}}}}}: no secret of that name "
+                                                f"({', '.join(sorted(cx.secrets)) or 'none given'})"))
+        else:
+            kinds.append("unique")
+    if kinds:
+        return "secret" if "secret" in kinds else kinds[0]
+    if any(_expected_str(v) == value for v in cx.data.values()):
+        return "user"
+    return "generated"
+
+
+def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
+    bad = [r for r in case.requirement_ids if r not in cx.req]
+    if bad:
+        out["problems"].append(_problem(case, "unknown_requirement_ids", "case", f"requirement ids {bad} are not in the brief"))
+        case.requirement_ids = [r for r in case.requirement_ids if r in cx.req]
+    if not case.requirement_ids:
+        out["problems"].append(_problem(case, "no_requirement", "case", "the case names no requirement of the brief"))
+    case.type = (case.type or "").strip().lower()
+    if case.type not in CASE_TYPES:
+        out["problems"].append(_problem(case, "bad_type", "case", f"type {case.type!r}: use one of {list(CASE_TYPES)}"))
+    p = (case.priority or "").strip().lower()
+    case.priority = _PRIORITY_ALIASES.get(p, p if p in PRIORITIES else "medium")
+
+    # citations of the trace: keep the valid ones
+    kept = []
+    for c in case.trace.kb_citations:
+        problem, _ = check_citation(c, cx.repo, cx.ledger)
+        if problem:
+            out["warnings"].append(_problem(case, "kb_citation_dropped", "trace", f"{c}: {problem}"))
+        else:
+            kept.append(c)
+    case.trace.kb_citations = kept
+    used_targets: List[str] = []
+    case.data_generated = []
+
+    def note_target(t: Optional[UiTarget], item: str) -> None:
+        if t is None:
+            return
+        if t.id not in used_targets:
+            used_targets.append(t.id)
+        if t.locator_basis in {"semantic", "unknown"}:
+            out["warnings"].append(_problem(case, "resolve_live", item, f"{t.id} has a {t.locator_basis} locator: the "
+                                            "executor resolves it on the live page"))
+        for d in cx.idx.settings.get(t.id, []):
+            if _mentions_setting(case, d["setting"]):
+                continue
+            if _off(d):  # the default does not show it: the designer must choose (precondition, or the default branch)
+                default = "no default: off unless set in the admin" if d.get("default") is None else f"default {d['default']!r}"
+                out["problems"].append(_problem(case, "setting_precondition_missing", item,
+                                                f"{t.id} is shown only when admin setting {d['setting']} allows it "
+                                                f"({default}); add a precondition naming {d['setting']}"))
+            else:  # on by default: code marks the expectation as depending on it (the live store may have changed it)
+                case.preconditions.append(f"Admin setting {d['setting']} = {d['default']} (the default, "
+                                          f"{d.get('code') or 'etc/config.xml'}); the live store may have changed it")
+                out["warnings"].append(_problem(case, "setting_precondition_added", item,
+                                                f"{t.id} depends on admin setting {d['setting']} (default {d['default']!r})"))
+
+    # steps
+    for n, s in enumerate(case.steps, 1):
+        item = f"step {n}"
+        s.action = (s.action or "").strip().lower().replace(" ", "_")
+        text = " ".join(x for x in (s.action, s.data or "", s.note or "") if x)
+        if FIXED_WAIT.search(text) or s.action in {"wait", "sleep", "pause"}:
+            out["problems"].append(_problem(case, "fixed_wait", item, "fixed waits are not allowed: wait for an element "
+                                            "state or a URL (wait_for on a target) instead"))
+            continue
+        if s.action not in STEP_ACTIONS:
+            out["problems"].append(_problem(case, "bad_action", item, f"action {s.action!r}: use one of {list(STEP_ACTIONS)}"))
+            continue
+        if s.action == "goto":
+            url = s.url or s.data or s.target or ""
+            if not url:
+                out["problems"].append(_problem(case, "goto_without_url", item, "goto needs `url`"))
+                continue
+            s.url = url
+            path = _path_of(url)
+            if re.match(r"^\w+://", url) and cx.brief.url and not _same_site(url, cx.brief.url):
+                out["problems"].append(_problem(case, "page_not_in_map", item, f"{url} is not on the site under test"))
+            elif path not in cx.idx.pages:
+                out["problems"].append(_problem(case, "page_not_in_map", item, f"{path} is not a page of ui_map.json or the "
+                                                f"brief ({', '.join(sorted(cx.idx.pages))})"))
+            for d in cx.idx.page_settings.get(path, []):
+                if not _mentions_setting(case, d["setting"]):
+                    out["problems"].append(_problem(case, "setting_precondition_missing", item,
+                                                    f"page {path} is used only when admin setting {d['setting']} is on "
+                                                    "(no default: off unless set in the admin); add a precondition "
+                                                    f"naming {d['setting']}, or use the page of the default branch"))
+            continue
+        if s.action == "wait_for":
+            if s.data and DURATION.match(str(s.data)):
+                out["problems"].append(_problem(case, "fixed_wait", item, f"wait_for {s.data!r} is a fixed wait: wait for "
+                                                "a target's state or a URL instead"))
+                continue
+            if not (s.target or s.locator or s.url):
+                out["problems"].append(_problem(case, "step_without_target", item, "wait_for needs a `target` (an element "
+                                                "state) or a `url`"))
+                continue
+        if s.action in ELEMENT_ACTIONS or s.target or s.locator:
+            t, loc, problem = _resolve(s.target or s.locator, case, cx)
+            if problem:
+                code = "step_without_target" if problem == "no target" else "target_not_found"
+                out["problems"].append(_problem(case, code, item, problem))
+            else:
+                s.locator = loc
+                note_target(t, item)
+        if s.action in DATA_ACTIONS:
+            if s.data is None or str(s.data) == "":
+                out["problems"].append(_problem(case, "data_missing", item, f"{s.action} needs `data`"))
+            elif s.action != "press":
+                s.data_source = _data_source(str(s.data), cx, case, item, out)
+                if s.data_source == "generated" and str(s.data) not in case.data_generated:
+                    case.data_generated.append(str(s.data))
+
+    # assertions
+    ids: set = set()
+    for n, a in enumerate(case.assertions, 1):
+        a.id = a.id if a.id and a.id not in ids else f"A{n}" if f"A{n}" not in ids else f"A{n}-{len(ids)}"
+        ids.add(a.id)
+        a.kind = (a.kind or "").strip().lower()
+        if a.kind not in ASSERTION_KINDS:
+            out["problems"].append(_problem(case, "bad_assertion_kind", a.id, f"kind {a.kind!r}: use one of {list(ASSERTION_KINDS)}"))
+            continue
+        need = []
+        if a.kind in VALUE_KINDS and a.kind not in EXPECTED_OPTIONAL and a.expected in (None, "") and a.derived is None:
+            need.append("expected (or derived)")
+        if a.kind == "role" and a.expected in (None, ""):
+            need.append("expected (the role)")
+        if a.kind == "attribute" and not a.attribute:
+            need.append("attribute")
+        if a.kind == "each_text_matches":
+            a.match = (a.match or "contains").strip().lower().replace(" ", "_")
+            if a.match not in EACH_MATCH_MODES:
+                need.append(f"match in {list(EACH_MATCH_MODES)}")
+        if a.kind == "count":
+            a.count_op = (a.count_op or "eq").lower()
+            if a.count_op not in COUNT_OPS or not re.fullmatch(r"\d+", _expected_str(a.expected) if a.expected is not None else ""):
+                need.append(f"a whole-number expected and count_op in {list(COUNT_OPS)}")
+        if a.kind not in NO_TARGET_KINDS:
+            t, loc, problem = _resolve(a.target or a.locator, case, cx)
+            if problem:
+                need.append("target: " + problem)
+            else:
+                a.locator = loc
+                note_target(t, a.id)
+        if need:
+            out["problems"].append(_problem(case, "assertion_incomplete", a.id, "; ".join(need)))
+        if a.derived is not None:
+            if a.expected not in (None, ""):
+                out["warnings"].append(_problem(case, "expected_dropped_for_derived", a.id,
+                                                f"expected {a.expected!r} dropped: a derived value is computed by its "
+                                                "formula at run time"))
+                a.expected = None
+            _check_derived(a, case, cx, out)
+        _check_source(a, case, cx, out, check_literal=not need)
+        if isinstance(a.expected, str) and PLACEHOLDER.search(a.expected):  # names of the data the value echoes
+            _data_source(a.expected, cx, case, a.id, out)
+        if a.source == "kb" and a.ref and a.ref not in case.trace.kb_citations and not any(
+                p["case"] == case.id and p["item"] == a.id and p["code"] == "citation_invalid" for p in out["problems"]):
+            case.trace.kb_citations.append(a.ref)
+    # pages of assertion targets that a setting decides
+    for tid in used_targets:
+        for d in cx.idx.page_settings.get(_path_of(cx.idx.targets[tid].page), []):
+            if not _mentions_setting(case, d["setting"]) and not any(
+                    p["case"] == case.id and p["code"] == "setting_precondition_missing" and d["setting"] in p["detail"]
+                    for p in out["problems"]):
+                out["problems"].append(_problem(case, "setting_precondition_missing", tid,
+                                                f"{tid} is on {cx.idx.targets[tid].page}, a page used only when admin "
+                                                f"setting {d['setting']} is on; add a precondition naming it, or use the "
+                                                "page of the default branch"))
+    case.trace.ui_target_ids = used_targets
+
+    if case.needs_clarification:
+        case.automatable = False
+    elif not case.assertions:
+        out["problems"].append(_problem(case, "nothing_checked", "case", "no assertion and no needs_clarification question"))
+    if case.writes_data and not case.cleanup and not any(m.group(3) for s in case.steps
+                                                         for m in PLACEHOLDER.finditer(str(s.data or ""))):
+        out["problems"].append(_problem(case, "writes_without_cleanup", "case",
+                                        "the case writes data: add cleanup steps or use {{unique}} data"))
+    _check_data_dependency(case, cx, out)
+    case.expected = [f"{a.id}: {a.says or _say(a)}" for a in case.assertions]
+
+
+def generated_inputs(case: TestCase, data: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Values the case made up and puts into the site: typed or selected data marked `generated` by the gate, and literal
+    query values of the URLs it opens (not {{data.x}}, not a value of the user's test data)."""
+    from urllib.parse import unquote_plus
+
+    known = {_expected_str(v) for v in (data or {}).values()}
+    vals = [str(s.data) for s in case.steps if s.data_source == "generated" and s.action in {"fill", "select"} and s.data]
+    for s in case.steps:
+        if (s.action or "") != "goto":
+            continue
+        for m in _QUERY_VALUE.finditer(s.url or s.data or ""):
+            v = unquote_plus(m.group(1))
+            if v and "{{" not in v and v not in known:
+                vals.append(v)
+    return list(dict.fromkeys(vals))
+
+
+def _data_target(ref: Optional[str], cx: _Ctx) -> Optional[UiTarget]:
+    r = (ref or "").strip()
+    t = cx.idx.targets.get(r)
+    if t is None and r:
+        tid = cx.idx.by_locator.get(_norm_loc(r))
+        t = cx.idx.targets.get(tid) if tid else None
+    return t
+
+
+def expects_items(a: Assertion, cx: _Ctx) -> bool:
+    """The assertion holds only when the store has matching data: a count of at least one, or a list (a target of kind
+    list, or one the template renders only for a non-empty collection) that is visible or holds a text."""
+    if a.kind == "count" and not a.negate:
+        v = _expected_str(a.expected) if a.expected is not None else ""
+        if not re.fullmatch(r"\d+", v):
+            return False
+        n, op = int(v), (a.count_op or "eq").lower()
+        return (op in {"gte", "eq"} and n >= 1) or (op == "gt" and n >= 0)
+    # "every item matches X" passes on an EMPTY list, so it too assumes the store has matching items
+    shows = (a.kind == "visible" and not a.negate) or (a.kind == "hidden" and a.negate) or (
+        a.kind in TEXT_ON_ELEMENT_KINDS and not a.negate) or (a.kind == "each_text_matches" and not a.negate)
+    if not shows:
+        return False
+    t = _data_target(a.target or a.locator, cx)
+    return t is not None and (t.kind == "list" or any(needs_items(c) for c in t.shown_when))
+
+
+def needs_items(condition: str) -> bool:
+    """A `shown_when` condition that renders the element only for a non-empty collection (a count, a loop), not negated."""
+    return bool(DATA_COND.search(condition or "")) and not NEGATED_COND.search(condition or "")
+
+
+def _check_data_dependency(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
+    """A made-up input (a search term, a filter value) is not known to match anything in the store: a case that then
+    expects results must state the data it needs (a precondition), use the user's test data, or ask (seen live: a
+    generated term asserted to return products, approved by the judge)."""
+    if case.needs_clarification:
+        return
+    made_up = generated_inputs(case, cx.data)
+    if not made_up:
+        return
+    own = [p for p in case.preconditions if not _CODE_SETTING_PRECONDITION.match(p.strip())]
+    stated = _SETTING_PATH.sub(" ", " ".join([*own, *case.state_requirements, *case.setup])).lower()
+    if DATA_STATED.search(stated) or any(v.lower() in stated for v in made_up):
+        return
+    for a in case.assertions:
+        if a.kind in ASSERTION_KINDS and expects_items(a, cx):
+            out["problems"].append(_problem(case, "data_dependency_unstated", a.id,
+                                            f"{a.id} expects results after the case enters made-up value(s) {made_up}; "
+                                            "nothing says the store has matching data. Add a precondition naming the data "
+                                            "(e.g. 'at least one item matching <value> exists'), use {{data.NAME}} from "
+                                            "the user's test data, or set needs_clarification"))
+            return
+
+
+def _say(a: Assertion) -> str:
+    what = a.target or a.locator or "the page"
+    neg = " not" if a.negate else ""
+    val = _expected_str(a.expected) if a.expected is not None else (a.derived.formula if a.derived else "")
+    words = {"visible": f"{what} is{neg} visible", "hidden": f"{what} is{neg} hidden",
+             "text_contains": f"{what} does{neg} contain {val!r}", "text_equals": f"{what} text is{neg} {val!r}",
+             "url_contains": f"the URL does{neg} contain {val!r}", "count": f"{what} count {a.count_op or 'eq'} {val}",
+             "enabled": f"{what} is{neg} enabled", "disabled": f"{what} is{neg} disabled",
+             "attribute": f"{what} [{a.attribute}] is{neg} {val!r}", "value": f"{what} value is{neg} {val!r}",
+             "response_status": f"the page answers{neg} {val}",
+             "each_text_matches": f"every {what} text does{neg} {(a.match or 'contains').replace('_', ' ')} {val!r}",
+             "accessible_name": (f"{what} accessible name is{neg} {val!r}" if val else
+                                 f"{what} does{neg} have an accessible name"),
+             "focused": f"{what} is{neg} focused", "role": f"{what} role is{neg} {val!r}"}
+    return words.get(a.kind, a.kind)
+
+
+def _signature(case: TestCase) -> str:
+    return json.dumps([sorted(case.preconditions), case.needs_clarification or "",
+                       [(s.action, s.locator or s.target, s.url, s.data) for s in case.steps],
+                       sorted((a.kind, a.locator or a.target or "", _expected_str(a.expected) if a.expected is not None else "",
+                               a.negate, a.count_op or "") for a in case.assertions)], sort_keys=True, default=str)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# auto-fix: what code can repair without another model round
+# ----------------------------------------------------------------------------------------------------------------------
+def _norm_word(v: Optional[str]) -> str:
+    return re.sub(r"[\s-]+", "_", (v or "").strip().lower())
+
+
+def _req_key(rid: str) -> Optional[Tuple[str, int]]:
+    """`R2`, `r2`, `R-2`, `REQ2`, `Req 2` -> ('r', 2): spellings of one requirement id."""
+    m = re.fullmatch(r"\s*([A-Za-z]+)[\s_.-]*(\d+)\s*", rid or "")
+    return (m.group(1)[0].lower(), int(m.group(2))) if m else None
+
+
+def _case_target_ids(case: TestCase, cx: _Ctx) -> List[str]:
+    """Map target ids the case names in its steps and assertions, in order."""
+    out: List[str] = []
+    for ref in [*(s.target for s in case.steps), *(a.target for a in case.assertions)]:
+        t = _data_target(ref, cx)
+        if t is not None and t.id not in out:
+            out.append(t.id)
+    return out
+
+
+def _next_target(case: TestCase, i: int, cx: _Ctx) -> Optional[str]:
+    """The first map target a later step (or else an assertion) acts on: what a fixed wait was really waiting for."""
+    for st in case.steps[i + 1:]:
+        t = _data_target(st.target or st.locator, cx)
+        if t is not None:
+            return t.id
+    for a in case.assertions:
+        t = _data_target(a.target or a.locator, cx)
+        if t is not None:
+            return t.id
+    return None
+
+
+def _fill_fact(a: Assertion, case: TestCase, cx: _Ctx) -> Optional[str]:
+    """Fill an assertion that names a harvested fact: source, citation, the literal (and the target when the fact belongs
+    to exactly one map target). A problem string when the fact is unknown or does not fit."""
+    from src.qa_gen.agentic.expected_facts import TEXT_KINDS, cut_at_placeholder, fill_from_fact
+
+    fid = (a.fact or "").strip()
+    f = next((x for x in cx.facts if x.id == fid), None)
+    if f is None:
+        return f"unknown_fact: {fid} is not one of the harvested facts ({len(cx.facts)} given)"
+    if not a.target and a.kind not in NO_TARGET_KINDS and len(f.target_ids) == 1:
+        a.target = f.target_ids[0]
+    if a.kind in {"accessible_name", "each_text_matches", "role", "visible", "hidden", "focused", "enabled", "disabled",
+                  "count"}:
+        a.source, a.ref = "kb", f.cite
+        if a.kind == "accessible_name" and a.expected in (None, "") and f.kind in TEXT_KINDS and f.text:
+            a.expected = cut_at_placeholder(f.text) or None
+        return None
+    return fill_from_fact(a, cx.facts)
+
+
+NAME_ATTRIBUTES = ("placeholder", "title", "aria-label")
+
+
+def _attribute_holding(text: str, needle: str) -> Optional[str]:
+    """The attribute (placeholder, title, aria-label) whose value in `text` holds `needle`, else None."""
+    for m in re.finditer(r"(?<![\w-])(placeholder|title|aria-label)\s*=\s*", text or ""):
+        seg = text[m.end():m.end() + len(needle) + 200]
+        nxt = re.search(r"[\"']\s+[\w:-]+\s*=\s*[\"']|[\"']\s*/?>", seg[1:])  # the end of this attribute's value
+        if has_value(seg[:nxt.start() + 2] if nxt else seg, needle):
+            return m.group(1).lower()
+    return None
+
+
+def _field_text_attribute(a: Assertion, cx: _Ctx) -> Optional[str]:
+    """Where the literal of a text check on an input comes from: the name source of the label fact it names
+    (placeholder, title, aria-label, label ...), else the attribute of the cited line that holds it. None: the value."""
+    from src.qa_gen.agentic.expected_facts import cut_at_placeholder
+
+    f = next((x for x in cx.facts if x.id == (a.fact or "").strip()), None) if a.fact else None
+    if f is not None and f.kind == "label" and isinstance(f.value, str):
+        return f.value.lower()
+    want = cut_at_placeholder(_expected_str(a.expected)) if a.expected not in (None, "") else ""
+    mm = _CITE_PARTS.match((a.ref or "").strip().strip("[]`").strip()) if a.source == "kb" else None
+    lines = cx.repo.lines(mm.group("path")) if mm and want else None
+    if not lines:
+        return None
+    s, e = int(mm.group("a")), min(int(mm.group("b") or mm.group("a")), len(lines))
+    return next((x for x in (_attribute_holding(lines[n - 1], want) for n in range(s, e + 1)) if x), None)
+
+
+def _setting_text(d: Dict[str, Any], what: str) -> str:
+    if _off(d):
+        why = "no default: off unless set in the admin" if d.get("default") is None else f"default {d['default']!r}"
+        return (f"Admin setting {d['setting']} is set so that {what} is used ({why}); the store under test must have it "
+                "(added by code)")
+    return (f"Admin setting {d['setting']} = {d['default']} (the default, {d.get('code') or 'etc/config.xml'}); the live "
+            "store may have changed it")
+
+
+def _add_setting_preconditions(case: TestCase, cx: _Ctx, fixed: Any) -> None:
+    """Preconditions for the admin settings that decide a target or page the case uses (map `config_dependent` /
+    `pages_behind_a_setting`, and setting facts of its targets): the case then states what it depends on."""
+    tids = _case_target_ids(case, cx)
+    paths = [_path_of(s.url or s.data or "") for s in case.steps if (s.action or "") == "goto" and (s.url or s.data)]
+    paths += [_path_of(cx.idx.targets[t].page) for t in tids]
+    wanted: List[Tuple[Dict[str, Any], str]] = []
+    for tid in tids:
+        wanted += [(d, tid) for d in cx.idx.settings.get(tid, []) if _off(d)]  # on-by-default ones: _check_case notes them
+    for path in dict.fromkeys(paths):
+        wanted += [(d, f"page {path}") for d in cx.idx.page_settings.get(path, [])]
+    for f in cx.facts:
+        if f.kind == "setting" and f.setting_path and set(f.target_ids) & set(tids) and f.subtype in (None, "read"):
+            wanted.append(({"setting": f.setting_path, "default": f.default, "code": f.default_cite},
+                           ", ".join(sorted(set(f.target_ids) & set(tids)))))
+    for d, what in wanted:
+        if not d.get("setting") or _mentions_setting(case, d["setting"]):
+            continue
+        case.preconditions.append(_setting_text(d, what))
+        case.review["environment_dependent"] = True
+        fixed("setting_precondition_added", "case", f"{what} depends on admin setting {d['setting']}")
+
+
+def _autofix_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
+    """Repairs of one case; each is recorded as a warning `auto_fixed:<code>` (problems only for an unusable fact)."""
+    from src.qa_gen.agentic.obligations import infer_covers
+
+    def fixed(code: str, item: str, detail: str) -> None:
+        out["warnings"].append(_problem(case, f"auto_fixed:{code}", item, detail))
+
+    req_ids: List[str] = []
+    for r in case.requirement_ids:
+        hits = [x for x in cx.req if _req_key(x) is not None and _req_key(x) == _req_key(r)]
+        if r not in cx.req and len(hits) == 1:
+            fixed("requirement_id", "case", f"{r} -> {hits[0]}")
+            r = hits[0]
+        req_ids.append(r)
+    case.requirement_ids = list(dict.fromkeys(req_ids))
+    t = _norm_word(case.type)
+    if t not in CASE_TYPES and t in TYPE_ALIASES:
+        fixed("alias", "case", f"type {case.type!r} -> {TYPE_ALIASES[t]!r}")
+        case.type = TYPE_ALIASES[t]
+
+    steps: List[Step] = []
+    for i, st in enumerate(case.steps):
+        item, act = f"step {i + 1}", _norm_word(st.action)
+        if act in DROPPED_ACTIONS:
+            fixed("step_dropped", item, f"{st.action!r}: Playwright scrolls to an element by itself")
+            continue
+        if act in ACTION_ALIASES:
+            fixed("alias", item, f"action {st.action!r} -> {ACTION_ALIASES[act]!r}")
+            st.action = act = ACTION_ALIASES[act]
+        elif act == "submit" and (st.target or st.locator):
+            fixed("alias", item, "action 'submit' -> 'click' on its target")
+            st.action = act = "click"
+        if act in {"wait", "sleep", "pause"} or (act == "wait_for" and st.data and DURATION.match(str(st.data))):
+            own = _data_target(st.target or st.locator, cx)
+            tid = own.id if own is not None else _next_target(case, i, cx)
+            if tid:
+                fixed("fixed_wait", item, f"fixed wait {st.data or st.action!r} -> wait_for {tid}")
+                steps.append(Step(action="wait_for", target=tid))
+                continue
+        if st.note and FIXED_WAIT.search(st.note) and act not in {"wait", "sleep", "pause"}:
+            fixed("fixed_wait", item, f"note {st.note!r} dropped: Playwright waits for the element itself")
+            st.note = None
+        if act == "goto" and not (st.url or st.data or st.target):
+            tid = _next_target(case, i, cx)
+            page = cx.idx.targets[tid].page if tid else ""
+            if page and "{" not in page:
+                fixed("goto_url", item, f"goto without url -> {page} (the page of {tid})")
+                st.url = page
+        steps.append(st)
+    case.steps = steps
+
+    ids: set = set()
+    for n, a in enumerate(case.assertions, 1):  # the same numbering as _check_case, so repairs name the right item
+        a.id = a.id if a.id and a.id not in ids else f"A{n}" if f"A{n}" not in ids else f"A{n}-{len(ids)}"
+        ids.add(a.id)
+        k = _norm_word(a.kind)
+        if k not in ASSERTION_KINDS and k in KIND_ALIASES:
+            fixed("alias", a.id, f"kind {a.kind!r} -> {KIND_ALIASES[k]!r}")
+            a.kind = KIND_ALIASES[k]
+        src = _norm_word(a.source)
+        if src not in {"task", "kb"} and _CITE_PARTS.match((a.ref or "").strip().strip("[]`").strip()):
+            fixed("source", a.id, f"source {a.source!r} -> 'kb' (the ref is a code citation)")
+            a.source = "kb"
+        if a.fact:
+            problem = _fill_fact(a, case, cx)
+            if problem:
+                out["problems"].append(_problem(case, "fact_invalid", a.id, problem))
+            else:
+                fixed("fact_filled", a.id, f"{a.fact}: {a.source} {a.ref} expected {a.expected!r}")
+        t = _data_target(a.target, cx)
+        if t is not None and t.kind == "field" and a.kind in TEXT_ON_ELEMENT_KINDS:
+            attr = _field_text_attribute(a, cx)
+            if attr in NAME_ATTRIBUTES:  # the hint or title of the input, not what is typed in it
+                fixed("field_text_to_attribute", a.id, f"{a.kind} on input {t.id} reads no text; the literal is its "
+                                                        f"{attr}: kind -> 'attribute' [{attr}]")
+                a.kind, a.attribute = "attribute", attr
+            elif attr in {"label", "aria-labelledby"}:
+                fixed("field_text_to_accessible_name", a.id, f"{a.kind} on input {t.id} reads no text; the literal is its "
+                                                              f"{attr}: kind -> 'accessible_name'")
+                a.kind = "accessible_name"
+            else:
+                fixed("field_text_to_value", a.id, f"{a.kind} on input {t.id} reads no text: kind -> 'value'")
+                a.kind = "value"
+
+    if cx.obligations:
+        known = {o.id for o in cx.obligations}
+        bad = [x for x in case.covers if x not in known]
+        if bad:
+            fixed("unknown_covers_dropped", "case", f"covers {bad} are not planned obligations")
+            case.covers = [x for x in case.covers if x in known]
+        if not case.requirement_ids and case.covers:
+            reqs = sorted({o.requirement_id for o in cx.obligations if o.id in case.covers})
+            if reqs:
+                fixed("requirement_id", "case", f"requirement ids {reqs} from the obligations it covers")
+                case.requirement_ids = reqs
+    if not case.requirement_ids:
+        reqs = sorted({r for tid in _case_target_ids(case, cx) for r in cx.idx.targets[tid].requirement_ids if r in cx.req})
+        if len(reqs) == 1:
+            fixed("requirement_id", "case", f"requirement id {reqs[0]} from the targets it uses")
+            case.requirement_ids = reqs
+    if cx.obligations and not case.covers:
+        inferred = infer_covers(case, cx.obligations)
+        if inferred:
+            fixed("covers_inferred", "case", f"covers {inferred}")
+            case.covers = inferred
+    _add_setting_preconditions(case, cx, fixed)
+
+
+def autofix_cases(cs: CaseSet, brief: ContextBrief, m: UiMap, repo: RepoAtCommit, ledger: Optional[EvidenceLedger],
+                  test_data: Optional[Dict[str, Any]] = None, facts: Optional[Sequence[Any]] = None,
+                  obligations: Optional[Sequence[Any]] = None) -> Dict[str, List[Dict[str, Any]]]:
+    """Repair the cases in place (see `_autofix_case`); returns {warnings: auto_fixed:<code> entries, problems}.
+    `validate_cases(..., autofix=True)` runs this first and keeps its entries in `cs.validation`."""
+    cx = _Ctx(brief, m, repo, ledger, test_data or {}, facts, obligations, autofix=True)
+    out: Dict[str, List[Any]] = {"problems": [], "warnings": []}
+    for case in cs.cases:
+        _autofix_case(case, cx, out)
+    return out
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# the set
+# ----------------------------------------------------------------------------------------------------------------------
+def _obligation_detail(o: Any) -> str:
+    bits = [f"{o.level} {o.type} obligation {o.id} not covered: {o.title}"]
+    if o.target_ids:
+        bits.append(f"targets {o.target_ids}")
+    if o.fact_ids:
+        bits.append(f"facts {o.fact_ids}")
+    if o.data:
+        bits.append(f"data {o.data}")
+    if o.hints:
+        bits.append("hints: " + "; ".join(o.hints[:4]))
+    return ". ".join(bits) + (f". Write a case with \"covers\": [\"{o.id}\"], or add the not_covered entry "
+                              f"{{\"requirement_id\": \"{o.requirement_id}\", \"obligation_id\": \"{o.id}\", "
+                              f"\"reason\": \"{o.id}: <why it cannot be tested on the site>\"}}")
+
+
+def fresh_case_id(base: str, taken: Any) -> str:
+    """`<base>-2`, `<base>-3` ...: the first suffix no case in `taken` uses."""
+    k = 2
+    while f"{base}-{k}" in taken:
+        k += 1
+    return f"{base}-{k}"
+
+
+def unique_case_ids(cases: Sequence[Any]) -> List[Tuple[str, str]]:
+    """Rename repeated case ids in place (the second `C3` becomes `C3-2`, never an id another case has) and return the
+    (old, new) pairs. The designer runs this on its own output too, so the gates, the revision request and the merge of a
+    targeted revision all use the same ids."""
+    taken = {c.id for c in cases}
+    seen: set = set()
+    renamed: List[Tuple[str, str]] = []
+    for c in cases:
+        if c.id in seen:
+            new = fresh_case_id(c.id, taken)
+            renamed.append((c.id, new))
+            c.id = new
+            taken.add(new)
+        seen.add(c.id)
+    return renamed
+
+
+WHOLE_MARKS = {"*", "all", "whole", "requirement"}  # an obligation_id that means the whole requirement (obligations._WHOLE)
+
+
+def not_covered_obligation(n: Any) -> Optional[str]:
+    """The test obligation a `not_covered` entry explains: its `obligation_id`, else an obligation id of its requirement
+    named in the reason (`<requirement>.<kind>.<n>`, the same test obligations._explained uses); None for an entry about
+    the whole requirement."""
+    get = n.get if isinstance(n, dict) else (lambda k, d=None: getattr(n, k, d))
+    oid = str(get("obligation_id") or "").strip()
+    if oid.lower() in WHOLE_MARKS:
+        return None
+    if oid:
+        return oid
+    rid = str(get("requirement_id") or "").strip()
+    m = re.search(r"(?<![\w.])" + re.escape(rid) + r"\.\w+\.\d+\b", str(get("reason") or "")) if rid else None
+    return m.group(0) if m else None
+
+
+def not_covered_key(n: Any) -> Tuple[str, Optional[str]]:
+    """(requirement id, obligation id or None): what one `not_covered` entry is about."""
+    rid = str((n.get("requirement_id") if isinstance(n, dict) else getattr(n, "requirement_id", "")) or "").strip()
+    return rid, not_covered_obligation(n)
+
+
+def whole_requirement_reasons(not_covered: Sequence[Any]) -> set:
+    """Requirement ids with a `not_covered` entry for the WHOLE requirement (not for one of its obligations)."""
+    return {rid for rid, oid in map(not_covered_key, not_covered or []) if oid is None}
+
+
+def not_covered_entries(not_covered: Sequence[Any]) -> List[Dict[str, Any]]:
+    """The entries as dicts that carry `obligation_id` (None for a whole-requirement entry): what check_coverage gets."""
+    out = []
+    for n in not_covered or []:
+        d = dict(n) if isinstance(n, dict) else n.model_dump()
+        whole = str(d.get("obligation_id") or "").strip().lower() in WHOLE_MARKS
+        d["obligation_id"] = "*" if whole else not_covered_obligation(n)  # '*': check_coverage reads it as the whole requirement
+        out.append(d)
+    return out
+
+
+def _judge_key(x: Dict[str, Any]) -> Tuple[str, Optional[str]]:
+    oid = str(x.get("obligation_id") or "").strip()
+    return str(x.get("requirement_id") or "").strip(), (None if not oid or oid.lower() in WHOLE_MARKS else oid)
+
+
+def without_rejected(entries: Sequence[Dict[str, Any]], judge: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The `not_covered` entries (dicts of `not_covered_entries`) minus the ones the judge did not accept: a rejected
+    reason explains nothing. The judge answers per (requirement, obligation) entry; an answer without an obligation_id
+    for a requirement withdraws all its entries that the judge did not accept explicitly."""
+    judge = judge or {}
+    answers = [x for x in judge.get("not_covered") or [] if isinstance(x, dict)]
+    rejected = {_judge_key(x) for x in answers if not x.get("accept", True)}
+    accepted = {_judge_key(x) for x in answers if x.get("accept", True)}
+    answered = {k[0] for k in rejected | accepted}
+    rejected |= {(str(r), None) for r in judge.get("not_covered_rejected") or [] if str(r) not in answered}
+    out = []
+    for e in entries:
+        key = _judge_key(e)
+        if key in rejected or ((key[0], None) in rejected and key not in accepted):
+            continue
+        out.append(e)
+    return out
+
+
+def _check_obligations(cs: CaseSet, cx: _Ctx, out: Dict[str, List[Any]], judge: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Coverage of the planned obligations: a `must` one with no case and no reason is a set-level problem (case ''),
+    a `should` one a warning; a covers id that is not planned is a warning on its case. The `not_covered` entries the
+    judge did not accept (`judge`: its last answer) explain nothing."""
+    from src.qa_gen.agentic.obligations import check_coverage
+
+    res = check_coverage(cs.cases, cx.obligations, without_rejected(not_covered_entries(cs.not_covered), judge))
+    by_id = {o.id: o for o in cx.obligations}
+    must, should = [], []
+    for p in res["problems"]:
+        if p["code"] == "unknown_obligation":
+            out["warnings"].append(p)
+            continue
+        o = by_id.get(p["item"])
+        must.append(p["item"])
+        out["problems"].append({**p, "case": "", "detail": _obligation_detail(o) if o else p["detail"]})
+    for w in res["warnings"]:
+        if w["code"] == "obligation_not_covered":
+            should.append(w["item"])
+            o = by_id.get(w["item"])
+            w = {**w, "case": "", "detail": _obligation_detail(o) if o else w["detail"]}
+        out["warnings"].append(w)
+    return {"planned": len(cx.obligations), "must": sum(1 for o in cx.obligations if o.level == "must"),
+            "covered": {k: v for k, v in res["covered"].items() if v}, "explained": res["explained"],
+            "inferred": res["inferred"], "not_covered_must": must, "not_covered_should": should}
+
+
+def recheck_obligations(cs: CaseSet, judge: Optional[Dict[str, Any]]) -> None:
+    """Redo the obligation coverage of an already validated `cs` with the judge's answer (`judge`): a `not_covered` entry it
+    rejected explains nothing, so its obligation is a set-level problem again. Only the obligation part of
+    `cs.validation` changes; nothing changes when the judge rejected nothing."""
+    from types import SimpleNamespace
+
+    from src.qa_gen.agentic.obligations import Obligation
+
+    v = cs.validation
+    if not cs.obligations or v.get("obligations") is None:
+        return
+    cx = SimpleNamespace(obligations=[Obligation.model_validate(o) for o in cs.obligations])
+    out: Dict[str, List[Any]] = {"problems": [], "warnings": []}
+    report = _check_obligations(cs, cx, out, judge)  # type: ignore[arg-type]
+    if report == v["obligations"]:
+        return
+
+    def mine(p: Dict[str, Any]) -> bool:  # the set-level obligation entries, which this call recomputes
+        return p.get("code") == "obligation_not_covered" and not p.get("case")
+
+    v["problems"] = [p for p in v.get("problems", []) if not mine(p)] + [p for p in out["problems"] if mine(p)]
+    v["warnings"] = [p for p in v.get("warnings", []) if not mine(p)] + [p for p in out["warnings"] if mine(p)]
+    counts: Dict[str, int] = {}
+    for p in v["problems"]:
+        counts[p["code"]] = counts.get(p["code"], 0) + 1
+    v["problem_counts"] = counts
+    v["obligations"] = report
+    v["ok"] = (not v["problems"] and not v.get("requirements_not_covered") and not v.get("requirements_need_question")
+               and not v.get("unknown_not_covered_ids"))
+
+
+def validate_cases(cs: CaseSet, brief: ContextBrief, m: UiMap, repo: RepoAtCommit, ledger: Optional[EvidenceLedger],
+                   test_data: Optional[Dict[str, Any]] = None, facts: Optional[Sequence[Any]] = None,
+                   obligations: Optional[Sequence[Any]] = None, autofix: bool = False,
+                   judge: Optional[Dict[str, Any]] = None) -> CaseSet:
+    """Run the gates on `cs` in place: per-case problems and warnings go to `case.review` and `cs.validation`.
+    `facts` (expected_facts.harvest) let assertions name a fact and let a literal move to a fact's line; `obligations`
+    (obligations.plan) add the coverage check (`judge`: the judge's last answer, whose rejected `not_covered` entries
+    explain no obligation); `autofix` repairs first what code can (`autofix_cases`)."""
+    cx = _Ctx(brief, m, repo, ledger, test_data or {}, facts, obligations, autofix)
+    out: Dict[str, List[Any]] = {"problems": [], "warnings": []}
+    unique_case_ids(cs.cases)
+    if autofix:
+        for case in cs.cases:
+            _autofix_case(case, cx, out)
+    sigs: Dict[str, str] = {}
+    for case in cs.cases:
+        _check_case(case, cx, out)
+        sig = _signature(case)
+        if case.steps and sig in sigs:
+            out["problems"].append(_problem(case, "duplicate_case", "case", f"same steps and checks as {sigs[sig]}"))
+        sigs.setdefault(sig, case.id)
+    obligation_report = _check_obligations(cs, cx, out, judge) if cx.obligations else None
+    for case in cs.cases:
+        case.review["gate_problems"] = [p for p in out["problems"] if p["case"] == case.id]
+        case.review["gate_warnings"] = [p for p in out["warnings"] if p["case"] == case.id]
+
+    cov: Dict[str, List[str]] = {r.id: [] for r in brief.requirements}
+    for case in cs.cases:
+        for r in case.requirement_ids:
+            cov.setdefault(r, []).append(case.id)
+    reasons = whole_requirement_reasons(cs.not_covered)  # an entry for one obligation does not excuse the requirement
+    unknown_nc = [n.requirement_id for n in cs.not_covered if n.requirement_id not in cx.req]
+    not_covered, need_question = [], []
+    for r in brief.requirements:
+        if r.id in reasons:
+            continue
+        if r.status == "unclear":
+            if not any(c.needs_clarification for c in cs.cases if r.id in c.requirement_ids):
+                need_question.append(r.id)
+        elif not cov.get(r.id):
+            not_covered.append(r.id)
+    cs.coverage = cov
+    by_code: Dict[str, int] = {}
+    for p in out["problems"]:
+        by_code[p["code"]] = by_code.get(p["code"], 0) + 1
+    fixes: Dict[str, int] = {}
+    for w in out["warnings"]:
+        if w["code"].startswith("auto_fixed:"):
+            fixes[w["code"]] = fixes.get(w["code"], 0) + 1
+    cs.validation = {
+        "cases_in": len(cs.cases),
+        "problems": out["problems"], "warnings": out["warnings"], "problem_counts": by_code,
+        "requirements_not_covered": not_covered, "requirements_need_question": need_question,
+        "unknown_not_covered_ids": unknown_nc,
+        "data_generated": sorted({v for c in cs.cases for v in c.data_generated}),
+        "resolve_live": sorted({w["detail"].split(" ")[0] for w in out["warnings"] if w["code"] == "resolve_live"}),
+    }
+    if autofix:
+        cs.validation["auto_fixed"] = fixes
+    if obligation_report is not None:
+        cs.validation["obligations"] = obligation_report
+    cs.validation["ok"] = not out["problems"] and not not_covered and not need_question and not unknown_nc
+    return cs
+
+
+def case_issues(cs: CaseSet, judge: Optional[Dict[str, Any]] = None) -> Dict[str, List[str]]:
+    """Per case id: its gate problems and (when given) the judge's problems with it, as revision instructions."""
+    out: Dict[str, List[str]] = {}
+    for p in cs.validation.get("problems", []):
+        if p.get("case"):
+            out.setdefault(p["case"], []).append(f"{p['item']}: {p['detail']}")
+    for c in (judge or {}).get("cases", []):
+        if c.get("verdict") == "approve" and not c.get("bad_assertions"):
+            continue
+        why = "; ".join(c.get("problems") or []) or "the judge asked for changes"
+        bad = "; ".join(f"{b.get('id')}: {b.get('reason')}" for b in c.get("bad_assertions") or [])
+        out.setdefault(c["case_id"], []).append(f"(judge: {c.get('verdict')}): {why}" + (f" | assertions: {bad}" if bad else ""))
+    return out
+
+
+def set_issues(cs: CaseSet, judge: Optional[Dict[str, Any]] = None) -> List[str]:
+    """Problems of the set, not of one case: uncovered obligations and requirements, questions owed, unknown not_covered
+    ids, and (when given) the judge's coverage gaps and rejected not_covered reasons."""
+    v = cs.validation
+    out: List[str] = [f"{p['item']}: {p['detail']}" for p in v.get("problems", []) if not p.get("case")]
+    for r in v.get("requirements_not_covered", []):
+        out.append(f"{r}: no case and no entry in `not_covered`. Write a case for it, a case with needs_clarification, "
+                   "or say in `not_covered` why it cannot be tested on the site.")
+    for r in v.get("requirements_need_question", []):
+        out.append(f"{r}: the brief marks it unclear (neither the task nor the code says what should happen). Write a case "
+                   "for it with `needs_clarification` holding the question for a person, or say in `not_covered` why it "
+                   "cannot be tested on the site.")
+    for r in v.get("unknown_not_covered_ids", []):
+        out.append(f"not_covered names {r}, which is not a requirement of the brief.")
+    if judge:
+        for g in judge.get("coverage_gaps", []):
+            out.append(f"{g['requirement_id']} (judge, coverage gap): {g['missing']}")
+        listed = {p.get("item") for p in v.get("problems", []) if not p.get("case")}  # already said above
+        for x in judge.get("not_covered", []):
+            if not x.get("accept", True):
+                what = x.get("obligation_id") or x["requirement_id"]
+                if what in listed:
+                    continue
+                out.append(f"{what} (judge): the `not_covered` reason is not accepted ({x.get('reason')}); "
+                           "write a case for it")
+    return out
+
+
+def issues_for_revision(cs: CaseSet, judge: Optional[Dict[str, Any]] = None) -> List[str]:
+    """The gate problems (and the judge's verdicts, when given) as instructions for the designer's revision turn: the
+    problems of each case, then those of the set."""
+    return [f"{cid} {text}" for cid, items in case_issues(cs, judge).items() for text in items] + set_issues(cs, judge)
+
+
+def set_from_output(out: DesignerOutput, brief: ContextBrief, m: UiMap, stage: Dict[str, Any],
+                    test_data: Optional[Dict[str, Any]] = None) -> CaseSet:
+    td = test_data or {}
+    return CaseSet(
+        run_id=brief.run_id, project=brief.project, kb={k: (brief.kb or {}).get(k) for k in ("snapshot", "commit", "theme")},
+        stage=stage, task=brief.task, base_url=brief.url,
+        requirements=[{"id": r.id, "status": r.status, "text": r.text, "task_quote": r.task_quote} for r in brief.requirements],
+        test_data={"data": td.get("data") or {}, "secrets": td.get("secrets") or [], "source": td.get("source")},
+        cases=[c.model_copy(deep=True) for c in out.cases],
+        not_covered=[n.model_copy(deep=True) for n in out.not_covered],
+        not_ui_testable=[n.model_dump() for n in brief.not_ui_testable],
+    )

@@ -302,7 +302,8 @@ def test_repeated_reads_get_a_reminder_and_skip_the_budget():
     assert once.before_tool(tool, {"ref": "a.php", "start_line": 1, "end_line": 50}, None) is None
     once.after_tool(tool, {"ref": "a.php"}, None, {"citation": f"a.php:1-50@{C}"})
     again = once.before_tool(tool, {"ref": "a.php", "start_line": 5, "end_line": 9}, None)
-    assert again["already_read"] and again["citation"] == f"a.php:1-50@{C}"
+    # the reminder cites exactly the requested lines (inside what was read), so the model need not ask again
+    assert again["already_read"] and again["citation"] == f"a.php:5-9@{C}"
     assert once.before_tool(tool, {"ref": "a.php", "start_line": 40, "end_line": 90}, None) is None
     assert once.before_tool(SimpleNamespace(name="search"), {}, None) is None
 

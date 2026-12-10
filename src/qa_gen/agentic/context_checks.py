@@ -25,7 +25,7 @@ from src.ingestion.git_ingestor import _run_git
 from src.qa_gen.agentic.models import ContextBrief, Requirement
 from src.retrieval.evidence import EvidenceLedger, parse_citation
 
-_WORD = re.compile(r"[a-z0-9]+")
+_WORD = re.compile(r"[^\W_]+")  # letters and digits of any script
 _NUMBER = re.compile(r"(?<![\w.])(\d{1,6})(?![\w.])")
 _DOUBLE_QUOTED = re.compile(r"[\"“”]([^\"“”]{3,160})[\"“”]")
 _SINGLE_QUOTED = re.compile(r"'([^']{3,160})'")

@@ -31,7 +31,7 @@ from src.config import ROOT_DIR, AppSettings, get_settings
 log = logging.getLogger("qa_agentic_ai.mcp")
 
 KNOWN_AGENTS = ("qa_knowledge_agent", "ba_specialist_agent", "tech_lead_specialist_agent", "qa_troubleshooter_agent", "teacher_agent",
-                "testgen_researcher")
+                "testgen_researcher", "testgen_explorer", "testgen_designer", "testgen_judge")
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _WINDOWS_SHIMS = {"npx", "npm", "pnpm", "yarn", "uvx"}
 

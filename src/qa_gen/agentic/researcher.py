@@ -8,16 +8,23 @@ that is kept visible in `validation` (citations removed, requirements left `uncl
 """
 
 import asyncio
+import contextlib
+import functools
+import hashlib
+import inspect
 import json
 import os
 import re
 import sys
+import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from types import SimpleNamespace
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from pydantic import ValidationError
 
 from src.qa_gen.agentic.models import ResearcherOutput
+from src.retrieval.evidence import code_citation, normalize_path
 
 AGENT_NAME = "testgen_researcher"
 _FENCE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.S)
@@ -26,6 +33,13 @@ _FENCE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.S)
 def _env_int(name: str, default: int, low: int) -> int:
     try:
         return max(low, int(os.getenv(name, str(default))))
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float, low: float) -> float:
+    try:
+        return max(low, float(os.getenv(name, str(default))))
     except ValueError:
         return default
 
@@ -48,6 +62,32 @@ def call_timeout() -> int:
 def run_seconds() -> int:
     """Wall-clock limit for the researcher. When it is reached the best answer so far is kept."""
     return _env_int("QA_RESEARCHER_SECONDS", 900, 60)
+
+
+def llm_retries() -> int:
+    """Retries of one model request after a rate limit (429) or an API error. Seen live: both stage 2 re-runs stopped at the
+    first 429 of the provider (2026-12-09)."""
+    return _env_int("QA_LLM_RETRIES", 8, 0)
+
+
+def bound_model(model: Any) -> Any:
+    """Per-request limits of a LiteLLM model of ADK: a timeout (LiteLLM waits 6000 s by default) and retries on 429.
+
+    The project's FallbackLiteLlm retries transient errors itself (Retry-After, back-off time reported to the stage
+    Deadline; src/providers/model_fallback.py), so LiteLLM's own retries are switched off for it (num_retries 0, which
+    also sets the OpenAI client's max_retries to 0): two retry layers would multiply the requests and hide the waits.
+    Any other LiteLLM model keeps LiteLLM's retries (QA_LLM_RETRIES)."""
+    extra = getattr(model, "_additional_args", None)
+    if isinstance(extra, dict):
+        if extra.get("timeout") is None or getattr(model, "_qa_default_timeout", False):  # the wrapper's generic default
+            extra["timeout"] = call_timeout()
+            if getattr(model, "_qa_default_timeout", False):
+                model._qa_default_timeout = False
+        if getattr(model, "_qa_owns_retries", False):
+            extra["num_retries"] = 0
+        elif llm_retries():
+            extra.setdefault("num_retries", llm_retries())
+    return model
 
 
 def run_budget(max_calls: int) -> Any:
@@ -100,6 +140,12 @@ def summarize_call(name: str, args: Dict[str, Any], result: Any) -> Dict[str, An
         return entry
     if result.get("error"):
         entry["error"] = str(result["error"])[:200]
+    if result.get("already_read"):
+        entry["skipped"] = "already_read"
+    elif result.get("repeated_call"):
+        entry["skipped"] = "repeated_call"
+    elif result.get("error") and result.get("budget") is not None:
+        entry["skipped"] = "budget"
     if name == "search":
         entry["top_hits"] = [h.get("citation") or h.get("symbol_or_path") for h in (result.get("results") or [])[:6]]
     elif name == "read_source":
@@ -110,73 +156,904 @@ def summarize_call(name: str, args: Dict[str, Any], result: Any) -> Dict[str, An
         entry["keys"] = [k for k, v in result.items() if isinstance(v, list) and v][:6]
     elif name == "form_rules":
         entry["messages"] = [r.get("message_citation") for r in (result.get("rules") or []) if r.get("message_citation")]
+    elif name == "ui_scan":
+        entry["file"] = result.get("file")
+        entry["elements"] = len(result.get("elements") or [])
     elif name == "customizations":
         entry["files"] = len(result.get("files") or result.get("items") or [])
     return entry
 
 
+def _read_range(start: Any, end: Any) -> Tuple[int, int]:
+    """read_source's own range rule (src/retrieval/tools.py), imported late: that module pulls in the database layer."""
+    from src.retrieval.tools import resolve_read_range
+
+    return resolve_read_range(start, end)
+
+
+def _split_ref(ref: Any) -> Tuple[str, Optional[int], Optional[int]]:
+    from src.retrieval.tools import split_ref_range
+
+    return split_ref_range(str(ref or ""))
+
+
+_NON_FILE_REF = ("u_", "brd_page:", "doc:", "wiki:")
+_CITATION = re.compile(r"^(?P<path>.+?):(?P<a>\d+)(?:\s*-\s*(?P<b>\d+))?(?:@(?P<commit>[0-9a-fA-F]{6,40}))?$")
+
+
+def read_key(ref: Any) -> Optional[str]:
+    """The file a read_source `ref` names, in one spelling: '@commit', a ':a-b' / '#La-Lb' range, leading '/' and './' and
+    backslashes removed. None for refs that are not files (unit ids, BRD pages, wiki: refs). Why: the cache keyed on the raw
+    ref, so 'x.phtml:14-51' (27 calls in one live run) and '/x.phtml' never matched the 'x.phtml' that was read."""
+    raw = str(ref or "").strip().strip("`")
+    if not raw or raw.lower().startswith(_NON_FILE_REF):
+        return None
+    path, _a, _b = _split_ref(raw)
+    return normalize_path(path) or None
+
+
+def _parse_citation(citation: Any) -> Optional[Tuple[str, int, int, Optional[str]]]:
+    m = _CITATION.match(str(citation or "").strip())
+    if not m:
+        return None
+    a = int(m.group("a"))
+    return normalize_path(m.group("path")), a, int(m.group("b") or a), m.group("commit")
+
+
+def _merge(intervals: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    out: List[Tuple[int, int]] = []
+    for a, b in sorted(intervals):
+        if out and a <= out[-1][1] + 1:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
+
+
+def _covers(intervals: List[Tuple[int, int]], a: int, b: int) -> bool:
+    """True when every line a..b is inside the union of the intervals (two adjacent reads together cover a range)."""
+    return any(x <= a and b <= y for x, y in _merge(intervals))
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# argument normalisation (first before_tool callback)
+# ----------------------------------------------------------------------------------------------------------------------
+# Other names models use for a parameter. An alias is applied only when the tool HAS the canonical parameter and does NOT
+# have a parameter with the alias name, so the same table is safe for every tool. ADK drops unknown arguments without
+# telling the model: the designer sent `end` 15 times and always got the default range.
+ARG_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "end_line": ("end", "endLine", "endline", "stop", "to", "last_line", "line_end", "line_to", "end_line_number",
+                 "lineEnd", "last", "until", "end_lineno"),
+    "start_line": ("start", "from", "line", "first_line", "line_start", "startLine", "startline", "start_line_number",
+                   "lineStart", "first", "begin", "start_lineno"),
+    "ref": ("path", "file", "file_path", "filepath", "filename", "citation", "source", "file_name"),
+    "path": ("file", "template", "ref", "file_path", "filepath", "template_path", "filename", "citation", "file_name"),
+    "around_line": ("line", "line_number", "lineno", "near_line", "near", "around", "start_line", "focus_line"),
+    "query": ("q", "search_query", "query_text", "text", "keywords", "search"),
+    "top_k": ("k", "limit", "max_results", "num_results", "n"),
+    "project_id": ("project", "projectId", "project_name"),
+}
+_RANGE_VALUE = re.compile(r"^\s*L?(\d+)\s*(?:[-–:,]|\.\.)?\s*L?(\d+)?\s*$")
+_INT = re.compile(r"-?\d+")
+
+
+def tool_params(tool: Any) -> Optional[Dict[str, str]]:
+    """Parameter name -> annotation text of a tool (a FunctionTool's function, or its declaration); None when unknown."""
+    params: Optional[Dict[str, str]] = None
+    func = getattr(tool, "func", None)
+    if callable(func):
+        try:
+            sig = inspect.signature(func)  # follows __wrapped__ of @sandboxed tools to the real parameters
+            params = {k: str(v.annotation) for k, v in sig.parameters.items()
+                      if k not in {"tool_context", "self"} and v.kind not in (v.VAR_POSITIONAL, v.VAR_KEYWORD)}
+        except (TypeError, ValueError):
+            params = None
+    if params is None:
+        try:
+            decl = tool._get_declaration()  # MCP and other declared tools
+            props = getattr(getattr(decl, "parameters", None), "properties", None) or {}
+            if not props:
+                props = (getattr(decl, "parameters_json_schema", None) or {}).get("properties") or {}
+            params = {k: str(getattr(v, "type", None) or (v.get("type") if isinstance(v, dict) else "")) for k, v in props.items()} or None
+        except Exception:  # noqa: BLE001 - a tool without a readable declaration is left alone
+            params = None
+    return params
+
+
+def _is_int_param(annotation: str) -> bool:
+    a = annotation.lower()
+    return bool(re.search(r"\bint\b|integer", a)) and "list" not in a and "dict" not in a
+
+
+def _is_bool_param(annotation: str) -> bool:
+    return "bool" in annotation.lower()
+
+
+def _to_int(value: Any) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    m = _INT.search(str(value))
+    return int(m.group(0)) if m else None
+
+
+def _call_key(tool_context: Any, args: Dict[str, Any]) -> Any:
+    return getattr(tool_context, "function_call_id", None) or id(args)
+
+
+class ArgNormalizer:
+    """before_tool callback (first in the chain): rewrites the model's arguments IN PLACE into the tool's real parameters.
+    ADK hands the same dict to the later callbacks and to the tool, so the repeat cache, the loop guard and the tool all see
+    one canonical form. Renamed and dropped arguments are reported back to the model (`args_note` on the result) and in the
+    call log (`ignored_args`), so a wrong name is corrected once instead of being retried."""
+
+    def __init__(self, log: Optional["CallLog"] = None) -> None:
+        self.log = log
+        self._notes: Dict[Any, Dict[str, Any]] = {}
+        self._lock = threading.Lock()
+
+    def normalize(self, tool: Any, args: Dict[str, Any]) -> Dict[str, Any]:
+        """Normalise `args` in place; returns the note ({renamed, ignored_args, unparsed}) - empty when nothing changed."""
+        params = tool_params(tool)
+        note: Dict[str, Any] = {}
+        if params is None or not isinstance(args, dict):
+            return note
+        renamed: Dict[str, str] = {}
+        ignored: Dict[str, Any] = {}
+        for key in [k for k, v in args.items() if v is None or (isinstance(v, str) and not v.strip())]:
+            args.pop(key)  # '' / None mean "not given": the tool default applies
+        for canonical, aliases in ARG_ALIASES.items():
+            if canonical not in params:
+                continue
+            for alias in aliases:
+                if alias in params or alias not in args:
+                    continue
+                value = args.pop(alias)
+                if canonical in args:
+                    ignored[alias] = value
+                else:
+                    args[canonical] = value
+                    renamed[alias] = canonical
+        has_range = "start_line" in params and "end_line" in params
+        if has_range and "lines" in args and "lines" not in params:  # lines: '12-40' / [12, 40] / 12
+            value = args.pop("lines")
+            a, b = self._range_value(value)
+            if a is not None and "start_line" not in args:
+                args["start_line"] = a
+                if b is not None and "end_line" not in args:
+                    args["end_line"] = b
+                renamed["lines"] = "start_line/end_line"
+            else:
+                ignored["lines"] = value
+        if has_range or "around_line" in params:  # a line-addressed file tool: its ref / path names a file
+            for ref_key in ("ref", "path"):
+                if ref_key in params and isinstance(args.get(ref_key), str):
+                    if self._clean_ref(args, ref_key, has_range):
+                        renamed[f"{ref_key} range"] = "start_line/end_line"
+        unparsed: Dict[str, Any] = {}
+        for key, annotation in params.items():
+            if key not in args:
+                continue
+            value = args[key]
+            if _is_int_param(annotation):
+                if isinstance(value, int) and not isinstance(value, bool):
+                    continue
+                number = _to_int(value)
+                if number is None:
+                    unparsed[key] = args.pop(key)
+                else:
+                    args[key] = number
+            elif _is_bool_param(annotation) and isinstance(value, str):
+                args[key] = value.strip().lower() in {"true", "1", "yes", "on"}
+        if has_range and isinstance(args.get("start_line"), int) and isinstance(args.get("end_line"), int) \
+                and args["end_line"] < args["start_line"]:
+            args["start_line"], args["end_line"] = args["end_line"], args["start_line"]
+        for key in [k for k in args if k not in params]:
+            ignored[key] = args.pop(key)
+        if renamed:
+            note["renamed"] = renamed
+        if ignored:
+            note["ignored_args"] = ignored
+        if unparsed:
+            note["unparsed"] = unparsed
+        return note
+
+    @staticmethod
+    def _range_value(value: Any) -> Tuple[Optional[int], Optional[int]]:
+        if isinstance(value, (list, tuple)) and value:
+            a = _to_int(value[0])
+            return a, (_to_int(value[1]) if len(value) > 1 else None)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value, None
+        m = _RANGE_VALUE.match(str(value or ""))
+        if not m:
+            return None, None
+        return int(m.group(1)), (int(m.group(2)) if m.group(2) else None)
+
+    @staticmethod
+    def _clean_ref(args: Dict[str, Any], key: str, has_range: bool) -> bool:
+        """Strip a ':a-b' range off the file ref. The range becomes start_line/end_line with read_source's own rule: when
+        no end_line is given and start_line is missing or its default 1 (models often send the defaults). Returns True when
+        it overrode an explicit start_line=1 (the note tells the model)."""
+        raw = args[key].strip().strip("`")
+        if raw.lower().startswith(_NON_FILE_REF):
+            args[key] = raw
+            return False
+        path, a, b = _split_ref(raw)
+        args[key] = normalize_path(path) or raw
+        if not has_range or a is None or "end_line" in args:
+            return False
+        given = "start_line" in args
+        start = _to_int(args.get("start_line"))
+        if given and start is not None and start > 1:  # read_source treats 0, a negative or no number as missing
+            return False
+        args["start_line"], args["end_line"] = a, b
+        if b is None:
+            args.pop("end_line")
+        return given
+
+    def before_tool(self, tool: Any, args: Dict[str, Any], tool_context: Any) -> None:
+        note = self.normalize(tool, args)
+        if note:
+            with self._lock:
+                if len(self._notes) > 256:  # notes whose after_tool never came (a crashed call)
+                    self._notes.clear()
+                self._notes[_call_key(tool_context, args)] = note
+        return None
+
+    def take(self, tool_context: Any, args: Dict[str, Any]) -> Dict[str, Any]:
+        """The note of this call (once): the call log copies it into the kb_calls entry."""
+        with self._lock:
+            return self._notes.pop(_call_key(tool_context, args), {})
+
+    def peek(self, tool_context: Any, args: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            return dict(self._notes.get(_call_key(tool_context, args), {}))
+
+    def after_tool(self, tool: Any, args: Dict[str, Any], tool_context: Any, tool_response: Any) -> None:
+        """Tell the model which of its argument names were wrong (in place: a non-None return would end the chain)."""
+        note = self.peek(tool_context, args)
+        if not note or not isinstance(tool_response, dict):
+            return None
+        params = ", ".join((tool_params(tool) or {}).keys())
+        parts = [f"'{k}' was read as {v}" for k, v in (note.get("renamed") or {}).items()]
+        parts += [f"'{k}' is not a parameter and was ignored" for k in (note.get("ignored_args") or {})]
+        parts += [f"'{k}'={v!r} is not a number and was ignored" for k, v in (note.get("unparsed") or {}).items()]
+        tool_response["args_note"] = (f"{getattr(tool, 'name', 'tool')} parameters are: {params}. " + "; ".join(parts) + ".")
+        return None
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# repeat reads
+# ----------------------------------------------------------------------------------------------------------------------
 class ReadOnce:
-    """before_tool callback: a read_source of a range this run already read gets a short reminder instead of the text again.
+    """before_tool callback: a read_source of lines this run already has gets a short reminder instead of the text again.
+
+    What counts as read: the union of every range read_source returned for the file (and ranges a stage marks with
+    `mark_read` because it put that code in the prompt). A ui_scan does not count: it returns element rows, not the file's
+    text. Paths are compared in one spelling (`read_key`), the request's range is worked
+    out with read_source's own rule (`resolve_read_range`) and clipped to the file length once it is known. The reminder
+    carries the citation of exactly the requested lines, so the model can cite them without asking again.
+
     It runs before the budget counter, so the first `free_repeats` repeats cost no budget (models re-read the same lines
     many times otherwise). Later repeats still get the reminder but are charged to the budget: seen live, a model called
     the same read 171 times in a row, and a free reminder never ended that loop."""
 
     def __init__(self, free_repeats: Optional[int] = None, charge: Any = None) -> None:
-        self.read: Dict[str, List[Tuple[int, int, str]]] = {}
+        self.read: Dict[str, List[Tuple[int, int]]] = {}
+        self.lengths: Dict[str, int] = {}
+        self.commits: Dict[str, str] = {}
         self.repeats = 0
         self.free_repeats = _env_int("QA_RESEARCHER_FREE_REPEATS", 6, 0) if free_repeats is None else free_repeats
         self.charge = charge  # the budget's before_tool: counts the call, returns its error once the budget is spent
         self._same: Dict[Tuple[str, int, int], int] = {}
+        self._lock = threading.RLock()
 
+    # -- state -----------------------------------------------------------------------------------------------------------
+    def mark_read(self, path: str, start: int, end: int, commit: Optional[str] = None, file_lines: Optional[int] = None) -> None:
+        """Record lines start..end of `path` as already in the conversation (a stage may call this for code it put in the
+        prompt, so the model is not charged for reading it again)."""
+        key = read_key(path)
+        if not key:
+            return
+        with self._lock:
+            if file_lines:
+                self.lengths[key] = int(file_lines)
+            a, b = max(1, int(start)), int(end)
+            if key in self.lengths:
+                b = min(b, self.lengths[key])
+            if b >= a:
+                self.read[key] = _merge(self.read.get(key, []) + [(a, b)])
+            if commit:
+                self.commits[key] = str(commit)
+
+    def covers(self, path: str, start: Any = None, end: Any = None) -> bool:
+        """True when the read_source call (path, start, end) would return only lines this run already read."""
+        return self._requested(path, start, end)[1] is not None
+
+    def _requested(self, ref: Any, start: Any, end: Any) -> Tuple[Optional[str], Optional[Tuple[int, int]]]:
+        key = read_key(ref)
+        if not key:
+            return None, None
+        a, b = _read_range(start, end)
+        with self._lock:
+            n = self.lengths.get(key)
+            if n is not None:
+                if a > n:  # past the end: let read_source say how long the file is
+                    return key, None
+                b = min(b, n)
+            return key, ((a, b) if _covers(self.read.get(key, []), a, b) else None)
+
+    # -- callbacks -------------------------------------------------------------------------------------------------------
     def before_tool(self, tool: Any, args: Dict[str, Any], tool_context: Any) -> Optional[Dict[str, Any]]:
         if getattr(tool, "name", "") != "read_source":
             return None
-        ref = str(args.get("ref") or "")
-        start = int(args.get("start_line") or 1)
-        end = int(args.get("end_line") or start + 299)
-        for a, b, citation in self.read.get(ref, []):
-            if a <= start and end <= b:
-                self.repeats += 1
-                if self.repeats > self.free_repeats and self.charge is not None:
-                    spent = self.charge(tool, args, tool_context)
-                    if spent is not None:
-                        return spent
-                times = self._same[(ref, start, end)] = self._same.get((ref, start, end), 0) + 1
-                note = (f"You already read {ref} lines {a}-{b} in this run; the text is earlier in this conversation. "
-                        "Cite inside that range (narrow it if you need), or read a different range.")
-                if times >= 3:
-                    note = (f"STOP: this is call {times + 1} of the same read. You have this text already. "
-                            "Do not call read_source for it again; write the final JSON object now.")
-                return {"already_read": True, "citation": citation, "note": note}
-        return None
+        start, end = args.get("start_line"), args.get("end_line")
+        ref = args.get("ref")
+        _path, ref_a, ref_b = _split_ref(ref)
+        if ref_a is not None and start is None and end is None:  # a range inside the ref, not yet normalised
+            start, end = ref_a, ref_b
+        key, rng = self._requested(ref, start, end)
+        if key is None or rng is None:
+            return None
+        a, b = rng
+        with self._lock:
+            self.repeats += 1
+            repeats = self.repeats
+            times = self._same[(key, a, b)] = self._same.get((key, a, b), 0) + 1
+            commit = self.commits.get(key)
+        if repeats > self.free_repeats and self.charge is not None:
+            spent = self.charge(tool, args, tool_context)
+            if spent is not None:
+                return spent
+        citation = code_citation(key, a, b, commit)
+        note = (f"You already read {key} lines {a}-{b} in this run; the text is earlier in this conversation. "
+                f"Cite {citation} (or any range inside it), or read a different range.")
+        if times >= 3:
+            note = (f"STOP: this is call {times + 1} of the same read. You have this text already. "
+                    "Do not call read_source for it again; write the final JSON object now.")
+        return {"already_read": True, "citation": citation, "note": note}
 
     def after_tool(self, tool: Any, args: Dict[str, Any], tool_context: Any, tool_response: Any) -> None:
-        if getattr(tool, "name", "") != "read_source" or not isinstance(tool_response, dict):
+        name = getattr(tool, "name", "")
+        if not isinstance(tool_response, dict) or tool_response.get("already_read") or tool_response.get("repeated_call"):
             return None
-        m = re.search(r":(\d+)-(\d+)@", str(tool_response.get("citation") or ""))
-        if m:
-            self.read.setdefault(str(args.get("ref") or ""), []).append((int(m.group(1)), int(m.group(2)), tool_response["citation"]))
+        if name == "read_source":
+            if tool_response.get("error"):
+                if tool_response.get("file_lines") is not None and read_key(args.get("ref")):
+                    with self._lock:
+                        self.lengths[read_key(args.get("ref"))] = int(tool_response["file_lines"])
+                return None
+            parsed = _parse_citation(tool_response.get("citation"))
+            if parsed:
+                path, a, b, commit = parsed
+                n = tool_response.get("file_lines")
+                if n is None and not tool_response.get("truncated"):
+                    _req_a, req_b = _read_range(args.get("start_line"), args.get("end_line"))
+                    if b < req_b and "end_line" in args:  # fewer lines than asked: the file ends at b
+                        n = b
+                self.mark_read(path, a, b, commit, n)
+        # ui_scan is NOT a read: it returns element rows (tag, id, label, locators), not the template text (PHP branches,
+        # messages outside elements, scripts). Marking its file as read refused the later read_source of those lines with
+        # "the text is earlier in this conversation", which was false.
         return None
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# forcing the final answer (loops, time)
+# ----------------------------------------------------------------------------------------------------------------------
+FINAL_NOW = ("STOP USING TOOLS ({reason}). Tools are no longer available. Reply now with your final output - the JSON "
+             "object described in your instructions, complete - built only from what earlier tool results returned. "
+             "Where that evidence is missing, say so in the output the way your instructions describe.")
+
+
+def _budget_of(log_or_budget: Any) -> Any:
+    return log_or_budget.budget if isinstance(log_or_budget, CallLog) else log_or_budget
+
+
+def _used(budget: Any) -> int:
+    used = getattr(budget, "used", None)
+    if callable(used):
+        return int(used())
+    counts = getattr(budget, "_counts", None) or {}
+    return max(counts.values(), default=0)
+
+
+def force_final(log_or_budget: Any, reason: str = "final answer forced") -> None:
+    """Make the next model request of this run a tool-less 'answer now' request: the budget's cap drops to the calls used
+    so far (ToolBudget then refuses further calls), and the guarded before_model strips the tools and tells the model why.
+    Raising `max_calls` again (`grant_calls`) lifts it, e.g. for a revision round."""
+    budget = _budget_of(log_or_budget)
+    log = log_or_budget if isinstance(log_or_budget, CallLog) else getattr(budget, "_qa_log", None)
+    if budget is not None:
+        used = _used(budget)
+        budget.max_calls = min(budget.max_calls, used) if budget.max_calls > 0 else used
+        budget._qa_forced_at = budget.max_calls
+        budget._qa_forced_reason = reason
+    if log is not None:
+        log.final_forced = log.final_forced or reason
+        log.events.append({"event": "final_forced", "reason": reason, "after_calls": len(log.calls)})
+        if log.progress:
+            print(f"[{log.label}] final answer forced: {reason}", file=sys.stderr, flush=True)
+
+
+def is_forced(log_or_budget: Any) -> bool:
+    """True while the final answer is forced (until `grant_calls` raises the cap again)."""
+    budget = _budget_of(log_or_budget)
+    if budget is None:
+        return bool(isinstance(log_or_budget, CallLog) and log_or_budget.final_forced)
+    at = getattr(budget, "_qa_forced_at", None)
+    return at is not None and budget.max_calls <= at
+
+
+def forced_reason(log_or_budget: Any) -> str:
+    return str(getattr(_budget_of(log_or_budget), "_qa_forced_reason", "") or "final answer forced")
+
+
+def grant_calls(log_or_budget: Any, extra: int) -> None:
+    """Give a later turn `extra` more tool calls on top of what was used (lifts a forced final answer; the deadline check in
+    before_model forces it again if time is up)."""
+    budget = _budget_of(log_or_budget)
+    if budget is not None:
+        budget.max_calls = max(budget.max_calls, _used(budget)) + int(extra)
+
+
+def strip_tools(llm_request: Any, message: str) -> None:
+    """The model request goes out with no tools and one more user message (the same mechanism as ToolBudget.before_model)."""
+    from google.genai import types
+
+    cfg = getattr(llm_request, "config", None)
+    if cfg is not None:
+        cfg.tools = None
+        if hasattr(cfg, "tool_config"):
+            cfg.tool_config = None
+    llm_request.contents.append(types.Content(role="user", parts=[types.Part(text=message)]))
+
+
+# Arguments that only choose which part of the same answer is shown first, or how much of it (ui_scan's around_line, a
+# search's top_k): two calls that differ only in these may well return the same thing without the model looping.
+VIEW_ARGS = frozenset({"around_line", "top_k", "limit", "max_results"})
+# List values of a result that are metadata, not hits (a result whose hit lists are all empty is an empty result).
+_META_LISTS = frozenset({"degraded", "packs", "expected_args", "disabled_modules", "warnings", "notes", "hints"})
+_COUNT_KEYS = ("count", "returned", "total")
+
+
+def is_empty_result(result: Any) -> bool:
+    """True for a lookup that found nothing: a count of 0, or every hit list empty (and no citation or content). Two
+    different lookups that both find nothing are a model narrowing its search, not a loop."""
+    if not isinstance(result, dict) or result.get("citation") or result.get("content"):
+        return False
+    if any(isinstance(result.get(k), int) and not isinstance(result.get(k), bool) and result.get(k) == 0
+           for k in _COUNT_KEYS):
+        return True
+    hits = [v for k, v in result.items() if isinstance(v, (list, tuple)) and k not in _META_LISTS]
+    return bool(hits) and all(len(v) == 0 for v in hits)
+
+
+def _is_budget_refusal(result: Any) -> bool:
+    return isinstance(result, dict) and "budget" in result and bool(result.get("error"))
+
+
+class LoopGuard:
+    """Stops identical tool calls. Call signature = tool + canonical args (after ArgNormalizer); result signature = tool +
+    citation, or a hash of the result. The 2nd identical call is answered from memory (not run, not charged) and the 2nd
+    identical result for different args ends the exploration: both force the final answer, because a model that repeats
+    itself has stopped learning anything new (live runs: 15, 27 and 48 identical reads in a row).
+
+    Not loops: a retry of a call whose result was an error (one identical retry is allowed; a second error then counts);
+    two different lookups that both found nothing (`is_empty_result`); and a call that differs from an earlier one only in
+    a view argument (`VIEW_ARGS`, e.g. ui_scan around_line on a small template) - the first such repeat gets a note, a
+    second one with the same result forces the answer."""
+
+    def __init__(self, budget: Any, log: Optional["CallLog"] = None, limit: Optional[int] = None) -> None:
+        self.budget = budget
+        self.log = log
+        self.limit = _env_int("QA_LOOP_LIMIT", 2, 2) if limit is None else max(2, int(limit))
+        self.trips = 0
+        self._calls: Dict[str, int] = {}
+        self._errors: Dict[str, int] = {}
+        self._first: Dict[str, Dict[str, Any]] = {}
+        self._results: Dict[str, str] = {}
+        self._view_repeats: Dict[str, int] = {}
+        self._n = 0
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def signature(tool: Any, args: Dict[str, Any], drop: Any = ()) -> str:
+        clean = {k: v for k, v in (args or {}).items() if k != "project_id" and k not in drop}
+        return f"{getattr(tool, 'name', tool)}|" + json.dumps(clean, sort_keys=True, default=str, ensure_ascii=False)
+
+    @staticmethod
+    def result_signature(tool: Any, result: Any) -> Optional[str]:
+        if isinstance(result, dict):
+            if result.get("error") or result.get("repeated_call"):
+                return None  # errors are answered by the call rule; the same error for two inputs is not a loop
+            if result.get("citation"):
+                return f"{getattr(tool, 'name', tool)}|{result['citation']}"
+        if is_empty_result(result):
+            return None  # nothing found twice for two different filters: the model is narrowing, not looping
+        try:
+            blob = json.dumps(result, sort_keys=True, default=str, ensure_ascii=False)
+        except (TypeError, ValueError):
+            blob = repr(result)
+        return f"{getattr(tool, 'name', tool)}#" + hashlib.sha1(blob.encode("utf-8", "replace")).hexdigest()
+
+    def _trip(self, reason: str) -> None:
+        self.trips += 1
+        force_final(self.log if self.log is not None and self.log.budget is self.budget else self.budget, reason)
+
+    def new_round(self) -> None:
+        """Forget the calls seen so far (a new round, e.g. a revision with a list of problems, may need a read again)."""
+        with self._lock:
+            self._calls.clear()
+            self._errors.clear()
+            self._results.clear()
+            self._view_repeats.clear()
+
+    def before_tool(self, tool: Any, args: Dict[str, Any], tool_context: Any) -> Optional[Dict[str, Any]]:
+        sig = self.signature(tool, args)
+        with self._lock:
+            self._n += 1
+            seen = self._calls[sig] = self._calls.get(sig, 0) + 1
+            first = dict(self._first.get(sig) or {})
+        if seen < self.limit:
+            return None
+        self._trip(f"identical {getattr(tool, 'name', 'tool')} call repeated {seen} times")
+        out: Dict[str, Any] = {"repeated_call": True,
+                               "note": "You already made this exact call; its result is earlier in this conversation. "
+                                       "Tools are now closed: write the final JSON object from what you have."}
+        if first.get("citation"):
+            out["citation"] = first["citation"]
+        if first.get("call"):
+            out["same_as_call"] = first["call"]
+        return out
+
+    def after_tool(self, tool: Any, args: Dict[str, Any], tool_context: Any, tool_response: Any) -> None:
+        if isinstance(tool_response, dict) and (tool_response.get("repeated_call") or tool_response.get("already_read")):
+            return None  # our own reminders are not new results
+        sig = self.signature(tool, args)
+        if isinstance(tool_response, dict) and tool_response.get("error") and not _is_budget_refusal(tool_response):
+            with self._lock:  # an error is not a result: one identical retry is allowed (a transient DB / MCP failure)
+                errors = self._errors[sig] = self._errors.get(sig, 0) + 1
+                if errors == 1 and self._calls.get(sig, 0) > 0:
+                    self._calls[sig] -= 1
+            return None
+        rsig = self.result_signature(tool, tool_response)
+        view = self.signature(tool, args, VIEW_ARGS)
+        with self._lock:
+            if sig not in self._first:
+                citation = tool_response.get("citation") if isinstance(tool_response, dict) else None
+                self._first[sig] = {"call": self._n, "citation": citation}
+            prev = self._results.get(rsig) if rsig else None
+            if rsig and prev is None:
+                self._results[rsig] = sig
+            view_only, changed = False, ""
+            if prev is not None and prev != sig:
+                prev_view, prev_args = self._view_of(prev)
+                if prev_view == view:
+                    repeats = self._view_repeats[rsig] = self._view_repeats.get(rsig, 0) + 1
+                    view_only = repeats == 1
+                    changed = "/".join(sorted(k for k in VIEW_ARGS if (args or {}).get(k) != prev_args.get(k)))
+        if prev is None or prev == sig:
+            return None
+        if view_only:
+            if isinstance(tool_response, dict):
+                tool_response["loop_note"] = (f"Same result as your earlier call that differed only in {changed}: that "
+                                              "argument changes nothing here. Do not repeat the call; use another tool or "
+                                              "file, or write the final JSON object.")
+            return None
+        self._trip(f"{getattr(tool, 'name', 'tool')} returned the same result for different arguments")
+        if isinstance(tool_response, dict):
+            tool_response["loop_note"] = ("This is the same result an earlier call returned. Tools are now closed: "
+                                          "write the final JSON object from what you have.")
+        return None
+
+    @staticmethod
+    def _view_of(sig: str) -> Tuple[Optional[str], Dict[str, Any]]:
+        """(view-free signature, args) of a stored call signature: `signature(tool, args, VIEW_ARGS)` of the same call."""
+        name, _, blob = sig.partition("|")
+        try:
+            args = json.loads(blob)
+        except ValueError:
+            return None, {}
+        if not isinstance(args, dict):
+            return None, {}
+        return LoopGuard.signature(SimpleNamespace(name=name), args, VIEW_ARGS), args
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# tool errors
+# ----------------------------------------------------------------------------------------------------------------------
+def tool_error_callback(tool: Any, args: Dict[str, Any], tool_context: Any, error: Exception) -> Dict[str, Any]:
+    """on_tool_error_callback: a tool that raises answers with the error and its parameter names instead of ending the
+    stage (without this callback ADK re-raises, and one int('abc') lost a whole run)."""
+    try:
+        params = list((tool_params(tool) or {}).keys())
+        return {"error": f"{type(error).__name__}: {str(error)[:300]}", "expected_args": params,
+                "note": "Fix the arguments and call again, or answer from what you have."}
+    except Exception:  # noqa: BLE001 - this callback must always answer
+        return {"error": f"{type(error).__name__}", "expected_args": []}
+
+
+def supports_on_tool_error() -> bool:
+    """True when the installed google-adk LlmAgent has `on_tool_error_callback` (2.x does)."""
+    try:
+        from google.adk.agents import LlmAgent
+
+        return "on_tool_error_callback" in (getattr(LlmAgent, "model_fields", None) or {})
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _safe(fn: Callable[..., Any], fallback: Any = None, label: str = "") -> Callable[..., Any]:
+    """A callback that never raises: a bug in our own bookkeeping must not end a model run. Keeps `fn`'s signature (ADK
+    binds callback arguments by name)."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[callback {label or getattr(fn, '__qualname__', fn)}] ignored {type(exc).__name__}: {str(exc)[:160]}",
+                  file=sys.stderr, flush=True)
+            return fallback
+
+    return wrapper
+
+
+def guarded_callbacks(log: "CallLog", budget: Any) -> Dict[str, Any]:
+    """The callback kwargs every stage agent passes to LlmAgent(...):
+
+    before_tool: ArgNormalizer -> LoopGuard -> ReadOnce -> budget (first non-None answer wins: repeats skip the budget);
+    after_tool: argument note -> ReadOnce -> LoopGuard -> call log (all return None, they annotate results in place);
+    before_model: deadline check (log.deadline, set by run_bounded) -> forced final answer -> budget;
+    on_tool_error: tool exceptions become error results (only when the installed ADK supports it).
+    Sets log.read_once, log.budget, log.loop_guard and log.normalizer."""
+    normalizer = ArgNormalizer(log)
+    guard = LoopGuard(budget, log=log)
+    once = ReadOnce(charge=budget.before_tool if budget is not None else None)
+    log.read_once, log.budget, log.loop_guard, log.normalizer = once, budget, guard, normalizer
+    if budget is not None:
+        budget._qa_log = log
+
+    def before_model(callback_context: Any, llm_request: Any) -> None:
+        deadline = log.deadline
+        if deadline is not None and not is_forced(log):
+            if deadline.soft_reached():
+                force_final(log, f"time limit of {deadline.seconds:.0f} s reached")
+            elif deadline.hard_remaining() <= deadline.hard_reserve():  # only when hard_factor is ~1
+                force_final(log, f"hard time limit of {deadline.hard_seconds:.0f} s is near")
+        if is_forced(log):
+            strip_tools(llm_request, FINAL_NOW.format(reason=forced_reason(log)))
+            return None
+        return budget.before_model(callback_context, llm_request) if budget is not None else None
+
+    before_tool = [_safe(normalizer.before_tool), _safe(guard.before_tool), _safe(once.before_tool)]
+    if budget is not None:
+        before_tool.append(_safe(budget.before_tool))
+    kwargs: Dict[str, Any] = {
+        "before_tool_callback": before_tool,
+        "after_tool_callback": [_safe(normalizer.after_tool), _safe(once.after_tool), _safe(guard.after_tool),
+                                _safe(log.after_tool)],
+        "before_model_callback": _safe(before_model, label="before_model"),
+    }
+    if supports_on_tool_error():
+        kwargs["on_tool_error_callback"] = tool_error_callback
+    return kwargs
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# time: active-time deadline
+# ----------------------------------------------------------------------------------------------------------------------
+WALL_CEILING_FACTOR = 6.0
+
+
+def wall_ceiling_seconds(seconds: float) -> float:
+    """Wall-clock ceiling of a stage: QA_STAGE_WALL_CEILING seconds when set (0 disables it), else 6 x the soft limit - far
+    above the 1.25 x to 5 x of live runs with heavy rate limiting, but finite."""
+    raw = os.getenv("QA_STAGE_WALL_CEILING")
+    if raw is not None and raw.strip() != "":
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return WALL_CEILING_FACTOR * max(0.0, float(seconds))
+
+
+class Deadline:
+    """A stage time limit counted in ACTIVE time: wall time minus provider rate-limit waits (reported by the model wrapper
+    through `add_wait`) and minus time inside `with deadline.paused():` (e.g. the judge). Why: in live runs 75-85 % of a
+    stage's 1800 s went to 429 back-off, so the stage was cut off before it did its work.
+
+    At the soft limit (`seconds` of active time) the guarded before_model forces the final answer: tools are removed and the
+    current turn ends with an answer instead of being cancelled. The hard cap (`hard_factor` * seconds, also of ACTIVE time)
+    cancels the run (asyncio.TimeoutError in `wait_bounded`) so a model request that hangs cannot hold the run forever: a
+    hanging request is active time until it fails. Both limits count the same clock, so the soft limit always comes first
+    (with hard_factor 1 the answer is forced `hard_reserve()` seconds before the cap). A wall-time cap would fire first
+    whenever provider waits or paused time (the judge) were more than 1 - 1/hard_factor of the run - live runs had 75-85 %
+    waits - and cancel the turn instead of forcing its answer. Waits are bounded elsewhere: each request by its timeout and
+    the retries by QA_LLM_RETRIES / QA_LLM_RETRY_TOTAL_WAIT, the judge by its own limit. Active-time caps alone would let a
+    stage that is endlessly paused or rate limited run forever, so `wall_ceiling` (QA_STAGE_WALL_CEILING seconds, default
+    `WALL_CEILING_FACTOR` x the soft limit, 0 = off) is an absolute wall-clock backstop that `wait_bounded` enforces."""
+
+    def __init__(self, seconds: float, hard_factor: float = 2.5, clock: Callable[[], float] = time.monotonic,
+                 wall_ceiling: Optional[float] = None) -> None:
+        self.seconds = float(seconds)
+        self.hard_factor = max(1.0, float(hard_factor))
+        self.clock = clock
+        # absolute wall-clock backstop (seconds, 0 = none): the active-time caps above never fire while a stage keeps
+        # being paused or waiting, so something must still bound the run's real duration
+        self.wall_ceiling = wall_ceiling_seconds(self.seconds) if wall_ceiling is None else max(0.0, float(wall_ceiling))
+        self.stop_reason = ""
+        self.t0 = clock()
+        self.waited = 0.0
+        self.paused_total = 0.0
+        self._pause_depth = 0
+        self._pause_t0 = 0.0
+        self._lock = threading.Lock()
+
+    def add_wait(self, seconds: float) -> None:
+        """Provider back-off / throttle wait. Ignored while paused (that time is already excluded)."""
+        with self._lock:
+            if self._pause_depth == 0:
+                self.waited += max(0.0, float(seconds))
+
+    @contextlib.contextmanager
+    def paused(self) -> Iterator[None]:
+        with self._lock:
+            self._pause_depth += 1
+            if self._pause_depth == 1:
+                self._pause_t0 = self.clock()
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._pause_depth -= 1
+                if self._pause_depth == 0:
+                    self.paused_total += self.clock() - self._pause_t0
+
+    def wall(self) -> float:
+        return self.clock() - self.t0
+
+    def active(self) -> float:
+        with self._lock:
+            paused = self.paused_total + ((self.clock() - self._pause_t0) if self._pause_depth else 0.0)
+            return max(0.0, self.wall() - paused - self.waited)
+
+    def soft_reached(self) -> bool:
+        return self.active() >= self.seconds
+
+    @property
+    def hard_seconds(self) -> float:
+        return self.seconds * self.hard_factor
+
+    def hard_remaining(self) -> float:
+        """Active seconds left before the hard cap (provider waits and paused time do not use it up)."""
+        return max(0.0, self.hard_seconds - self.active())
+
+    def wall_remaining(self) -> float:
+        """Real seconds left before the wall-clock ceiling (infinity when there is none)."""
+        if self.wall_ceiling <= 0:
+            return float("inf")
+        return max(0.0, self.wall_ceiling - self.wall())
+
+    def hard_reserve(self) -> float:
+        """Active seconds before the hard cap at which the answer is forced even if the soft limit was not reached."""
+        return 0.1 * self.hard_seconds
+
+    def summary(self) -> Dict[str, float]:
+        return {"limit_s": round(self.seconds, 1), "hard_cap_s": round(self.hard_seconds, 1), "wall_s": round(self.wall(), 1),
+                "active_s": round(self.active(), 1), "rate_limit_wait_s": round(self.waited, 1),
+                "paused_s": round(self.paused_total, 1),
+                "wall_ceiling_s": round(self.wall_ceiling, 1), "stopped_by": self.stop_reason}
+
+
+async def run_bounded(agent: Any, flow: Any, deadline: Deadline, log: Optional["CallLog"]) -> Any:
+    """`_run(agent, flow)` under `deadline`: replaces asyncio.wait_for(_run(...), timeout=...). Provider waits of this run are
+    reported to the deadline; the soft limit is enforced by the guarded before_model (log.deadline); the hard cap of active time (or the
+    wall-clock ceiling) raises asyncio.TimeoutError here."""
+    from src.providers.model_fallback import release_wait_meter, use_wait_meter
+
+    if log is not None:
+        log.deadline = deadline
+    token = use_wait_meter(deadline)
+    try:
+        return await wait_bounded(_run(agent, flow), deadline)
+    finally:
+        release_wait_meter(token)
+
+
+async def wait_bounded(coro: Any, deadline: Deadline) -> Any:
+    """Await `coro` until the deadline's hard cap of ACTIVE time or its wall-clock ceiling; then cancel it and raise
+    asyncio.TimeoutError (message names which limit; `deadline.stop_reason` is 'hard' or 'wall').
+
+    Use this instead of asyncio.wait_for(coro, timeout=deadline.hard_remaining()): that timeout is fixed when the wait
+    starts, so it is a wall-time cap that provider waits and paused time (the judge) use up. Here the wait is re-armed with
+    the active time still left after each slice. The wall-clock ceiling is a separate, generous backstop in real time. The
+    wait meter (use_wait_meter) must be set by the caller, before the task is created, so the task inherits it."""
+    task = asyncio.ensure_future(coro)
+    reason = ""
+    try:
+        while True:
+            # at least 0.25 s per slice: during a long pause near the cap the loop must not spin
+            wait = max(0.25, min(deadline.hard_remaining(), deadline.wall_remaining()))
+            done, _pending = await asyncio.wait({task}, timeout=wait)
+            if done:
+                return task.result()
+            if deadline.hard_remaining() <= 0:
+                reason = "hard"
+                break
+            if deadline.wall_remaining() <= 0:
+                reason = "wall"
+                break
+        deadline.stop_reason = reason
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001 - the run is being cut off; its error is moot
+            pass
+        if reason == "wall":
+            raise asyncio.TimeoutError(f"wall-clock ceiling of {deadline.wall_ceiling:.0f} s reached")
+        raise asyncio.TimeoutError(f"hard time limit of {deadline.hard_seconds:.0f} s of active time reached")
+    finally:
+        if not task.done():  # the caller was cancelled: do not leave the run behind
+            task.cancel()
+
+
+def timeout_limit(deadline: Deadline) -> str:
+    """Which limit ended a run, for the stage's error message."""
+    if deadline.stop_reason == "wall":
+        return f"{deadline.wall_ceiling:.0f} s wall-clock ceiling (QA_STAGE_WALL_CEILING)"
+    return f"{deadline.hard_seconds:.0f} s hard time limit of active time"
 
 
 class CallLog:
-    def __init__(self, progress: Optional[bool] = None) -> None:
+    def __init__(self, progress: Optional[bool] = None, label: str = "researcher") -> None:
+        self.label = label
         self.calls: List[Dict[str, Any]] = []
         self.read_once: Optional[ReadOnce] = None
         self.budget: Any = None
+        self.loop_guard: Optional[LoopGuard] = None
+        self.normalizer: Optional[ArgNormalizer] = None
+        self.deadline: Optional[Deadline] = None
+        self.final_forced: Optional[str] = None  # first reason the final answer was forced (loop, time)
+        self.events: List[Dict[str, Any]] = []
         self.progress = (os.getenv("QA_RESEARCHER_PROGRESS", "1") != "0") if progress is None else progress
         self._t0 = time.perf_counter()
 
     def after_tool(self, tool: Any, args: Dict[str, Any], tool_context: Any, tool_response: Any) -> None:
         try:
             entry = summarize_call(getattr(tool, "name", str(tool)), args, tool_response)
+            if self.normalizer is not None:
+                note = self.normalizer.take(tool_context, args)
+                if note.get("ignored_args"):
+                    entry["ignored_args"] = note["ignored_args"]
+                if note.get("renamed"):
+                    entry["renamed_args"] = note["renamed"]
+                if note.get("unparsed"):
+                    entry["unparsed_args"] = note["unparsed"]
             self.calls.append(entry)
             if self.progress:  # one line per call on stderr: a stalled run shows where it stopped
-                print(f"[researcher {time.perf_counter() - self._t0:6.0f}s] #{len(self.calls)} "
-                      f"{json.dumps(entry, ensure_ascii=False)[:160]}", file=sys.stderr, flush=True)
+                print(f"[{self.label} {time.perf_counter() - self._t0:6.0f}s] #{len(self.calls)} "
+                      f"{json.dumps(entry, ensure_ascii=False, default=str)[:160]}", file=sys.stderr, flush=True)
         except Exception:  # the log must never break the run
             pass
         return None
+
+    def stats(self) -> Dict[str, Any]:
+        """Counters for the stage block of an output file."""
+        out: Dict[str, Any] = {"tool_calls": len(self.calls),
+                               "repeat_reads_skipped": self.read_once.repeats if self.read_once else 0,
+                               "repeated_calls_blocked": sum(1 for c in self.calls if c.get("skipped") == "repeated_call"),
+                               "calls_with_ignored_args": sum(1 for c in self.calls if c.get("ignored_args"))}
+        if self.final_forced:
+            out["final_forced"] = self.final_forced
+        if self.deadline is not None:
+            out["time"] = self.deadline.summary()
+        return out
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -194,17 +1071,12 @@ def build_researcher(project_id: str, log: CallLog, provider_name: Optional[str]
     from src.retrieval.tools import graph, query_facts, read_source, search
     from src.skill_loader import load_skill
 
-    model = get_provider_registry().get_adk_model(provider_name=provider_name, model_name=model_name)
-    extra = getattr(model, "_additional_args", None)
-    if isinstance(extra, dict):  # LiteLLM: bound each request (default 6000 s); a timeout raises, the run keeps its best answer
-        extra.setdefault("timeout", call_timeout())
+    # LiteLLM: bound each request (default 6000 s; a timeout raises, the run keeps its best answer) and retry a 429
+    model = bound_model(get_provider_registry().get_adk_model(provider_name=provider_name, model_name=model_name))
     instruction = load_skill("testgen-researcher", fallback="Turn the task into requirements with code citations; reply with JSON only.")
     instruction += f"\n\nActive project_id: `{project_id}`. Pass it to every tool.\n\n{SOURCE_DATA_RULE}"
     tools, instruction = with_mcp(AGENT_NAME, [search, read_source, graph, query_facts, customizations, form_rules], instruction)
     budget = run_budget(researcher_budget())
-    once = ReadOnce(charge=budget.before_tool)
-    log.read_once = once
-    log.budget = budget
     return LlmAgent(
         name=AGENT_NAME,
         model=model,
@@ -212,10 +1084,9 @@ def build_researcher(project_id: str, log: CallLog, provider_name: Optional[str]
         # A callable instruction is not templated by ADK: `{product_url}` and JSON braces in the skill stay literal.
         instruction=lambda _ctx, _text=instruction: _text,
         tools=tools,
-        before_tool_callback=[once.before_tool, budget.before_tool],  # first non-None result wins: repeats skip the budget
-        before_model_callback=budget.before_model,
-        after_tool_callback=[once.after_tool, log.after_tool],
         generate_content_config=factual_generate_config(),
+        # argument normalisation, loop guard, repeat reads, budget, deadline, tool errors (see guarded_callbacks)
+        **guarded_callbacks(log, budget),
     )
 
 
@@ -275,7 +1146,8 @@ def research_task(project_id: str, task: str, url: Optional[str], kb: Dict[str, 
     async def flow(turn: Any) -> Optional[ResearcherOutput]:
         reply = await turn(task_prompt(task, url, kb))
         out = _parse_or_none(reply, info)
-        if out is None:  # one repair turn for unparseable output
+        if out is None:  # one repair turn for unparseable output, with the tools really removed (not only asked)
+            force_final(log, "the reply must be the JSON object")
             reply = await turn("Your reply was not the JSON object described. Reply with ONLY that JSON object now, no tool calls.")
             out = _parse_or_none(reply, info)
         if out is None:
@@ -283,9 +1155,14 @@ def research_task(project_id: str, task: str, url: Optional[str], kb: Dict[str, 
         best["out"] = out
         issues = validate(out)
         info["rounds"].append({"round": 1, "requirements": len(out.requirements), "issues": issues})
-        if issues:
+        if issues and deadline.soft_reached():
+            info["errors"].append({"error": f"researcher reached the {run_seconds()} s time limit (QA_RESEARCHER_SECONDS) "
+                                            "after round 1; the revision round was skipped"})
+        elif issues:
             if log.budget is not None:  # the revision may read a little more code, on top of what round 1 used
-                log.budget.max_calls = max(log.budget.max_calls, log.budget.used()) + revision_allowance()
+                grant_calls(log, revision_allowance())
+            if log.loop_guard is not None:  # a revision may need a range again; a repeat inside it is still caught
+                log.loop_guard.new_round()
             reply = await turn(revision_prompt(issues))
             revised = _parse_or_none(reply, info)
             if revised is not None:
@@ -294,20 +1171,28 @@ def research_task(project_id: str, task: str, url: Optional[str], kb: Dict[str, 
                 info["rounds"].append({"round": 2, "requirements": len(out.requirements), "issues": validate(out)})
         return out
 
+    # Soft limit: run_seconds() of active time (provider rate-limit waits do not count), then the answer is forced.
+    # Hard limit: QA_RESEARCHER_HARD_FACTOR (default 2.5) x run_seconds() of active time, then the run is cancelled.
+    deadline = Deadline(run_seconds(), hard_factor=_env_float("QA_RESEARCHER_HARD_FACTOR", 2.5, 1.0))
+
     async def bounded() -> Optional[ResearcherOutput]:
-        return await asyncio.wait_for(_run(agent, flow), timeout=run_seconds())
+        return await run_bounded(agent, flow, deadline, log)
 
     try:
         out = asyncio.run(bounded())
     except asyncio.TimeoutError:
         out = best["out"]
-        info["errors"].append({"error": f"researcher stopped at the {run_seconds()} s time limit "
-                                        f"(QA_RESEARCHER_SECONDS); kept {'the last answer' if out else 'no answer'}"})
+        info["errors"].append({"error": f"researcher stopped at the {timeout_limit(deadline)} "
+                                        f"({deadline.hard_factor:g} x QA_RESEARCHER_SECONDS {run_seconds()} s); "
+                                        f"kept {'the last answer' if out else 'no answer'}"})
     except Exception as exc:  # noqa: BLE001 - a model/API failure ends the run but keeps what was found
         out = best["out"]
         info["errors"].append({"error": f"researcher failed: {type(exc).__name__}: {str(exc)[:300]}"})
     info["kb_calls"] = log.calls
     info["repeat_reads_skipped"] = log.read_once.repeats if log.read_once else 0
+    if log.final_forced:
+        info["final_forced"] = log.final_forced
+    info["time"] = deadline.summary()
     info["seconds"] = round(time.perf_counter() - t0, 1)
     return out, info
 

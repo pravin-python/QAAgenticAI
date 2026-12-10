@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import os
+import re
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.config import get_settings
 from src.db.connection import get_connection
@@ -132,13 +133,103 @@ def framework_search(
 READ_DEFAULT_LINES = 300
 READ_MAX_LINES = int(os.getenv("READ_SOURCE_MAX_LINES", "600") or 600)
 
+_REF_RANGE = re.compile(r"^(?P<path>.+?)(?::|#L?)(?P<a>\d+)(?:\s*-\s*L?(?P<b>\d+))?$")
+
+
+def _as_line(value: Any) -> Optional[int]:
+    """A line number from an int or a string like '298' / 'L298'; None for None, '', 0 or text without a number."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value) if int(value) > 0 else None
+    m = re.search(r"\d+", str(value))
+    return int(m.group(0)) or None if m else None
+
+
+def resolve_read_range(start: Any = None, end: Any = None) -> Tuple[int, int]:
+    """The line range one read_source call returns, before clipping to the file: (first, last).
+
+    `end` None means the default window (start + READ_DEFAULT_LINES - 1), not a fixed line: with the old fixed default of
+    300, `start_line=298` silently returned 3 lines, and the repeat cache computed a different default, so 15 identical
+    calls were never recognised (2026-12-09 designer log). A reversed range is swapped; a range wider than READ_MAX_LINES
+    is cut to READ_MAX_LINES lines. Shared by read_source and the agents' repeat cache so both always agree."""
+    a = _as_line(start) or 1
+    b = _as_line(end)
+    if b is None:
+        b = a + READ_DEFAULT_LINES - 1
+    if b < a:
+        a, b = b, a
+    if b - a + 1 > READ_MAX_LINES:
+        b = a + READ_MAX_LINES - 1
+    return a, b
+
+
+def split_ref_range(ref: str) -> Tuple[str, Optional[int], Optional[int]]:
+    """'path:12-40@abc' / 'path:12' / 'path#L12-L40' -> (path, 12, 40); a ref without a range -> (path, None, None).
+    The '@commit' part is dropped. Unit ids, wiki paths and BRD refs come back unchanged with no range."""
+    body = (ref or "").strip().strip("`[]")
+    if body.lower().startswith(("u_", "brd_page:", "doc:", "wiki:")):
+        return body, None, None
+    body = body.split("@")[0].strip()
+    m = _REF_RANGE.match(body)
+    if not m:
+        return body, None, None
+    a = int(m.group("a"))
+    return m.group("path"), a, int(m.group("b") or a)
+
+
+def _read_code_lines(mirror_dir: Path, clean_path: str, commit_sha: str, start_line: Any = 1,
+                     end_line: Any = None) -> Dict[str, Any]:
+    """The raw-code part of read_source, without the database (tests call this): numbered lines at the pinned commit.
+
+    Always reports `file_lines`. A start past the end of the file is an error that names the file length, so the model can
+    correct itself instead of retrying the same range."""
+    first, last = resolve_read_range(start_line, end_line)
+    requested_end = _as_line(end_line)
+    capped = requested_end is not None and abs(requested_end - (_as_line(start_line) or 1)) + 1 > READ_MAX_LINES
+    try:
+        everything = read_repo_lines(
+            mirror_dir,
+            clean_path,
+            start_line=1,
+            end_line=10 ** 9,
+            commit_sha=commit_sha,
+            allow_worktree_fallback=False,
+        )
+    except FileNotFoundError as exc:
+        return {"error": str(exc)}
+    numbered_lines = everything.split("\n") if everything else []
+    total = len(numbered_lines)
+    if first > total:
+        return {"error": f"{clean_path} has {total} lines; start_line {first} is past the end", "file_lines": total}
+    actual_last = min(last, total)
+    numbered = "\n".join(numbered_lines[first - 1:actual_last])
+
+    # Record the range actually returned (the file may be shorter than requested).
+    ledger = get_ledger()
+    if ledger is not None:
+        ledger.add_code(clean_path, first, actual_last, commit_sha, origin="read_source")
+    out_code: Dict[str, Any] = {
+        "source_type": "raw_code",
+        "citation": code_citation(clean_path, first, actual_last, commit_sha),
+        "citable": True,
+        "commit_sha": commit_sha,
+        "file_lines": total,
+        "content": numbered,
+    }
+    if capped and actual_last == last and last < total:
+        out_code["truncated"] = True
+        out_code["next_start_line"] = last + 1
+        out_code["note"] = f"Only {READ_MAX_LINES} lines per call: continue with start_line={last + 1} if you need more."
+    return out_code
+
 
 @sandboxed("read_source")
 def read_source(
     project_id: str,
     ref: str,
     start_line: int = 1,
-    end_line: int = 300,
+    end_line: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Read exact verbatim source evidence from the immutable raw store or active snapshot.
@@ -150,8 +241,9 @@ def read_source(
         ref: Either a `unit_id` (starts with 'u_'), a wiki path ('PROJECT_OVERVIEW.md', 'INDEX.md', 'modules/...'),
              a code file path ('src/auth/login.py'), or a BRD page reference ('brd_page:12').
         start_line: 1-based starting line number (for code files).
-        end_line: 1-based ending line number (for code files). One call returns at most READ_MAX_LINES (600) lines; a wider
-            range is cut and the result says `truncated` and where to continue (`next_start_line`).
+        end_line: 1-based ending line number (for code files). Leave it out for start_line + 299. One call returns at most
+            READ_MAX_LINES (600) lines; a wider range is cut and the result says `truncated` and where to continue
+            (`next_start_line`). The result's `file_lines` is the length of the file.
     """
     settings = get_settings()
     with get_connection(settings.database_url) as conn:
@@ -309,7 +401,10 @@ def read_source(
             # 4. Raw code file lookup from the Git mirror, pinned to the commit the ACTIVE snapshot
             #    was built from. The newest ingested commit is not used: while a new snapshot is
             #    building, search still serves the old one, and both tools must agree on a version.
-            clean_path = normalize_path(ref.split("@")[0].split(":")[0])
+            ref_path, ref_a, ref_b = split_ref_range(ref)
+            clean_path = normalize_path(ref_path.split(":")[0])
+            if ref_a is not None and _as_line(start_line) in (None, 1) and end_line is None:
+                start_line, end_line = ref_a, ref_b  # 'path:12-40' with no explicit range: read what the ref names
             cur.execute(
                 """
                 SELECT source_id, commit_sha
@@ -330,42 +425,7 @@ def read_source(
             cur.execute("SELECT metadata FROM sources WHERE source_id = %s", (pinned["source_id"],))
             src = cur.fetchone() or {}
             mirror_dir = Path((src.get("metadata") or {}).get("mirror_dir") or (settings.raw_dir / project_id / "git_mirror"))
-            first = max(1, int(start_line))
-            last = max(first, int(end_line))
-            capped = last - first + 1 > READ_MAX_LINES
-            if capped:
-                last = first + READ_MAX_LINES - 1
-            try:
-                numbered = read_repo_lines(
-                    mirror_dir,
-                    clean_path,
-                    start_line=first,
-                    end_line=last,
-                    commit_sha=commit_sha,
-                    allow_worktree_fallback=False,
-                )
-            except FileNotFoundError as exc:
-                return {"error": str(exc)}
-            if not numbered:
-                return {"error": f"{clean_path} has no lines in range {first}-{last} at commit {commit_sha[:10]}."}
-
-            # Record the range actually returned (the file may be shorter than requested).
-            actual_last = int(numbered.rsplit("\n", 1)[-1].split(":", 1)[0])
-            ledger = get_ledger()
-            if ledger is not None:
-                ledger.add_code(clean_path, first, actual_last, commit_sha, origin="read_source")
-            out_code: Dict[str, Any] = {
-                "source_type": "raw_code",
-                "citation": code_citation(clean_path, first, actual_last, commit_sha),
-                "citable": True,
-                "commit_sha": commit_sha,
-                "content": numbered,
-            }
-            if capped and actual_last == last:
-                out_code["truncated"] = True
-                out_code["next_start_line"] = last + 1
-                out_code["note"] = f"Only {READ_MAX_LINES} lines per call: continue with start_line={last + 1} if you need more."
-            return out_code
+            return _read_code_lines(mirror_dir, clean_path, commit_sha, start_line, end_line)
 
 
 def _embedding_status(cur: Any, project_id: str, snap_id: int, model_id: str, unit_count: int) -> Dict[str, Any]:

@@ -35,6 +35,17 @@ expected value you give must come from the task or from code you read.
    - A Magento action named by a PHP reserved word lives in `<Name>Action.php`: `/newsletter/subscriber/new/` is `Controller/Subscriber/NewAction.php`.
 5. **`not_ui_testable`:** parts of the task no storefront page reaches (cron jobs, emails sent in the background, admin-only config), each with the reason.
 
+## Expected behaviour written by the user
+
+The task may end with a part headed `Expected behaviour (written by the user):`. It is part of the task:
+- Each expected behaviour belongs to a requirement. Merge it into the requirement of the same behaviour, or add one when the
+  task part above does not cover it. `task_quote` may quote it, character for character.
+- It tells you what the user expects, not what the code does. Still find the code behind it, and copy messages and values
+  into `page_should` from the **code**, as everywhere.
+- When the code shows something else (another message text, another number, no such behaviour), keep the requirement, cite
+  the code, set `status: "unclear"` and write in `unclear_reason`: `user expects "<their words>", code shows "<code text>"
+  (<citation>)`. A person decides; do not pick one side.
+
 ## Forms: the message the user sees first
 
 - A storefront form checks its fields **in the browser first**. Each field declares its rules in the template, for example `data-validate="{required:true, 'validate-email':true}"`.

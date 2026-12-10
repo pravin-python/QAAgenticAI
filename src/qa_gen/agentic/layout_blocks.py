@@ -84,11 +84,12 @@ class _Walker:
         self._text = []
         depth = len(self._stack)
         if tag == "block" and attrs.get("name") and attrs.get("template") and self._ref is None:
-            self.declared.append({"name": attrs["name"], "template": _full_template(attrs["template"], self.module), "line": line})
+            self.declared.append({"name": attrs["name"], "template": _full_template(attrs["template"], self.module), "line": line,
+                                  "class": attrs.get("class")})
         if tag == "referenceBlock" and attrs.get("name"):
             hook = {"block": attrs["name"], "file": self.path, "line": line, "module": self.module, "origin": self.origin,
                     "handle": self.handle, "replaces_template": None, "removes": attrs.get("remove") == "true"
-                    or attrs.get("display") == "false", "children": [], "js_components": [], "ifconfig": []}
+                    or attrs.get("display") == "false", "children": [], "js_components": [], "ifconfig": [], "js_items": []}
             if attrs.get("template"):
                 hook["replaces_template"] = _full_template(attrs["template"], self.module)
             self.hooks.append(hook)
@@ -102,7 +103,7 @@ class _Walker:
         self._stack.append((tag, attrs, line))
 
     def end(self, tag: str) -> None:
-        tag_open, attrs, _ = self._stack.pop()
+        tag_open, attrs, line = self._stack.pop()
         text = "".join(self._text).strip()
         self._text = []
         if self._ref is not None:
@@ -112,6 +113,9 @@ class _Walker:
                 self._ref["replaces_template"] = _full_template(text, self.module)
             if tag == "item" and attrs.get("name") == "component" and text:
                 self._ref["js_components"].append(text)
+            if tag == "item" and attrs.get("name") and text:  # jsLayout leaf: component, template, config strings
+                path = tuple(a.get("name", "") for t, a, _ in self._stack if t == "item")
+                self._ref["js_items"].append({"path": path, "name": attrs["name"], "value": text, "line": line})
         if self._refs and len(self._stack) == self._refs[-1][1]:
             self._refs.pop()
 
@@ -208,7 +212,33 @@ def block_hooks(repo: Any, cited_path: str, theme_list: List[str]) -> List[Dict[
                 "block": name, "template": full, "hook": f"{h['file']}:{h['line']}", "file": h["file"], "module": h["module"],
                 "origin": h["origin"], "handle": h["handle"], "ifconfig": sorted(set(h["ifconfig"])),
                 "what": "; ".join(parts) or "references the block", "changes_behaviour": changes,
+                "components": js_layout_components(h.get("js_items") or []),
+                "child_templates": sorted({c["template"] for c in h["children"] if c.get("template")}),
             })
+    return out
+
+
+def js_layout_components(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """jsLayout components of a hook: {key, component, template, config: {name: string}, line}, in file order. `config`
+    holds the strings under the component's `config` item (selectors such as `inputSelector`), `template` the KO
+    template the layout sets for it (it wins over the component's own `defaults.template`)."""
+    out: List[Dict[str, Any]] = []
+    for it in items:
+        if it["name"] != "component":
+            continue
+        base = tuple(it["path"])
+        comp: Dict[str, Any] = {"key": base[-1] if base else "", "component": it["value"], "template": None, "config": {},
+                                "line": it["line"], "depth": len(base)}
+        for other in items:
+            p = tuple(other["path"])
+            if p == base and other["name"] == "template":
+                comp["template"] = other["value"]
+            elif p == base + ("config",):
+                if other["name"] == "template":
+                    comp["template"] = other["value"]
+                else:
+                    comp["config"][other["name"]] = other["value"]
+        out.append(comp)
     return out
 
 

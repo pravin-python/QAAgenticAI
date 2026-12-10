@@ -16,16 +16,41 @@ Temperature 0.0 reduces run-to-run variation; it does not make a model determini
 measured quality gain.
 """
 
+import os
 from typing import Any, Optional
 
 FACTUAL_TEMPERATURE = 0.0
+DEFAULT_SEED = 7
+
+
+def factual_seed() -> Optional[int]:
+    """The sampling seed for ADK agents: QA_LLM_SEED (default 7); 'off' / 'none' / '' disables it.
+
+    Why: temperature 0 alone still let runs of the same input differ; a fixed seed removes the sampling part of that
+    variation where the provider honours it (ADK maps GenerateContentConfig.seed to LiteLLM's `seed`). A provider that
+    rejects the parameter gets the request again without it (src/providers/model_fallback.py), so it is safe to send."""
+    raw = os.getenv("QA_LLM_SEED")
+    if raw is None:
+        return DEFAULT_SEED
+    raw = raw.strip().lower()
+    if raw in {"", "off", "none", "no", "false", "disabled"}:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return DEFAULT_SEED
 
 
 def factual_generate_config(**extra: Any) -> Any:
-    """`google.genai.types.GenerateContentConfig` with temperature locked to 0.0 (None if the SDK is missing)."""
+    """`google.genai.types.GenerateContentConfig` with temperature locked to 0.0 and the factual seed (None if the SDK is
+    missing). A caller's own `seed=` wins."""
     try:
         from google.genai import types
 
+        if "seed" not in extra:
+            seed = factual_seed()
+            if seed is not None:
+                extra["seed"] = seed
         return types.GenerateContentConfig(temperature=FACTUAL_TEMPERATURE, **extra)
     except Exception:
         return None

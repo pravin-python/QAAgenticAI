@@ -361,7 +361,7 @@ def cmd_testgen_context(
     out: Optional[Path] = typer.Option(None, "--out", help="Base folder for runs (default DATA_DIR/testgen)"),
     provider: Optional[str] = typer.Option(None, "--provider", help="LLM provider override (task mode)"),
     model: Optional[str] = typer.Option(None, "--model", help="LLM model override (task mode)"),
-    theme: str = typer.Option("", "--theme", help="Live storefront theme, e.g. Mgs/unero (default: testgen.yaml)"),
+    theme: str = typer.Option("", "--theme", help="Live storefront theme, e.g. Vendor/theme (default: testgen.yaml)"),
 ) -> None:
     """Test generation, stage 1 (Context): requirements with code citations -> requirements.json. Task mode (--task) or change mode (--from/--to or --patch)."""
     from src.qa_gen.agentic.context_stage import run_change_context, run_task_context
@@ -375,6 +375,10 @@ def cmd_testgen_context(
         res = run_change_context(project, from_sha or None, to_sha or None,
                                  patch.read_text(encoding="utf-8") if patch else None, pr_title, pr_body, url or None,
                                  run_id or None, out, theme or None)
+    _print_brief(res)
+
+
+def _print_brief(res: dict) -> None:
     b = res["brief"]
     v = b.validation
     console.print(Panel(JSON.from_data({
@@ -386,6 +390,203 @@ def cmd_testgen_context(
         "citations_dropped": len(v.get("citations_dropped") or []),
         "urls_needing_attention": v.get("urls_needing_attention"),
     }), title=f"Context stage: {b.project} ({b.mode})"))
+
+
+@app.command("testgen-explore")
+def cmd_testgen_explore(
+    run: Path = typer.Option(..., "--run", help="Run folder of stage 1 (holds requirements.json), or that file"),
+    provider: Optional[str] = typer.Option(None, "--provider", help="LLM provider override"),
+    model: Optional[str] = typer.Option(None, "--model", help="LLM model override"),
+) -> None:
+    """Test generation, stage 2 (Explorer): from requirements.json, the page, path, elements and locators of each requirement, from the KB only (no browser) -> ui_map.json."""
+    from src.qa_gen.agentic.explore_stage import run_explore
+
+    if not (run / "requirements.json").exists() and not (run.is_file() and run.name == "requirements.json"):
+        console.print(f"[red]No requirements.json in {run}. Run testgen-context first.[/red]")
+        raise typer.Exit(2)
+    _print_ui_map(run_explore(run, provider, model))
+
+
+def _print_ui_map(res: dict) -> None:
+    m = res["ui_map"]
+    v = m.validation
+    console.print(Panel(JSON.from_data({
+        "ui_map_json": res["path"],
+        "targets": [{"id": t.id, "for": t.requirement_ids, "page": t.page, "kind": t.kind, "locator": t.locator,
+                     "basis": t.locator_basis, "shown_when": t.shown_when[:2]} for t in m.targets],
+        "unmapped": [u.model_dump() for u in m.unmapped],
+        "done_when": m.done_when,
+        "checks_ok": v.get("ok"),
+        "basis_counts": v.get("basis_counts"),
+        "locators_fixed_by_code": len(v.get("locators_promoted") or []) + len(v.get("locators_scoped") or []),
+    }), title=f"Explorer stage: {m.project}"))
+
+
+def _print_cases(res: dict, title: str) -> None:
+    cs = res["cases"]
+    console.print(Panel(JSON.from_data({
+        **res["paths"],
+        "cases": [{"id": c.id, "status": c.review.get("status"), "type": c.type, "for": c.requirement_ids, "title": c.title,
+                   "gate_problems": len(c.review.get("gate_problems") or []),
+                   "judge": (c.review.get("judge") or {}).get("verdict")} for c in cs.cases],
+        "coverage_approved": cs.coverage,
+        "not_covered": [n.model_dump() for n in cs.not_covered],
+        "done_when": cs.done_when,
+        "rounds": [{"round": r.get("round"), "issues": len(r.get("issues") or [])} for r in (cs.stage.get("rounds") or [])],
+        "stopped": cs.stage.get("failed") or cs.stage.get("stopped_early"),
+    }), title=title))
+
+
+@app.command("testgen-design")
+def cmd_testgen_design(
+    run: Path = typer.Option(..., "--run", help="Run folder holding requirements.json and ui_map.json"),
+    test_data: Optional[Path] = typer.Option(None, "--test-data", help="YAML with `data:` (values) and `secrets:` (only the names are used)"),
+    provider: Optional[str] = typer.Option(None, "--provider", help="Designer LLM provider override"),
+    model: Optional[str] = typer.Option(None, "--model", help="Designer LLM model override"),
+    judge_provider: Optional[str] = typer.Option(None, "--judge-provider", help="Judge provider (default QA_JUDGE_PROVIDER, else the designer's)"),
+    judge_model: Optional[str] = typer.Option(None, "--judge-model", help="Judge model (default QA_JUDGE_MODEL, else another model of the provider's llm.models list, not the fast one)"),
+    no_judge: bool = typer.Option(False, "--no-judge", help="Code gates only, no AI judge"),
+) -> None:
+    """Test generation, stages 3-4 (Designer + Judge): test cases with cited expected results, checked by code gates and a fresh-context judge, at most 2 revision rounds -> cases.json (for the next agent, with the judge's report under `judge`) and cases.md (for people). A CSV on request: testgen-export."""
+    from src.qa_gen.agentic.design_stage import run_design
+
+    d = run if run.is_dir() else run.parent
+    if not (d / "requirements.json").exists() or not (d / "ui_map.json").exists():
+        console.print(f"[red]{d} needs requirements.json and ui_map.json. Run testgen-context and testgen-explore first.[/red]")
+        raise typer.Exit(2)
+    _print_cases(run_design(d, test_data, provider, model, judge_provider, judge_model, use_judge=not no_judge),
+                 "Designer + Judge stage")
+
+
+@app.command("testgen-judge")
+def cmd_testgen_judge(
+    run: Path = typer.Option(..., "--run", help="Run folder holding cases.json"),
+    test_data: Optional[Path] = typer.Option(None, "--test-data", help="Test data YAML (default: the names stored in cases.json)"),
+    judge_provider: Optional[str] = typer.Option(None, "--judge-provider", help="Judge provider"),
+    judge_model: Optional[str] = typer.Option(None, "--judge-model", help="Judge model"),
+    no_judge: bool = typer.Option(False, "--no-judge", help="Code gates only"),
+    fresh: bool = typer.Option(False, "--fresh", help="Judge every case again (default: cases unchanged since the last judgement by the same judge model keep their verdict)"),
+) -> None:
+    """Test generation, stage 4 again on an existing cases.json (after edits, or with another judge model): code gates + judge, no designer. The judge reads only the cases changed since its last judgement (cases.json `judge`; judge.json of an older run folder)."""
+    from src.qa_gen.agentic.design_stage import run_judge
+
+    d = run if run.is_dir() else run.parent
+    if not (d / "cases.json").exists():
+        console.print(f"[red]No cases.json in {d}. Run testgen-design first.[/red]")
+        raise typer.Exit(2)
+    _print_cases(run_judge(d, test_data, judge_provider, judge_model, use_judge=not no_judge, fresh=fresh), "Judge stage (re-run)")
+
+
+@app.command("testgen-export")
+def cmd_testgen_export(
+    run: Path = typer.Option(..., "--run", help="Run folder holding cases.json"),
+    format: str = typer.Option("csv", "--format", "-f", help="csv | md"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Write to this file (default: print to the terminal; nothing is written)"),
+) -> None:
+    """Export the test cases of a run as CSV or Markdown, on request. A run itself writes only cases.json and cases.md."""
+    import sys
+
+    from src.qa_gen.agentic.design_stage import export_cases
+
+    d = run if run.is_dir() else run.parent
+    if format not in ("csv", "md"):
+        console.print(f"[red]Unknown format {format!r}: use csv or md.[/red]")
+        raise typer.Exit(2)
+    if not (d / "cases.json").exists():
+        console.print(f"[red]No cases.json in {d}. Run testgen-design first.[/red]")
+        raise typer.Exit(2)
+    text = export_cases(d, format)
+    if out is not None:
+        out.write_text(text, encoding="utf-8")
+        console.print(f"Wrote {out}")
+    else:
+        sys.stdout.write(text)
+
+
+def _ask_lines(label: str, optional: bool = False) -> str:
+    """Several lines from the terminal; an empty line ends the answer. `optional`: an empty first line means no answer."""
+    hint = "one or more lines, then Enter on an empty line" + ("; Enter alone to skip" if optional else "")
+    console.print(f"[bold]{label}[/bold] [dim]({hint})[/dim]")
+    lines = []
+    while True:
+        try:
+            line = input("> ")
+        except EOFError:
+            break
+        if not line.strip():
+            if lines or optional:
+                break
+            continue
+        lines.append(line.rstrip())
+    return "\n".join(lines).strip()
+
+
+@app.command("testgen")
+def cmd_testgen(
+    url: str = typer.Option("", "--url", help="Site under test (asked when missing)"),
+    task: str = typer.Option("", "--task", help="What to test (asked when missing)"),
+    expected: Optional[str] = typer.Option(None, "--expected", help="The behaviour you expect (asked when missing; '' for none)"),
+    project: str = typer.Option("", "--project", "-p", help="Project slug (default: the project whose testgen.yaml `sites` lists the URL, else asked)"),
+    test_data: Optional[Path] = typer.Option(None, "--test-data", help="YAML with `data:` (values) and `secrets:` (only the names are used)"),
+    run_id: str = typer.Option("", "--run-id", help="Run folder name (default: time + task)"),
+    out: Optional[Path] = typer.Option(None, "--out", help="Base folder for runs (default DATA_DIR/testgen)"),
+    provider: Optional[str] = typer.Option(None, "--provider", help="LLM provider override"),
+    model: Optional[str] = typer.Option(None, "--model", help="LLM model override"),
+    judge_provider: Optional[str] = typer.Option(None, "--judge-provider", help="Judge provider"),
+    judge_model: Optional[str] = typer.Option(None, "--judge-model", help="Judge model"),
+    no_judge: bool = typer.Option(False, "--no-judge", help="Code gates only, no AI judge"),
+    theme: str = typer.Option("", "--theme", help="Live storefront theme, e.g. Vendor/theme (default: testgen.yaml)"),
+) -> None:
+    """Test generation from a task, stages 1-4 in one go: asks for the URL, the task and the expected behaviour, then
+    Context -> Explorer -> Designer + Judge -> cases.md (for people) and cases.json (for the next agent). Reads the knowledge base only: the site is not opened."""
+    from src.qa_gen.agentic.pipeline import check_url, run_task_pipeline, stage_stop_reason
+    from src.qa_gen.agentic.themes import project_for_url
+
+    while True:
+        url = url or typer.prompt("Site URL")
+        try:
+            url = check_url(url)
+            break
+        except ValueError as exc:
+            console.print(f"[red]{exc}[/red]")
+            url = ""
+    known = [p["project_id"] for p in tool_list_projects().get("projects", [])]
+    if not known:  # no answer could leave the prompt below
+        console.print("[red]No ingested projects in the knowledge base. Ingest a project first.[/red]")
+        raise typer.Exit(2)
+    project = project or project_for_url(url) or ""
+    while project not in known:
+        if project:
+            console.print(f"[red]Unknown project {project!r}.[/red]")
+        project = typer.prompt(f"Project ({', '.join(known)})", default=known[0] if len(known) == 1 else "")
+    task = task.strip() or _ask_lines("Task: what should be tested?")
+    while not task:
+        task = _ask_lines("Task: what should be tested?")
+    if expected is None:
+        expected = _ask_lines("Expected behaviour: what should happen?", optional=True)
+    console.print(Panel(JSON.from_data({"project": project, "url": url, "task": task, "expected": expected or None}),
+                        title="Test generation: stages 1-4"))
+
+    stages = {"context": ("Stage 1/3: Context done", _print_brief), "explore": ("Stage 2/3: Explorer done", _print_ui_map),
+              "design": ("Stage 3/3: Designer + Judge done", lambda r: _print_cases(r, "Designer + Judge stage"))}
+
+    def report(stage: str, res: dict) -> None:
+        label, show = stages[stage]
+        console.print(f"[green]{label}[/green]")
+        show(res)
+        if stage != "design" and not stage_stop_reason(stage, res):
+            console.print(f"[dim]Next stage running... (run folder {res['run_dir']})[/dim]")
+
+    console.print("[dim]Stage 1/3: Context (reading the code for the task)...[/dim]")
+    res = run_task_pipeline(project, url, task, expected or "", run_id=run_id or None, out_base=out, test_data=test_data,
+                            provider_name=provider, model_name=model, judge_provider=judge_provider,
+                            judge_model=judge_model, use_judge=not no_judge, theme=theme or None, report=report)
+    if res.get("stopped_after"):
+        console.print(f"[red]Stopped after the {res['stopped_after']} stage: {res.get('stop_reason')}. No test cases were "
+                      f"written. Run folder: {res['run_dir']}[/red]")
+        raise typer.Exit(1)
+    console.print(f"[bold green]Done.[/bold green] Test cases: {Path(res['run_dir']) / 'cases.md'} (people), "
+                  f"{Path(res['run_dir']) / 'cases.json'} (next agent)")
 
 
 @app.command("run-generated-tests")

@@ -34,6 +34,9 @@ AGENT_SKILLS: Dict[str, Tuple[str, ...]] = {
     "report_writer": ("deep-research/references/report-writer.md",),
     "pack_synthesizer": ("framework-pack-synthesizer/SKILL.md",),
     "testgen_researcher": ("testgen-researcher/SKILL.md",),
+    "testgen_explorer": ("testgen-explorer/SKILL.md",),
+    "testgen_designer": ("testgen-designer/SKILL.md",),
+    "testgen_judge": ("testgen-judge/SKILL.md",),
 }
 
 
