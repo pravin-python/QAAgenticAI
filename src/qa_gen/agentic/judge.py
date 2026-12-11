@@ -297,7 +297,7 @@ def build_judge(provider_name: Optional[str] = None, model_name: Optional[str] =
     from src.providers.temperature import factual_generate_config
     from src.skill_loader import load_skill
 
-    model = bound_model(get_provider_registry().get_adk_model(provider_name=provider_name, model_name=model_name))
+    model = bound_model(get_provider_registry().get_adk_model(provider_name=provider_name, model_name=model_name), stage="judge")
     instruction = load_skill("testgen-judge", fallback="Judge each test case against its sources; reply with JSON only.")
     return LlmAgent(
         name=AGENT_NAME, model=model,
@@ -333,7 +333,7 @@ async def judge_async(cs: CaseSet, brief: ContextBrief, m: UiMap, repo: RepoAtCo
         return None
 
     try:
-        out = await asyncio.wait_for(_run(agent, flow), timeout=_env_int("QA_JUDGE_SECONDS", 420, 60))
+        out = await asyncio.wait_for(_run(agent, flow), timeout=_env_int("QA_JUDGE_SECONDS", 900, 60))
     except asyncio.TimeoutError:
         out = None
         errors.append({"error": "judge stopped at the time limit (QA_JUDGE_SECONDS)"})

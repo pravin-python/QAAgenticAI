@@ -2,6 +2,7 @@ from __future__ import annotations
 
 """Questions, living memory and generated-test commands. Registered on the shared Typer `app` (see src/cli_common.py); `src.cli` imports this module."""
 
+import json
 from pathlib import Path
 from typing import Optional
 
@@ -407,6 +408,27 @@ def cmd_testgen_explore(
     _print_ui_map(run_explore(run, provider, model))
 
 
+@app.command("testgen-probe")
+def cmd_testgen_probe(
+    run: Path = typer.Option(..., "--run", help="Run folder holding ui_map.json (stage 2 done)"),
+    url: str = typer.Option(..., "--url", help="Site under test"),
+    allow_host: Optional[list[str]] = typer.Option(None, "--allow-host", help="A host other than localhost the probe may visit (repeatable; production hosts are refused unless listed)"),
+) -> None:
+    """Test generation, stage 2b: open the live pages of ui_map.json once (read-only) and record which targets are hidden when the page loads and what opens them -> live_probe.json and `live` in ui_map.json. Run it before testgen-design."""
+    from src.qa_gen.agentic.live_probe import run_probe
+
+    d = run if run.is_dir() else run.parent
+    if not (d / "ui_map.json").exists():
+        console.print(f"[red]No ui_map.json in {d}. Run testgen-explore first.[/red]")
+        raise typer.Exit(2)
+    try:
+        res = run_probe(d, url, tuple(allow_host or ()))
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(2)
+    console.print(Panel(JSON.from_data(res), title="Live probe"))
+
+
 def _print_ui_map(res: dict) -> None:
     m = res["ui_map"]
     v = m.validation
@@ -503,6 +525,114 @@ def cmd_testgen_export(
         sys.stdout.write(text)
 
 
+def _run_dir_arg(run: Path) -> Path:
+    d = run if run.is_dir() else run.parent
+    if not (d / "cases.json").exists():
+        console.print(f"[red]No cases.json in {d}. Run testgen-design first.[/red]")
+        raise typer.Exit(2)
+    return d
+
+
+def _exec_call(fn, *args, _broad: bool = True, **kwargs):
+    """Run an executor function; a usage problem (unknown case id, refused host, missing test data file ...) is a message and exit 2.
+    `_broad`: also a malformed test-data file or testgen.yaml block (ValueError) is reported that way."""
+    from src.execution.browser_session import ExecutionSafetyError
+    from src.qa_gen.agentic.execute_stage import ExecuteError
+
+    try:
+        return fn(*args, **kwargs)
+    except (ExecuteError, ExecutionSafetyError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(2)
+    except ValueError as exc:  # a malformed test-data file or testgen.yaml block: the message names the problem
+        if not _broad:
+            raise
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(2)
+
+
+def _print_specs(res: dict) -> None:
+    console.print(Panel(JSON.from_data({
+        "run": res["run_dir"], "base_url": res["base_url"], "specs": res["specs"], "files": res["files"],
+        "blocked": res["blocked"], "skipped": res["skipped"], "missing_data": res["missing_data"],
+        "next": "npx --no-install playwright test --list --config playwright.config.ts (from the run folder), or testgen-execute",
+    }), title="Specs written (nothing was run)"))
+    if res.get("warning"):
+        console.print(f"[yellow]{res['warning']}[/yellow]")
+
+
+def _print_execution(res: dict) -> None:
+    c = res["counts"]
+    console.print(Panel(JSON.from_data({
+        "verdicts": {k: v for k, v in c.items() if v}, "failing": res["failing"],
+        "cases": [{"id": x["id"], "verdict": x["verdict"], "flaky": x["flaky"] or None, "reason": x["reason"]} for x in res["cases"]],
+        "missing_data": res["missing_data"] or None, "login": res["login"]["status"] if res["login"].get("profile") else None,
+    }), title=f"Executor stage: {res['base_url']}"))
+    console.print(f"Report (people): {res['report_path']}", soft_wrap=True)
+    console.print(f"Execution (next agent): {res['execution_path']}", soft_wrap=True)
+    if res["failing"]:
+        console.print(f"[yellow]Failing: {', '.join(res['failing'])}[/yellow]")
+
+
+@app.command("testgen-specs")
+def cmd_testgen_specs(
+    run: Path = typer.Option(..., "--run", help="Run folder holding cases.json"),
+    url: str = typer.Option("", "--url", help="Site under test (default: testgen.yaml `execute.base_url`, else the host of cases.json)"),
+    test_data: Optional[Path] = typer.Option(None, "--test-data", help="YAML with `data:` / `secrets:` / `auth_profiles:`"),
+    only: str = typer.Option("", "--only", help="Comma-separated case ids (default: all approved cases)"),
+    allow_host: Optional[list[str]] = typer.Option(None, "--allow-host", help="Another host the specs may reach (repeatable)"),
+    allow_writes: bool = typer.Option(False, "--allow-writes", help="Also write specs of cases that write data"),
+    auth: str = typer.Option("", "--auth", help="Name of a login profile of the test data"),
+) -> None:
+    """Test generation, stage 6 only: write the Playwright specs (specs/, playwright.config.ts) of the approved cases into the run folder. No browser starts, nothing is run, no execution.json is written."""
+    from src.qa_gen.agentic.execute_stage import run_execute
+
+    d = _run_dir_arg(run)
+    _print_specs(_exec_call(run_execute, d, base_url=url or None, test_data=test_data, auth=auth or None,
+                            allow_hosts=tuple(allow_host or ()), allow_writes=allow_writes,
+                            only=[o.strip() for o in only.split(",") if o.strip()] or None, specs_only=True))
+
+
+@app.command("testgen-execute")
+def cmd_testgen_execute(
+    run: Path = typer.Option(..., "--run", help="Run folder holding cases.json"),
+    url: str = typer.Option("", "--url", help="Site under test (default: testgen.yaml `execute.base_url`, else the host of cases.json)"),
+    test_data: Optional[Path] = typer.Option(None, "--test-data", help="YAML with `data:` / `secrets:` (`${ENV}` references) / `auth_profiles:`"),
+    auth: str = typer.Option("", "--auth", help="Name of a login profile of the test data: log in once, run the cases signed in"),
+    allow_host: Optional[list[str]] = typer.Option(None, "--allow-host", help="A host other than localhost the run may use (repeatable; production hosts are refused unless listed)"),
+    allow_writes: bool = typer.Option(False, "--allow-writes", help="Also run cases that write data (test environments only)"),
+    only: str = typer.Option("", "--only", help="Comma-separated case ids (default: all approved cases)"),
+    headed: bool = typer.Option(False, "--headed", help="Show the browser"),
+    fresh_login: bool = typer.Option(False, "--fresh-login", help="Log in again even when a recent saved session exists"),
+    project: str = typer.Option("", "--project", "-p", help="Project slug for testgen.yaml settings (default: the one in cases.json)"),
+) -> None:
+    """Test generation, stages 5-6: write the specs, run them with the pinned Playwright runner and give every case a verdict (pass, fail_app_bug, fail_test_defect, blocked, skipped) -> execution.json (for the next agent) and report.md (for people). Failing tests do not make the command fail; usage errors do."""
+    from src.qa_gen.agentic.execute_stage import run_execute
+
+    d = _run_dir_arg(run)
+    _print_execution(_exec_call(run_execute, d, base_url=url or None, test_data=test_data, auth=auth or None,
+                                allow_hosts=tuple(allow_host or ()), allow_writes=allow_writes,
+                                only=[o.strip() for o in only.split(",") if o.strip()] or None, headed=headed,
+                                fresh_login=fresh_login, project=project or None))
+
+
+@app.command("testgen-report")
+def cmd_testgen_report(
+    run: Path = typer.Option(..., "--run", help="Run folder holding cases.json and execution.json"),
+) -> None:
+    """Write report.md again from execution.json (for example after editing it); runs nothing."""
+    from src.qa_gen.agentic.design_stage import load_cases
+    from src.qa_gen.agentic.report import render_report
+
+    d = _run_dir_arg(run)
+    if not (d / "execution.json").exists():
+        console.print(f"[red]No execution.json in {d}. Run testgen-execute first.[/red]")
+        raise typer.Exit(2)
+    execution = json.loads((d / "execution.json").read_text(encoding="utf-8"))
+    (d / "report.md").write_text(render_report(load_cases(d), execution), encoding="utf-8")
+    console.print(f"Wrote {d / 'report.md'}")
+
+
 def _ask_lines(label: str, optional: bool = False) -> str:
     """Several lines from the terminal; an empty line ends the answer. `optional`: an empty first line means no answer."""
     hint = "one or more lines, then Enter on an empty line" + ("; Enter alone to skip" if optional else "")
@@ -536,9 +666,13 @@ def cmd_testgen(
     judge_model: Optional[str] = typer.Option(None, "--judge-model", help="Judge model"),
     no_judge: bool = typer.Option(False, "--no-judge", help="Code gates only, no AI judge"),
     theme: str = typer.Option("", "--theme", help="Live storefront theme, e.g. Vendor/theme (default: testgen.yaml)"),
+    execute: bool = typer.Option(True, "--execute/--no-execute", help="Run the approved cases on the site after design (stage 5: specs, browser, verdicts, execution.json, report.md). Default: yes. Pass --no-execute to stop after cases.json."),
+    allow_host: Optional[list[str]] = typer.Option(None, "--allow-host", help="A host other than localhost the run may use (repeatable; production hosts are refused unless listed)"),
+    auth: str = typer.Option("", "--auth", help="Name of a login profile in the test-data file"),
 ) -> None:
-    """Test generation from a task, stages 1-4 in one go: asks for the URL, the task and the expected behaviour, then
-    Context -> Explorer -> Designer + Judge -> cases.md (for people) and cases.json (for the next agent). Reads the knowledge base only: the site is not opened."""
+    """Test generation from a task, all 6 stages in one go: asks for the URL, the task and the expected behaviour, then
+    Context -> Explorer -> Designer + Judge -> Executor + Specs -> cases.md, execution.json and report.md.
+    Pass --no-execute to stop after stage 4 (cases.json only, site not opened)."""
     from src.qa_gen.agentic.pipeline import check_url, run_task_pipeline, stage_stop_reason
     from src.qa_gen.agentic.themes import project_for_url
 
@@ -564,29 +698,41 @@ def cmd_testgen(
         task = _ask_lines("Task: what should be tested?")
     if expected is None:
         expected = _ask_lines("Expected behaviour: what should happen?", optional=True)
-    console.print(Panel(JSON.from_data({"project": project, "url": url, "task": task, "expected": expected or None}),
-                        title="Test generation: stages 1-4"))
+    if auth and not execute:
+        console.print("[red]--auth needs --execute.[/red]")
+        raise typer.Exit(2)
+    console.print(Panel(JSON.from_data({"project": project, "url": url, "task": task, "expected": expected or None,
+                                        **({"execute": True, "auth": auth or None} if execute else {})}),
+                        title="Test generation: stages 1-5" if execute else "Test generation: stages 1-4"))
 
-    stages = {"context": ("Stage 1/3: Context done", _print_brief), "explore": ("Stage 2/3: Explorer done", _print_ui_map),
-              "design": ("Stage 3/3: Designer + Judge done", lambda r: _print_cases(r, "Designer + Judge stage"))}
+    # stage_logger already prints start/completion banners with timing and tokens.
+    # The report() callback adds the structured output panel after each stage.
+    stages = {"context": _print_brief, "explore": _print_ui_map,
+              "design": lambda r: _print_cases(r, "Designer + Judge stage"),
+              "execute": _print_execution,
+              "probe": lambda r: console.print(Panel(JSON.from_data(r), title="Live probe (read-only visit of the live pages)"))}
 
     def report(stage: str, res: dict) -> None:
-        label, show = stages[stage]
-        console.print(f"[green]{label}[/green]")
-        show(res)
-        if stage != "design" and not stage_stop_reason(stage, res):
-            console.print(f"[dim]Next stage running... (run folder {res['run_dir']})[/dim]")
+        stages[stage](res)
 
-    console.print("[dim]Stage 1/3: Context (reading the code for the task)...[/dim]")
-    res = run_task_pipeline(project, url, task, expected or "", run_id=run_id or None, out_base=out, test_data=test_data,
-                            provider_name=provider, model_name=model, judge_provider=judge_provider,
-                            judge_model=judge_model, use_judge=not no_judge, theme=theme or None, report=report)
+    extra = {"execute": True, "auth": auth or None, "allow_hosts": tuple(allow_host or ())} if execute else {}
+    res = _exec_call(run_task_pipeline, project, url, task, expected or "", run_id=run_id or None, out_base=out,
+                     test_data=test_data, provider_name=provider, model_name=model, judge_provider=judge_provider,
+                     judge_model=judge_model, use_judge=not no_judge, theme=theme or None, report=report, _broad=False, **extra)
+    if res.get("stopped_after") == "design":
+        console.print(f"[red]Not executed: {res.get('stop_reason')}. Test cases: {Path(res['run_dir']) / 'cases.md'}[/red]")
+        raise typer.Exit(1)
     if res.get("stopped_after"):
         console.print(f"[red]Stopped after the {res['stopped_after']} stage: {res.get('stop_reason')}. No test cases were "
                       f"written. Run folder: {res['run_dir']}[/red]")
         raise typer.Exit(1)
-    console.print(f"[bold green]Done.[/bold green] Test cases: {Path(res['run_dir']) / 'cases.md'} (people), "
-                  f"{Path(res['run_dir']) / 'cases.json'} (next agent)")
+    run_dir = Path(res["run_dir"])
+    console.print(f"\n[bold green]Done.[/bold green]  Run folder: [cyan]{run_dir}[/cyan]")
+    console.print(f"  Cases (people):     {run_dir / 'cases.md'}")
+    console.print(f"  Cases (next agent): {run_dir / 'cases.json'}")
+    if execute:
+        console.print(f"  Report (people):    {run_dir / 'report.md'}")
+        console.print(f"  Execution (agent):  {run_dir / 'execution.json'}")
 
 
 @app.command("run-generated-tests")

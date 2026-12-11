@@ -421,3 +421,30 @@ def test_a_not_covered_obligation_id_explains_exactly_that_obligation():
     whole = ob.check_coverage([_case("C", "functional", ["R3"], ["R3.positive_flow.1"])], obls,
                               [{"requirement_id": "R3", "obligation_id": None, "reason": "positive flow only"}])
     assert "R3.state_shown_with.1" not in whole["explained"]
+
+
+def _a11y_kinds(targets: List[Dict[str, Any]]) -> List[str]:
+    m = {"targets": targets}
+    reqs = [{"id": "R1", "text": "Add to cart works.", "code": [f"t.phtml:1-9@{C}"]}]
+    obls = ob.plan(_brief(reqs), m, [], {"data": {}})
+    return [t for o in obls if o.type == "a11y" and o.kind in ("accessible_name", "label_present") for t in o.target_ids]
+
+
+def test_hidden_inputs_get_no_accessible_name_obligation():
+    got = _a11y_kinds([
+        {"id": "T1", "requirement_ids": ["R1"], "page": "/p", "kind": "field", "name": "product hidden field",
+         "locator": "page.locator('input[name=\"product\"]')", "code": [f"t.phtml:2-2@{C}"]},
+        {"id": "T2", "requirement_ids": ["R1"], "page": "/p", "kind": "field", "name": "uenc",
+         "locator": "page.locator('input[type=\"hidden\"]')", "code": [f"t.phtml:3-3@{C}"]},
+        {"id": "T3", "requirement_ids": ["R1"], "page": "/p", "kind": "button", "name": "Add to Cart",
+         "locator": "page.getByRole('button', { name: 'Add to Cart' })", "code": [f"t.phtml:4-4@{C}"]},
+    ])
+    assert got == ["T3"]
+
+
+def test_targets_with_the_same_locator_share_one_accessible_name_obligation():
+    loc = "page.getByRole('button', { name: 'Add to Cart' })"
+    got = _a11y_kinds([
+        {"id": f"T{i}", "requirement_ids": ["R1"], "page": "/p", "kind": "button", "name": f"Add to Cart {i}",
+         "locator": loc, "code": [f"t.phtml:{i}-{i}@{C}"]} for i in (4, 6, 7)])
+    assert got == ["T4"]

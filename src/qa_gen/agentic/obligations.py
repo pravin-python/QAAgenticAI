@@ -72,6 +72,10 @@ _REQ_WORKING = re.compile(
     r"(?:matching|matches|valid|correct|relevant|results?\b|products?\b|items?\b|page|list)|lists?\b|opens?\b|"
     r"hidden|not\s+(?:shown|displayed|visible)|no\s+longer)\b", re.I)
 _NEGATOR = re.compile(r"\b(?:not|never|without|no|cannot|can't|unable|nor)\b|n't\b", re.I)
+# an <input type="hidden"> field: never exposed to assistive tech, so an accessible-name / label obligation on it is
+# meaningless (seen live: the designer kept writing a11y cases for hidden "product id" / "uenc" fields that the judge
+# then rejected every round for having no accessible state to check)
+_HIDDEN_INPUT = re.compile(r'type\s*=\s*["\']hidden["\']|\bhidden\s+(?:field|input)\b', re.I)
 
 _MUST_ORDER = {"needs_clarification": 0, "positive_flow": 0, "changed_behaviour": 1}
 _SHOULD_ORDER = {"state_hidden_without": 0, "state_shown_with": 0, "toggle_reveals": 1, "label_present": 2,
@@ -773,10 +777,18 @@ def _a11y(r: Any, rt: List[Any], rf: List[Any], claimed: set) -> Tuple[List[List
     must: List[List[Obligation]] = []
     should: List[List[Obligation]] = []
     labels = {tid: f for f in rf if f.kind == "label" for tid in f.target_ids}
+    seen_loc: set = set()
     for t in rt:
         tid, kind = _get(t, "id"), _get(t, "kind")
         if kind not in ("field", "button", "link") or ("a11y", tid) in claimed:
             continue
+        loc = re.sub(r"\s+", "", _get(t, "locator") or "")
+        if loc and (kind, _get(t, "page"), loc) in seen_loc:
+            continue  # same locator on the same page: Playwright cannot tell them apart, one obligation covers all
+        seen_loc.add((kind, _get(t, "page"), loc))
+        if kind == "field" and _HIDDEN_INPUT.search(
+                " ".join([_get(t, "locator") or "", _get(t, "name") or "", *( _get(t, "code") or [])])):
+            continue  # hidden inputs have no accessible name to check
         f = labels.get(tid)
         missing = f is not None and f.value == "missing"
         if kind == "link" and not missing:

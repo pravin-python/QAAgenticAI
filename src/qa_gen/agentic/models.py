@@ -123,6 +123,7 @@ class UiTarget(BaseModel):
     note: Optional[str] = None
     eid: Optional[str] = None  # evidence-pack element id `<live file>:<line>` (explore_pack); code fills the rest from it
     constraints: Dict[str, Any] = Field(default_factory=dict)  # field constraints from the template (set by code)
+    live: Dict[str, Any] = Field(default_factory=dict)  # what the live page showed (live_probe): count, visible, hidden_by, reveal
 
     @field_validator("requirement_ids", "alternatives", "navigation", "state", "shown_when", "code", mode="before")
     @classmethod

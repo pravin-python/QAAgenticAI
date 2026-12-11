@@ -1,0 +1,1284 @@
+{
+ "run_id": "fixture-site",
+ "project": "fixture",
+ "kb": {},
+ "stage": {},
+ "task": "Check the fixture shop",
+ "base_url": "http://127.0.0.1",
+ "requirements": [
+  {
+   "id": "R1",
+   "text": "The shop works"
+  }
+ ],
+ "test_data": {
+  "data": {},
+  "secrets": [],
+  "source": null
+ },
+ "cases": [
+  {
+   "id": "C1",
+   "title": "Search filters the results by keyword",
+   "type": "functional",
+   "priority": "medium",
+   "requirement_ids": [
+    "R1"
+   ],
+   "preconditions": [],
+   "state_requirements": [],
+   "setup": [],
+   "cleanup": [],
+   "steps": [
+    {
+     "action": "goto",
+     "target": null,
+     "locator": null,
+     "url": "/",
+     "data": null,
+     "data_source": null,
+     "note": null
+    },
+    {
+     "action": "click",
+     "target": null,
+     "locator": "page.getByRole('button', { name: 'Open search' })",
+     "url": null,
+     "data": null,
+     "data_source": null,
+     "note": null
+    },
+    {
+     "action": "fill",
+     "target": null,
+     "locator": "page.locator('#search-form').getByLabel('Search')",
+     "url": null,
+     "data": "Alp",
+     "data_source": null,
+     "note": null
+    },
+    {
+     "action": "click",
+     "target": null,
+     "locator": "page.locator('#search-form').getByRole('button', { name: 'Search' })",
+     "url": null,
+     "data": null,
+     "data_source": null,
+     "note": null
+    }
+   ],
+   "assertions": [
+    {
+     "id": "A1",
+     "kind": "url_contains",
+     "target": null,
+     "locator": null,
+     "attribute": null,
+     "expected": "q=Alp",
+     "count_op": null,
+     "negate": false,
+     "derived": null,
+     "source": "task",
+     "ref": "task",
+     "says": "",
+     "fact": null,
+     "match": null
+    },
+    {
+     "id": "A2",
+     "kind": "count",
+     "target": null,
+     "locator": "page.locator('#results li')",
+     "attribute": null,
+     "expected": 3,
+     "count_op": null,
+     "negate": false,
+     "derived": null,
+     "source": "task",
+     "ref": "task",
+     "says": "three matching items",
+     "fact": null,
+     "match": null
+    },
+    {
+     "id": "A3",
+     "kind": "each_text_matches",
+     "target": null,
+     "locator": "page.locator('#results li')",
+     "attribute": null,
+     "expected": "Alp",
+     "count_op": null,
+     "negate": false,
+     "derived": null,
+     "source": "task",
+     "ref": "task",
+     "says": "every item holds the keyword",
+     "fact": null,
+     "match": "contains"
+    }
+   ],
+   "expected": [],
+   "trace": {
+    "kb_citations": [],
+    "ui_target_ids": []
+   },
+   "automatable": true,
+   "writes_data": false,
+   "needs_clarification": null,
+   "data_generated": [],
+   "review": {
+    "status": "approved",
+    "gate_problems": []
+   },
+   "covers": []
+  },
+  {
+   "id": "C2",
+   "title": "A too short keyword shows the validation message",
+   "type": "functional",
+   "priority": "medium",
+   "requirement_ids": [
+    "R1"
+   ],
+   "preconditions": [],
+   "state_requirements": [],
+   "setup": [],
+   "cleanup": [],
+   "steps": [
+    {
+     "action": "goto",
+     "target": null,
+     "locator": null,
+     "url": "/",
+     "data": null,
+     "data_source": null,
+     "note": null
+    },
+    {
+     "action": "click",
+     "target": null,
+     "locator": "page.getByRole('button', { name: 'Open search' })",
+     "url": null,
+     "data": null,
+     "data_source": null,
+     "note": null
+    },
+    {
+     "action": "fill",
+     "target": null,
+     "locator": "page.locator('#search-form').getByLabel('Search')",
+     "url": null,
+     "data": "ab",
+     "data_source": null,
+     "note": null
+    },
+    {
+     "action": "click",
+     "target": null,
+     "locator": "page.locator('#search-form').getByRole('button', { name: 'Search' })",
+     "url": null,
+     "data": null,
+     "data_source": null,
+     "note": null
+    }
+   ],
+   "assertions": [
+    {
+     "id": "A1",
+     "kind": "text_contains",
+     "target": null,
+     "locator": "page.locator('#msg')",
+     "attribute": null,
+     "expected": "Minimum length is 3",
+     "count_op": null,
+     "negate": false,
+     "derived": null,
+     "source": "task",
+     "ref": "task",
+     "says": "",
+     "fact": null,
+     "match": null
+    }
+   ],
+   "expected": [],
+   "trace": {
+    "kb_citations": [],
+    "ui_target_ids": []
+   },
+   "automatable": true,
+   "writes_data": false,
+   "needs_clarification": null,
+   "data_generated": [],
+   "review": {
+    "status": "approved",
+    "gate_problems": []
+   },
+   "covers": []
+  },
+  {
+   "id": "C3",
+   "title": "A keyword without a match shows the empty state",
+   "type": "functional",
+   "priority": "medium",
+   "requirement_ids": [
+    "R1"
+   ],
+   "preconditions": [],
+   "state_requirements": [],
+   "setup": [],
+   "cleanup": [],
+   "steps": [
+    {
+     "action": "goto",
+     "target": null,
+     "locator": null,
+     "url": "/",
+     "data": null,
+     "data_source": null,
+     "note": null
+    },
+    {
+     "action": "click",
+     "target": null,
+     "locator": "page.getByRole('button', { name: 'Open search' })",
+     "url": null,
+     "data": null,
+     "data_source": null,
+     "note": null
+    },
+    {
+     "action": "fill",
+     "target": null,
+     "locator": "page.locator('#search-form').getByLabel('Search')",
+     "url": null,
+     "data": "zzzz",
+     "data_source": null,
+     "note": null
+    },
+    {
+     "action": "click",
+     "target": null,
+     "locator": "page.locator('#search-form').getByRole('button', { name: 'Search' })",
+     "url": null,
+     "data": null,
+     "data_source": null,
+     "note": null
+    }
+   ],
+   "assertions": [
+    {
+     "id": "A1",
+     "kind": "visible",
+     "target": null,
+     "locator": "page.locator('#empty')",
+     "attribute": null,
+     "expected": null,
+     "count_op": null,
+     "negate": false,
+     "derived": null,
+     "source": "task",
+     "ref": "task",
+     "says": "",
+     "fact": null,
+     "match": null
+    },
+    {
+     "id": "A2",
+     "kind": "text_contains",
+     "target": null,
+     "locator": "page.locator('#empty')",
+     "attribute": null,
+     "expected": "No results",
+     "count_op": null,
+     "negate": false,
+     "derived": null,
+     "source": "task",
+     "ref": "task",
+     "says": "",
+     "fact": null,
+     "match": null
+    }
+   ],
+   "expected": [],
+   "trace": {
+    "kb_citations": [],
+    "ui_target_ids": []
+   },
+   "automatable": true,
+   "writes_data": false,
+   "needs_clarification": null,
+   "data_generated": [],
+   "review": {
+    "status": "approved",
+    "gate_problems": []
+   },
+   "covers": []
+  },
+  {
+   "id": "C4",
+   "title": "A result links to its detail page",
+   "type": "functional",
+   "priority": "medium",
+   "requirement_ids": [
+    "R1"
+   ],
+   "preconditions": [],
+   "state_requirements": [],
+   "setup": [],
+   "cleanup": [],
+   "steps": [
+    {
+     "action": "goto",
+     "target": null,
+     "locator": null,
+     "url": "/search?q=alp",
+     "data": null,
+     "data_source": null,
+     "note": null
+    },
+    {
+     "action": "click",
+     "target": null,
+     "locator": "page.getByRole('link', { name: 'Alpha', exact: true })",
+     "url": null,
+     "data": null,
+     "data_source": null,
+     "note": null
+    }
+   ],
+   "assertions": [
+    {
+     "id": "A1",
+     "kind": "url_contains",
+     "target": null,
+     "locator": null,
+     "attribute": null,
+     "expected": "/item/alpha",
+     "count_op": null,
+     "negate": false,
+     "derived": null,
+     "source": "task",
+     "ref": "task",
+     "says": "",
+     "fact": null,
+     "match": null
+    },
+    {
+     "id": "A2",
+     "kind": "text_equals",
+     "target": null,
+     "locator": "page.locator('#item-title')",
+     "attribute": null,
+     "expected": "Alpha",
+     "count_op": null,
+     "negate": false,
+     "derived": null,
+     "source": "task",
+     "ref": "task",
+     "says": "",
+     "fact": null,
+     "match": null
+    }
+   ],
+   "expected": [],
+   "trace": {
+    "kb_citations": [],
+    "ui_target_ids": []
+   },
+   "automatable": true,
+   "writes_data": false,
+   "needs_clarification": null,
+   "data_generated": [],
+   "review": {
+    "status": "approved",
+    "gate_problems": []
+   },
+   "covers": []
+  },
+  {
+   "id": "C5",
+   "title": "The result count label equals the number of results",
+   "type": "functional",
+   "priority": "medium",
+   "requirement_ids": [
+    "R1"
+   ],
+   "preconditions": [
+    "Admin setting catalog/search/show_count is enabled (default 1)"
+   ],
+   "state_requirements": [],
+   "setup": [],
+   "cleanup": [],
+   "steps": [
+    {
+     "action": "goto",
+     "target": null,
+     "locator": null,
+     "url": "/search?q=alp",
+     "data": null,
+     "data_source": null,
+     "note": null
+    }
+   ],
+   "assertions": [
+    {
+     "id": "A1",
+     "kind": "text_equals",
+     "target": null,
+     "locator": "page.locator('#count')",
+     "attribute": null,
+     "expected": "3 results",
+     "count_op": null,
+     "negate": false,
+     "derived": null,
+     "source": "task",
+     "ref": "task",
+     "says": "the label counts the items listed",
+     "fact": null,
+     "match": null
+    }
+   ],
+   "expected": [],
+   "trace": {
+    "kb_citations": [],
+    "ui_target_ids": []
+   },
+   "automatable": true,
+   "writes_data": false,
+   "needs_clarification": null,
+   "data_generated": [],
+   "review": {
+    "status": "approved",
+    "gate_problems": []
+   },
+   "covers": []
+  },
+  {
+   "id": "C6",
+   "title": "The error page is not served for the home content",
+   "type": "functional",
+   "priority": "medium",
+   "requirement_ids": [
+    "R1"
+   ],
+   "preconditions": [],
+   "state_requirements": [],
+   "setup": [],
+   "cleanup": [],
+   "steps": [
+    {
+     "action": "goto",
+     "target": null,
+     "locator": null,
+     "url": "/boom",
+     "data": null,
+     "data_source": null,
+     "note": null
+    }
+   ],
+   "assertions": [
+    {
+     "id": "A1",
+     "kind": "visible",
+     "target": null,
+     "locator": "page.locator('#title')",
+     "attribute": null,
+     "expected": null,
+     "count_op": null,
+     "negate": false,
+     "derived": null,
+     "source": "task",
+     "ref": "task",
+     "says": "the shop title is shown",
+     "fact": null,
+     "match": null
+    }
+   ],
+   "expected": [],
+   "trace": {
+    "kb_citations": [],
+    "ui_target_ids": []
+   },
+   "automatable": true,
+   "writes_data": false,
+   "needs_clarification": null,
+   "data_generated": [],
+   "review": {
+    "status": "approved",
+    "gate_problems": []
+   },
+   "covers": []
+  },
+  {
+   "id": "C7",
+   "title": "A button that is not on the page",
+   "type": "functional",
+   "priority": "medium",
+   "requirement_ids": [
+    "R1"
+   ],
+   "preconditions": [],
+   "state_requirements": [],
+   "setup": [],
+   "cleanup": [],
+   "steps": [
+    {
+     "action": "goto",
+     "target": null,
+     "locator": null,
+     "url": "/",
+     "data": null,
+     "data_source": null,
+     "note": null
+    },
+    {
+     "action": "click",
+     "target": null,
+     "locator": "page.locator('#no-such-button')",
+     "url": null,
+     "data": null,
+     "data_source": null,
+     "note": null
+    }
+   ],
+   "assertions": [
+    {
+     "id": "A1",
+     "kind": "visible",
+     "target": null,
+     "locator": "page.locator('#title')",
+     "attribute": null,
+     "expected": null,
+     "count_op": null,
+     "negate": false,
+     "derived": null,
+     "source": "task",
+     "ref": "task",
+     "says": "",
+     "fact": null,
+     "match": null
+    }
+   ],
+   "expected": [],
+   "trace": {
+    "kb_citations": [],
+    "ui_target_ids": []
+   },
+   "automatable": true,
+   "writes_data": false,
+   "needs_clarification": null,
+   "data_generated": [],
+   "review": {
+    "status": "approved",
+    "gate_problems": []
+   },
+   "covers": []
+  },
+  {
+   "id": "C8",
+   "title": "A link locator that matches two elements",
+   "type": "functional",
+   "priority": "medium",
+   "requirement_ids": [
+    "R1"
+   ],
+   "preconditions": [],
+   "state_requirements": [],
+   "setup": [],
+   "cleanup": [],
+   "steps": [
+    {
+     "action": "goto",
+     "target": null,
+     "locator": null,
+     "url": "/",
+     "data": null,
+     "data_source": null,
+     "note": null
+    },
+    {
+     "action": "click",
+     "target": null,
+     "locator": "page.locator('a.dup')",
+     "url": null,
+     "data": null,
+     "data_source": null,
+     "note": null
+    }
+   ],
+   "assertions": [
+    {
+     "id": "A1",
+     "kind": "visible",
+     "target": null,
+     "locator": "page.locator('#title')",
+     "attribute": null,
+     "expected": null,
+     "count_op": null,
+     "negate": false,
+     "derived": null,
+     "source": "task",
+     "ref": "task",
+     "says": "",
+     "fact": null,
+     "match": null
+    }
+   ],
+   "expected": [],
+   "trace": {
+    "kb_citations": [],
+    "ui_target_ids": []
+   },
+   "automatable": true,
+   "writes_data": false,
+   "needs_clarification": null,
+   "data_generated": [],
+   "review": {
+    "status": "approved",
+    "gate_problems": []
+   },
+   "covers": []
+  },
+  {
+   "id": "C9",
+   "title": "Search with a keyword the test data does not define",
+   "type": "functional",
+   "priority": "medium",
+   "requirement_ids": [
+    "R1"
+   ],
+   "preconditions": [],
+   "state_requirements": [],
+   "setup": [],
+   "cleanup": [],
+   "steps": [
+    {
+     "action": "goto",
+     "target": null,
+     "locator": null,
+     "url": "/",
+     "data": null,
+     "data_source": null,
+     "note": null
+    },
+    {
+     "action": "click",
+     "target": null,
+     "locator": "page.getByRole('button', { name: 'Open search' })",
+     "url": null,
+     "data": null,
+     "data_source": null,
+     "note": null
+    },
+    {
+     "action": "fill",
+     "target": null,
+     "locator": "page.locator('#search-form').getByLabel('Search')",
+     "url": null,
+     "data": "{{data.missing_term}}",
+     "data_source": null,
+     "note": null
+    },
+    {
+     "action": "click",
+     "target": null,
+     "locator": "page.locator('#search-form').getByRole('button', { name: 'Search' })",
+     "url": null,
+     "data": null,
+     "data_source": null,
+     "note": null
+    }
+   ],
+   "assertions": [
+    {
+     "id": "A1",
+     "kind": "visible",
+     "target": null,
+     "locator": "page.locator('#results')",
+     "attribute": null,
+     "expected": null,
+     "count_op": null,
+     "negate": false,
+     "derived": null,
+     "source": "task",
+     "ref": "task",
+     "says": "",
+     "fact": null,
+     "match": null
+    }
+   ],
+   "expected": [],
+   "trace": {
+    "kb_citations": [],
+    "ui_target_ids": []
+   },
+   "automatable": true,
+   "writes_data": false,
+   "needs_clarification": null,
+   "data_generated": [],
+   "review": {
+    "status": "approved",
+    "gate_problems": []
+   },
+   "covers": []
+  },
+  {
+   "id": "C10",
+   "title": "Registering writes data",
+   "type": "functional",
+   "priority": "medium",
+   "requirement_ids": [
+    "R1"
+   ],
+   "preconditions": [],
+   "state_requirements": [],
+   "setup": [],
+   "cleanup": [],
+   "steps": [
+    {
+     "action": "goto",
+     "target": null,
+     "locator": null,
+     "url": "/",
+     "data": null,
+     "data_source": null,
+     "note": null
+    }
+   ],
+   "assertions": [
+    {
+     "id": "A1",
+     "kind": "visible",
+     "target": null,
+     "locator": "page.locator('#title')",
+     "attribute": null,
+     "expected": null,
+     "count_op": null,
+     "negate": false,
+     "derived": null,
+     "source": "task",
+     "ref": "task",
+     "says": "",
+     "fact": null,
+     "match": null
+    }
+   ],
+   "expected": [],
+   "trace": {
+    "kb_citations": [],
+    "ui_target_ids": []
+   },
+   "automatable": true,
+   "writes_data": true,
+   "needs_clarification": null,
+   "data_generated": [],
+   "review": {
+    "status": "approved",
+    "gate_problems": []
+   },
+   "covers": []
+  },
+  {
+   "id": "C11",
+   "title": "Deleting the account",
+   "type": "functional",
+   "priority": "medium",
+   "requirement_ids": [
+    "R1"
+   ],
+   "preconditions": [],
+   "state_requirements": [],
+   "setup": [],
+   "cleanup": [],
+   "steps": [
+    {
+     "action": "goto",
+     "target": null,
+     "locator": null,
+     "url": "/",
+     "data": null,
+     "data_source": null,
+     "note": null
+    },
+    {
+     "action": "click",
+     "target": null,
+     "locator": "page.getByRole('button', { name: 'Delete account' })",
+     "url": null,
+     "data": null,
+     "data_source": null,
+     "note": null
+    }
+   ],
+   "assertions": [
+    {
+     "id": "A1",
+     "kind": "visible",
+     "target": null,
+     "locator": "page.locator('#title')",
+     "attribute": null,
+     "expected": null,
+     "count_op": null,
+     "negate": false,
+     "derived": null,
+     "source": "task",
+     "ref": "task",
+     "says": "",
+     "fact": null,
+     "match": null
+    }
+   ],
+   "expected": [],
+   "trace": {
+    "kb_citations": [],
+    "ui_target_ids": []
+   },
+   "automatable": true,
+   "writes_data": false,
+   "needs_clarification": null,
+   "data_generated": [],
+   "review": {
+    "status": "approved",
+    "gate_problems": []
+   },
+   "covers": []
+  },
+  {
+   "id": "C12",
+   "title": "What does a very long keyword do?",
+   "type": "functional",
+   "priority": "medium",
+   "requirement_ids": [
+    "R1"
+   ],
+   "preconditions": [],
+   "state_requirements": [],
+   "setup": [],
+   "cleanup": [],
+   "steps": [
+    {
+     "action": "goto",
+     "target": null,
+     "locator": null,
+     "url": "/",
+     "data": null,
+     "data_source": null,
+     "note": null
+    }
+   ],
+   "assertions": [],
+   "expected": [],
+   "trace": {
+    "kb_citations": [],
+    "ui_target_ids": []
+   },
+   "automatable": true,
+   "writes_data": false,
+   "needs_clarification": "Is there a maximum length for the keyword?",
+   "data_generated": [],
+   "review": {
+    "status": "needs_clarification",
+    "gate_problems": []
+   },
+   "covers": []
+  },
+  {
+   "id": "C13",
+   "title": "Layout on a phone",
+   "type": "functional",
+   "priority": "medium",
+   "requirement_ids": [
+    "R1"
+   ],
+   "preconditions": [],
+   "state_requirements": [],
+   "setup": [],
+   "cleanup": [],
+   "steps": [
+    {
+     "action": "goto",
+     "target": null,
+     "locator": null,
+     "url": "/",
+     "data": null,
+     "data_source": null,
+     "note": null
+    }
+   ],
+   "assertions": [
+    {
+     "id": "A1",
+     "kind": "visible",
+     "target": null,
+     "locator": "page.locator('#title')",
+     "attribute": null,
+     "expected": null,
+     "count_op": null,
+     "negate": false,
+     "derived": null,
+     "source": "task",
+     "ref": "task",
+     "says": "",
+     "fact": null,
+     "match": null
+    }
+   ],
+   "expected": [],
+   "trace": {
+    "kb_citations": [],
+    "ui_target_ids": []
+   },
+   "automatable": false,
+   "writes_data": false,
+   "needs_clarification": null,
+   "data_generated": [],
+   "review": {
+    "status": "approved",
+    "gate_problems": []
+   },
+   "covers": []
+  },
+  {
+   "id": "C14",
+   "title": "Not reviewed yet",
+   "type": "functional",
+   "priority": "medium",
+   "requirement_ids": [
+    "R1"
+   ],
+   "preconditions": [],
+   "state_requirements": [],
+   "setup": [],
+   "cleanup": [],
+   "steps": [
+    {
+     "action": "goto",
+     "target": null,
+     "locator": null,
+     "url": "/",
+     "data": null,
+     "data_source": null,
+     "note": null
+    }
+   ],
+   "assertions": [
+    {
+     "id": "A1",
+     "kind": "visible",
+     "target": null,
+     "locator": "page.locator('#title')",
+     "attribute": null,
+     "expected": null,
+     "count_op": null,
+     "negate": false,
+     "derived": null,
+     "source": "task",
+     "ref": "task",
+     "says": "",
+     "fact": null,
+     "match": null
+    }
+   ],
+   "expected": [],
+   "trace": {
+    "kb_citations": [],
+    "ui_target_ids": []
+   },
+   "automatable": true,
+   "writes_data": false,
+   "needs_clarification": null,
+   "data_generated": [],
+   "review": {
+    "status": "rejected",
+    "gate_problems": []
+   },
+   "covers": []
+  },
+  {
+   "id": "C15",
+   "title": "The account page greets the signed-in user",
+   "type": "functional",
+   "priority": "medium",
+   "requirement_ids": [
+    "R1"
+   ],
+   "preconditions": [],
+   "state_requirements": [],
+   "setup": [],
+   "cleanup": [],
+   "steps": [
+    {
+     "action": "goto",
+     "target": null,
+     "locator": null,
+     "url": "/account",
+     "data": null,
+     "data_source": null,
+     "note": null
+    }
+   ],
+   "assertions": [
+    {
+     "id": "A1",
+     "kind": "text_equals",
+     "target": null,
+     "locator": "page.locator('#whoami')",
+     "attribute": null,
+     "expected": "Signed in as tester",
+     "count_op": null,
+     "negate": false,
+     "derived": null,
+     "source": "task",
+     "ref": "task",
+     "says": "",
+     "fact": null,
+     "match": null
+    }
+   ],
+   "expected": [],
+   "trace": {
+    "kb_citations": [],
+    "ui_target_ids": []
+   },
+   "automatable": true,
+   "writes_data": false,
+   "needs_clarification": null,
+   "data_generated": [],
+   "review": {
+    "status": "approved",
+    "gate_problems": []
+   },
+   "covers": []
+  },
+  {
+   "id": "C16",
+   "title": "Signing in through the form",
+   "type": "functional",
+   "priority": "medium",
+   "requirement_ids": [
+    "R1"
+   ],
+   "preconditions": [],
+   "state_requirements": [],
+   "setup": [],
+   "cleanup": [],
+   "steps": [
+    {
+     "action": "goto",
+     "target": null,
+     "locator": null,
+     "url": "/login",
+     "data": null,
+     "data_source": null,
+     "note": null
+    },
+    {
+     "action": "fill",
+     "target": null,
+     "locator": "page.getByLabel('User')",
+     "url": null,
+     "data": "{{data.shop_user}}",
+     "data_source": null,
+     "note": null
+    },
+    {
+     "action": "fill",
+     "target": null,
+     "locator": "page.getByLabel('Password')",
+     "url": null,
+     "data": "{{secret.shop_password}}",
+     "data_source": null,
+     "note": null
+    },
+    {
+     "action": "click",
+     "target": null,
+     "locator": "page.getByRole('button', { name: 'Sign in' })",
+     "url": null,
+     "data": null,
+     "data_source": null,
+     "note": null
+    }
+   ],
+   "assertions": [
+    {
+     "id": "A1",
+     "kind": "url_contains",
+     "target": null,
+     "locator": null,
+     "attribute": null,
+     "expected": "/account",
+     "count_op": null,
+     "negate": false,
+     "derived": null,
+     "source": "task",
+     "ref": "task",
+     "says": "",
+     "fact": null,
+     "match": null
+    },
+    {
+     "id": "A2",
+     "kind": "text_contains",
+     "target": null,
+     "locator": "page.locator('#whoami')",
+     "attribute": null,
+     "expected": "tester",
+     "count_op": null,
+     "negate": false,
+     "derived": null,
+     "source": "task",
+     "ref": "task",
+     "says": "",
+     "fact": null,
+     "match": null
+    }
+   ],
+   "expected": [],
+   "trace": {
+    "kb_citations": [],
+    "ui_target_ids": []
+   },
+   "automatable": true,
+   "writes_data": false,
+   "needs_clarification": null,
+   "data_generated": [],
+   "review": {
+    "status": "approved",
+    "gate_problems": []
+   },
+   "covers": []
+  },
+  {
+   "id": "C17",
+   "title": "A page that fails once and then works",
+   "type": "functional",
+   "priority": "medium",
+   "requirement_ids": [
+    "R1"
+   ],
+   "preconditions": [],
+   "state_requirements": [],
+   "setup": [],
+   "cleanup": [],
+   "steps": [
+    {
+     "action": "goto",
+     "target": null,
+     "locator": null,
+     "url": "/flaky",
+     "data": null,
+     "data_source": null,
+     "note": null
+    }
+   ],
+   "assertions": [
+    {
+     "id": "A1",
+     "kind": "visible",
+     "target": null,
+     "locator": "page.locator('#flaky-ok')",
+     "attribute": null,
+     "expected": null,
+     "count_op": null,
+     "negate": false,
+     "derived": null,
+     "source": "task",
+     "ref": "task",
+     "says": "",
+     "fact": null,
+     "match": null
+    }
+   ],
+   "expected": [],
+   "trace": {
+    "kb_citations": [],
+    "ui_target_ids": []
+   },
+   "automatable": true,
+   "writes_data": false,
+   "needs_clarification": null,
+   "data_generated": [],
+   "review": {
+    "status": "approved",
+    "gate_problems": []
+   },
+   "covers": []
+  },
+  {
+   "id": "C18",
+   "title": "A step the generator does not know",
+   "type": "functional",
+   "priority": "medium",
+   "requirement_ids": [
+    "R1"
+   ],
+   "preconditions": [],
+   "state_requirements": [],
+   "setup": [],
+   "cleanup": [],
+   "steps": [
+    {
+     "action": "goto",
+     "target": null,
+     "locator": null,
+     "url": "/",
+     "data": null,
+     "data_source": null,
+     "note": null
+    },
+    {
+     "action": "swipe",
+     "target": null,
+     "locator": "page.locator('#title')",
+     "url": null,
+     "data": null,
+     "data_source": null,
+     "note": null
+    }
+   ],
+   "assertions": [
+    {
+     "id": "A1",
+     "kind": "visible",
+     "target": null,
+     "locator": "page.locator('#title')",
+     "attribute": null,
+     "expected": null,
+     "count_op": null,
+     "negate": false,
+     "derived": null,
+     "source": "task",
+     "ref": "task",
+     "says": "",
+     "fact": null,
+     "match": null
+    }
+   ],
+   "expected": [],
+   "trace": {
+    "kb_citations": [],
+    "ui_target_ids": []
+   },
+   "automatable": true,
+   "writes_data": false,
+   "needs_clarification": null,
+   "data_generated": [],
+   "review": {
+    "status": "approved",
+    "gate_problems": []
+   },
+   "covers": []
+  }
+ ],
+ "not_covered": [],
+ "not_ui_testable": [],
+ "coverage": {},
+ "done_when": {},
+ "validation": {},
+ "kb_calls": [],
+ "facts": [],
+ "obligations": [],
+ "obligations_dropped": [],
+ "judge": {}
+}

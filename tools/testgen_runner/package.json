@@ -1,0 +1,8 @@
+{
+  "name": "testgen-runner",
+  "private": true,
+  "description": "Pinned Playwright runner for the generated specs of qa_kb.py testgen (stage 5 and 6)",
+  "devDependencies": {
+    "@playwright/test": "1.65.2"
+  }
+}

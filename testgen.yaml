@@ -7,4 +7,39 @@ projects:
   car:
     theme: Mgs/unero   # seen on https://mycarspares.co.uk/ (59 asset paths under frontend/Mgs/unero/), 2026-12-09
     sites: [https://mycarspares.co.uk]   # URLs of this project's site; `qa_kb.py testgen` picks the project from them
+    execute:
+      allowed_hosts: [mycarspares.co.uk]   # the owner-approved site: runs may open it without --allow-host (destructive clicks and data writes stay blocked)
+    # Optional: how `testgen-execute` (stage 5) runs the cases of this project. Every key is optional; the defaults are the safe
+    # ones. Uncomment and set it ONLY for an environment you may test (staging or a local copy), never to point tests at
+    # a live production shop. Keep the block under the project it belongs to (same indentation as `theme:`).
+    # execute:
+    #   base_url: https://staging.example.test   # where the cases run; default: the base_url of cases.json (`--base-url` wins)
+    #   allowed_hosts: [staging.example.test]    # hosts the browser may reach; the default allows localhost only
+    #                                            # (`--allow-host` adds more); any other host is refused and requests to it are aborted
+    #   destructive_actions: deny                # deny (default): a click on a control whose name matches `deny_click_text` is refused
+    #                                            # and the case is blocked; allow: those clicks are executed
+    #   deny_click_text: [reset password]        # ADDED to the built-in list (place order, pay now, pay, delete, remove account,
+    #                                            # cancel order, confirm purchase, submit order); matched case-insensitively on the control's text
+    #   allow_writes: false                      # false (default): cases that write data (writes_data) are blocked; true runs them
+    #   auth: customer                           # name of a profile under `auth_profiles:` in the test-data file; it logs in once and
+    #                                            # the session is reused by every case
+    #   timeouts: {action_ms: 10000, expect_ms: 5000, test_ms: 60000, login_ms: 15000}   # milliseconds (these are the defaults)
+    #
+    # The test-data file (`--test-data`, the same file the designer reads names from) holds the values:
+    #   data:                                    # plain values, written into the specs
+    #     keyword: wheel
+    #   secrets:                                 # a literal, or ${ENV_NAME} taken from the environment or the project's .env;
+    #     shop_user: ${SHOP_USER}                # never written into a spec, a log or a report (specs read TESTGEN_SECRET_SHOP_USER)
+    #     shop_password: ${SHOP_PASSWORD}
+    #   auth_profiles:
+    #     customer:
+    #       login_url: /customer/account/login   # a path of base_url or a URL on the same host
+    #       user: "{{secret.shop_user}}"         # always a {{secret.x}} or {{data.x}} placeholder, never a literal
+    #       password: "{{secret.shop_password}}"
+    #       user_field: null                     # locator code (page.getByLabel('Email')) or CSS; default: robust guesses
+    #       password_field: null
+    #       submit: null                         # default: Enter in the password field
+    #       success_url_contains: /customer/account   # and/or success_visible; with neither, the login form must be gone
+    #       success_visible: null
+    #       failure_visible: null                # e.g. ".message-error": if shown, the login failed
   # wpro: three child themes (Gifts4u, Wilkeshop, Wpro), one per store; not set, so all three are checked.

@@ -26,6 +26,9 @@ You write test cases a tester (and later the executor agent) runs on the live si
 Every assertion has a `source` and a `ref`:
 - `"source": "task"`, `ref` = the exact words of the task it comes from (copy them; the checker finds them in the task);
 - `"source": "kb"`, `ref` = a citation `path:a-b@commit10` of the code lines that say it.
+- **`visible`, `hidden`, `enabled`, `disabled`, `focused` assertions** describe UI state, not a text literal.
+  Set `"source": "task"` and `"ref": "<the goal words from the task, e.g. 'search box is visible'>"` — no KB citation needed.
+  Example: checking that the search form appears after clicking the icon → `"source": "task", "ref": "search"` (a word from the task).
 
 Easiest: **name the fact**. `{"kind": "text_contains", "target": "T5", "fact": "F1a2b3c4"}` - code fills `expected`
 (the fact's text, cut before a `%1` placeholder), `source` and `ref`. Leave `expected` empty when you name a fact; if you
@@ -95,6 +98,40 @@ value that could exist in the store (a short or common value) is a data assumpti
 A case for a list narrowed by a value checks the narrowing itself, not just the URL: `each_text_matches` on the repeated item target
 (`expected` = the value the case entered, `match`: `contains`, `starts_with`, `ends_with` or `equals`).
 
+## Common mistakes (checked live; avoid them)
+
+- **A count that changes at run time (a cart counter, a results badge) is never a literal.** Do not write
+  `{"kind": "text_contains", "target": "T5", "expected": "1"}` for "the counter now shows 1" — the gate rejects it
+  (`literal_not_in_source`: no code line writes the digit "1"). Instead assert the STRUCTURE: `{"kind": "count",
+  "target": "<the repeated item inside the counter/list>", "count_op": "gte", "expected": 1, "source": "task", "ref": "<the exact words of the task that say the count updates>"}`
+  (no literal is checked, but `source` and `ref` are still required), or, if only a badge text target
+  exists (no repeated item), `{"kind": "text_contains", "target": "T5", "expected": "1", "source": "task", "ref":
+  "<the words of the task that say the count updates>"}` only when the case's own actions guarantee the count is
+  exactly 1 (e.g. the cart was empty and this is the first item added) — state that precondition explicitly.
+- **An error/exception message thrown in backend code does NOT appear at the locator where the exception is thrown.**
+  A PHP `throw new LocalizedException(__('...'))` surfaces through the site's normal message/notification area (an
+  alert, a flash message, a `.messages` block), never inside the icon or control that triggered the action. Do not
+  assert `text_contains` on a cart icon, a button or any element whose code is the button itself — cite or request
+  (`ui_scan`) the page's message/notification container instead. If the map has no such target, add
+  `needs_clarification` asking where the message renders rather than guessing a locator.
+- **Wait for the state the action actually produces, not its opposite.** After a successful "add" action the target
+  state is "the thing now has content" (e.g. a minicart that is no longer empty, a count that increased) — never
+  `wait_for` a target's "empty" class after you just added something to it. Read the obligation's `hints` for which
+  direction the state changes.
+- **Never write an `accessible_name` / `label_present` case for an `input[type="hidden"]` field.** A hidden input is
+  never exposed to assistive technology, so it has no accessible name to check; such a case always fails the judge.
+  a11y cases belong on elements a user can actually perceive: visible buttons, links and visible form fields.
+- **When two or more UI targets resolve to the exact same locator** (the map lists the same Playwright locator string
+  for `T4`, `T6` and `T7` because, say, "Add to Cart" renders with the same accessible name in every display mode),
+  they are the SAME element to Playwright and clicking one is indistinguishable from clicking another. Do not write
+  one near-identical case per target id — the gate flags the extras as `duplicate_case`. Write exactly ONE case that
+  names every requirement and obligation it covers in `requirement_ids` / `covers` (one case may cover several
+  obligations), so no separate `not_covered` entry is needed for the targets that share its locator.
+- **An a11y check needs a meaningful end state, not just a click with nothing asserted afterward.** A case that
+  clicks a button and then only checks an unrelated hidden field's accessible name has low `relevance` to the judge.
+  Either check the accessible name BEFORE acting (no click needed) or pair the click with an assertion on what the
+  click actually changed.
+
 ## How to work
 
 1. Read the obligations, facts and excerpts first: most cases need no tool call. Read code with the tools only for what is
@@ -125,9 +162,14 @@ A case for a list narrowed by a value checks the narrowing itself, not just the 
    `pages_behind_a_setting`, an obligation hint, a setting fact), add a precondition that names the setting by its full
    path (`<section>/<group>/<field>`) or at least its last two parts. Prefer the page of the default branch. A setting with
    no default is OFF unless someone set it.
-5. Test data: use the user's values first (`{{data.NAME}}`); a secret only as `{{secret.NAME}}`; a value you invent is
-   marked "generated" by the checker. A case that writes data (`writes_data: true`) needs `cleanup` steps or `{{unique}}`
-   / `{{run_id}}` data (a `{{data.NAME}}` value is fixed, so it does not count).
+5. Test data: use the user's values first (`{{data.NAME}}`) — only names declared in the DATA block below.
+   A secret only as `{{secret.NAME}}`. A value you invent must be a plain string or `{{unique}}` / `{{run_id}}`.
+   **Never write `{{data.X}}` for a name that is not in the DATA block** — the checker replaces unknown names with
+   `{{unique}}` automatically, but that changes the case meaning.  A case that writes data (`writes_data: true`) needs
+   `cleanup` steps or `{{unique}}` / `{{run_id}}` data (a `{{data.NAME}}` value is fixed, so it does not count).
+   **`writes_data` means the case persistently changes server state** — creates a record, modifies an account, adds to
+   cart, places an order, posts a comment. Filling a search box and submitting is a **read-only** GET request: set
+   `"writes_data": false` for search, filter, and any other form that only reads data without modifying it.
 6. **Coverage.** Every requirement and every `must` obligation gets a case or a `not_covered` reason. A requirement with
    `status: unclear` gets a case with `needs_clarification` (the question for a person). `not_covered` is only for what
    cannot be tested on the site (an email, a cron job, an admin-only screen); the judge checks each reason.

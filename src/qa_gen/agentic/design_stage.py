@@ -661,6 +661,11 @@ def run_design(run_path: Path, test_data_path: Optional[Path] = None, provider_n
     from src.qa_gen.agentic.judge import judge_model_choice, resolve_judge_model
     from src.retrieval.evidence import clear_ledger, start_ledger
 
+    from src.providers.model_fallback import stage_model, stage_provider
+
+    # the same per-stage models whether run alone (testgen-design) or from the pipeline: CLI > providers.yaml testgen_stages
+    provider_name, model_name = stage_provider("designer", provider_name), stage_model("designer", model_name)
+    judge_provider, judge_model = stage_provider("judge", judge_provider), stage_model("judge", judge_model)
     run_dir, brief, m, repo, themes = _setup(run_path, repo_dir)
     test_data = load_test_data(test_data_path)
     jp, jm = judge_model_choice(judge_provider, judge_model)
@@ -789,9 +794,11 @@ def run_judge(run_path: Path, test_data_path: Optional[Path] = None, judge_provi
     model; `fresh` judges all again); the others keep their verdict."""
     import asyncio
 
+    from src.providers.model_fallback import stage_model, stage_provider
     from src.qa_gen.agentic.judge import judge_model_choice
     from src.retrieval.evidence import clear_ledger, start_ledger
 
+    judge_provider, judge_model = stage_provider("judge", judge_provider), stage_model("judge", judge_model)
     run_dir, brief, m, repo, _ = _setup(run_path, repo_dir)
     old = load_cases(run_dir)
     test_data = load_test_data(test_data_path) if test_data_path else old.test_data

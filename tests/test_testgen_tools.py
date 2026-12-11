@@ -794,7 +794,7 @@ def test_every_fallback_model_request_has_a_timeout(monkeypatch):
     monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     monkeypatch.delenv("QA_LLM_REQUEST_TIMEOUT", raising=False)
     plain = mf.fallback_lite_llm([], model="openai/m", api_key="x")
-    assert plain._additional_args["timeout"] == mf.request_timeout() == 300 and plain._additional_args["num_retries"] == 0
+    assert plain._additional_args["timeout"] == mf.request_timeout() == 400 and plain._additional_args["num_retries"] == 0
     monkeypatch.setenv("QA_RESEARCHER_CALL_TIMEOUT", "240")
     staged = rs.bound_model(mf.fallback_lite_llm([], model="openai/m", api_key="x"))
     assert staged._additional_args["timeout"] == 240  # the stage's own timeout replaces the generic default

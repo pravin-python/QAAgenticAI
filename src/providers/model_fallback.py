@@ -33,9 +33,17 @@ import random
 import re
 import threading
 import time
+from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
+
+try:
+    import litellm as _litellm
+    if os.getenv("QA_LLM_DEBUG", "").strip().lower() in {"1", "true", "yes", "on"}:
+        _litellm.turn_on_debug()
+except Exception:  # noqa: BLE001 - never break the import
+    pass
 
 _LOCK = threading.Lock()
 _GONE: Dict[str, str] = {}  # retired model -> reason
@@ -93,11 +101,14 @@ class WaitTotal:
         self._lock = threading.Lock()
         self.seconds = 0.0
         self.waits = 0
+        self.by_kind: Dict[str, float] = {}  # seconds per kind: "failed_attempt", "backoff", "throttle"
 
-    def add_wait(self, seconds: float) -> None:
+    def add_wait(self, seconds: float, kind: str = "") -> None:
         with self._lock:
             self.seconds += max(0.0, float(seconds))
             self.waits += 1
+            if kind:
+                self.by_kind[kind] = self.by_kind.get(kind, 0.0) + max(0.0, float(seconds))
 
 
 PROCESS_WAITS = WaitTotal()
@@ -119,15 +130,20 @@ def release_wait_meter(token: contextvars.Token) -> None:
         pass
 
 
-def record_wait(seconds: float) -> None:
-    """Count `seconds` of provider waiting: process-wide, and on the current run's meter if one is set."""
+def record_wait(seconds: float, kind: str = "") -> None:
+    """Count `seconds` of provider waiting: process-wide, and on the current run's meter if one is set. `kind` says why
+    (failed_attempt: a request that timed out or lost its connection; backoff: the sleep before a retry; throttle:
+    QA_LLM_RPM spacing), so the stage summary can show where the waiting went."""
     if seconds <= 0:
         return
-    PROCESS_WAITS.add_wait(seconds)
+    PROCESS_WAITS.add_wait(seconds, kind)
     meter = _METER.get()
     if meter is not None:
         try:
-            meter.add_wait(seconds)
+            try:
+                meter.add_wait(seconds, kind)
+            except TypeError:  # a meter that only knows add_wait(seconds)
+                meter.add_wait(seconds)
         except Exception:  # noqa: BLE001 - accounting must never break a model request
             pass
 
@@ -190,7 +206,7 @@ async def throttle_wait(key: str, sleep: Callable[[float], Any] = asyncio.sleep)
     delay = th.reserve() if th is not None else 0.0
     if delay > 0:
         await sleep(delay)
-        record_wait(delay)
+        record_wait(delay, "throttle")
     return delay
 
 
@@ -224,6 +240,21 @@ def is_transient_error(exc: BaseException) -> bool:
     if status is not None:
         return status in _RETRY_STATUS
     return any(c.__name__ in _RETRY_NAMES for c in type(exc).__mro__) or bool(_RETRY_TEXT.search(text))
+
+
+_RATELIMIT_TEXT = re.compile(r"\b429\b|rate.?limit|too many requests|quota", re.I)
+_RATELIMIT_NAMES = {"RateLimitError"}
+
+
+def is_rate_limit_error(exc: BaseException) -> bool:
+    """True when the error is specifically a rate limit (429 / quota), not a generic timeout or 5xx.
+    Used to choose a longer backoff: NVIDIA NIM's free tier allows ~5 RPM, so the minimum safe
+    spacing between retries is 12 s (60 s / 5). A timeout that is NOT a 429 uses the shorter base."""
+    status = _status(exc)
+    if status == 429:
+        return True
+    text = f"{type(exc).__name__}: {exc}"
+    return any(c.__name__ in _RATELIMIT_NAMES for c in type(exc).__mro__) or bool(_RATELIMIT_TEXT.search(text))
 
 
 def _headers(exc: BaseException) -> Dict[str, str]:
@@ -265,19 +296,71 @@ def retry_after_seconds(exc: BaseException, now: Optional[float] = None) -> Opti
 
 
 def llm_retries() -> int:
-    """Retries of one model request after a transient error (QA_LLM_RETRIES, default 8; same variable as before)."""
-    return int(_env_float("QA_LLM_RETRIES", 8, 0))
+    """Retries of one model request after a transient error (QA_LLM_RETRIES, default 5)."""
+    return int(_env_float("QA_LLM_RETRIES", 5, 0))
 
 
-def backoff_delay(attempt: int, retry_after: Optional[float] = None, rng: Optional[random.Random] = None) -> float:
-    """Seconds to sleep before retry number `attempt` (0-based): Retry-After when the provider sent one (plus up to 1 s of
-    jitter so parallel runs do not all come back at once), else exponential 2, 4, 8 ... s with +-20 % jitter. Capped at
-    QA_LLM_RETRY_MAX_WAIT (default 120 s)."""
+# Per-stage model overrides -----------------------------------------------------------------------
+# Configure in providers.yaml under `testgen_stages:`.
+# Resolution order: CLI --provider/--model flag > providers.yaml testgen_stages > registry default.
+
+_STAGE_YAML_CACHE: Optional[Dict[str, Any]] = None
+_STAGE_YAML_LOCK = threading.Lock()
+
+
+def _load_stage_yaml() -> Dict[str, Any]:
+    """Lazy-load testgen_stages from providers.yaml (cached for the process lifetime)."""
+    global _STAGE_YAML_CACHE
+    with _STAGE_YAML_LOCK:
+        if _STAGE_YAML_CACHE is not None:
+            return _STAGE_YAML_CACHE
+        try:
+            import yaml
+            root = Path(__file__).parent.parent.parent
+            cfg = yaml.safe_load((root / "providers.yaml").read_text(encoding="utf-8")) or {}
+            _STAGE_YAML_CACHE = {k: v or {} for k, v in (cfg.get("testgen_stages") or {}).items()}
+        except Exception:  # noqa: BLE001 - missing or malformed file: fall back to registry default
+            _STAGE_YAML_CACHE = {}
+        return _STAGE_YAML_CACHE
+
+
+def stage_provider(stage: str, override_provider: Optional[str] = None) -> Optional[str]:
+    """Provider for *stage*: CLI override > providers.yaml testgen_stages > None (registry default)."""
+    if override_provider:
+        return override_provider
+    return _load_stage_yaml().get(stage, {}).get("provider") or None
+
+
+def stage_model(stage: str, override_model: Optional[str] = None) -> Optional[str]:
+    """Model for *stage*: CLI override > providers.yaml testgen_stages > None (registry default)."""
+    if override_model:
+        return override_model
+    return _load_stage_yaml().get(stage, {}).get("model") or None
+
+
+def stage_thinking(stage: str) -> Optional[bool]:
+    """`thinking:` of *stage* in providers.yaml testgen_stages (False turns a reasoning model's thinking off); None if unset."""
+    v = _load_stage_yaml().get(stage, {}).get("thinking")
+    return v if isinstance(v, bool) else None
+
+
+def backoff_delay(attempt: int, retry_after: Optional[float] = None, rate_limited: bool = False,
+                  rng: Optional[random.Random] = None) -> float:
+    """Seconds to sleep before retry number `attempt` (0-based).
+
+    - Retry-After header present → use it (+ up to 1 s jitter so parallel runs don't all fire at once).
+    - Rate-limit error (429 / quota) → exponential from QA_LLM_RATELIMIT_WAIT (default 12 s, one slot
+      at NVIDIA's 5 RPM free tier): 12, 24, 48, 96, 120 s. Override if your plan allows more.
+    - Other transient error (timeout, 5xx) → exponential from QA_LLM_RETRY_BASE (default 2 s): 2, 4, 8 …
+    All are capped at QA_LLM_RETRY_MAX_WAIT (default 120 s)."""
     rnd = (rng or random).random()
     cap = _env_float("QA_LLM_RETRY_MAX_WAIT", 120.0, 1.0)
     if retry_after is not None:
         return min(cap, retry_after + rnd)
-    base = _env_float("QA_LLM_RETRY_BASE", 2.0, 0.01)
+    if rate_limited:
+        base = _env_float("QA_LLM_RATELIMIT_WAIT", 12.0, 1.0)
+    else:
+        base = _env_float("QA_LLM_RETRY_BASE", 2.0, 0.01)
     return min(cap, base * (2 ** max(0, attempt)) * (0.8 + 0.4 * rnd))
 
 
@@ -356,28 +439,59 @@ async def call_with_retries(factory: Callable[[], AsyncIterator[Any]], llm_reque
                 seed_retry_used = True
                 continue
             transient = is_transient_error(exc)
+            failed_s = time.monotonic() - started
             if transient:  # a timed-out / refused request is provider time, not the run's work: the Deadline skips it
-                record_wait(time.monotonic() - started)
+                record_wait(failed_s, "failed_attempt")
             if attempt >= retries or not transient or slept >= total_cap:
                 raise
-            delay = min(backoff_delay(attempt, retry_after_seconds(exc), rng), max(0.0, total_cap - slept))
-            logger.warning("Model %s: %s; retry %d of %d in %.1f s.", model, str(exc)[:160], attempt + 1, retries, delay)
+            rl = is_rate_limit_error(exc)
+            delay = min(backoff_delay(attempt, retry_after_seconds(exc), rate_limited=rl, rng=rng),
+                        max(0.0, total_cap - slept))
+            kind = "rate-limited" if rl else "transient"
+            logger.warning("Model %s: %s (%s, the failed attempt took %.1f s); retry %d of %d in %.1f s.", model,
+                           str(exc)[:160], kind, failed_s, attempt + 1, retries, delay)
             t0, done = time.monotonic(), False
             try:
                 await sleep(delay)
                 done = True
             finally:  # a cancelled sleep still counts for the part that was waited
                 waited = delay if done else time.monotonic() - t0
-                record_wait(waited)
+                record_wait(waited, "backoff")
                 slept += waited
             attempt += 1
 
 
 def request_timeout() -> float:
-    """Seconds one model request may take when the caller set no timeout (QA_LLM_REQUEST_TIMEOUT, default 300). LiteLLM's
-    own default is 6000 s; with timeouts retried here, a provider that accepts the connection and never answers would hold
-    a question for up to (retries + 1) x 6000 s."""
-    return _env_float("QA_LLM_REQUEST_TIMEOUT", 300.0, 10.0)
+    """Seconds one model request may take when the caller set no timeout (QA_LLM_REQUEST_TIMEOUT, default 400).
+    Raised from 60 s because the 120B model on the NVIDIA free tier needs minutes for large prompts. The cost: NIM hangs
+    for the full timeout when it is overloaded instead of returning 429, so a hung request now waits 400 s before the retry.
+    Lower QA_LLM_REQUEST_TIMEOUT if you prefer fast retries."""
+    return _env_float("QA_LLM_REQUEST_TIMEOUT", 400.0, 10.0)
+
+
+def _record_response_tokens(resp: Any) -> None:
+    """Extract token counts from an ADK LlmResponse and push to the active stage tally.
+
+    ADK fills response.usage_metadata (GenerateContentResponseUsageMetadata) with
+    prompt_token_count / candidates_token_count when streaming with include_usage=True.
+    This bridges the gap between LiteLLM's callback (which may see 0s from NVIDIA NIM)
+    and the actual counts ADK already has.
+    """
+    try:
+        usage = getattr(resp, "usage_metadata", None)
+        if usage is None:
+            return
+        inp = int(getattr(usage, "prompt_token_count", 0) or 0)
+        out = int(getattr(usage, "candidates_token_count", 0) or 0)
+        if inp == 0 and out == 0:
+            return
+        try:
+            from src.qa_gen.agentic.run_log import push_tokens
+            push_tokens(inp, out)
+        except Exception:  # noqa: BLE001 - never break a model call
+            pass
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def fallback_lite_llm(fallback_models: List[str], **kwargs: Any) -> Any:
@@ -391,6 +505,10 @@ def fallback_lite_llm(fallback_models: List[str], **kwargs: Any) -> Any:
     if default_timeout:
         kwargs["timeout"] = request_timeout()
     kwargs.setdefault("num_retries", 0)
+    if _env_float("QA_LLM_FRESH_CONNECTION", 1.0, 0.0):
+        # NVIDIA closes idle connections; reusing one hangs until the request timeout and ends as "Connection error".
+        # "Connection: close" gives every request a new connection (about 0.1 s of TLS) and removes that failure.
+        kwargs["extra_headers"] = {"Connection": "close", **(kwargs.get("extra_headers") or {})}
     from google.adk.models.lite_llm import LiteLlm
     from pydantic import PrivateAttr
 
@@ -413,8 +531,14 @@ def fallback_lite_llm(fallback_models: List[str], **kwargs: Any) -> Any:
                     continue
                 llm_request.model = model
                 try:
+                    last_resp: Optional[Any] = None
                     async for resp in call_with_retries(lambda: parent(llm_request, stream=stream), llm_request, model, key):
+                        last_resp = resp
                         yield resp
+                    # ADK sets usage_metadata on the final LlmResponse when streaming with include_usage=True.
+                    # Push directly to the active stage tally so counts are never 0.
+                    if last_resp is not None:
+                        _record_response_tokens(last_resp)
                 except Exception as exc:  # noqa: BLE001 - only "model retired" errors fall through, the rest re-raise
                     if not is_gone_error(exc):
                         raise

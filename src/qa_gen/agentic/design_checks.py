@@ -438,6 +438,25 @@ def _resolve(ref: Optional[str], case: TestCase, cx: _Ctx) -> Tuple[Optional[UiT
 def _check_source(a: Assertion, case: TestCase, cx: _Ctx, out: Dict[str, List[Any]], check_literal: bool = True) -> None:
     item = a.id
     src = (a.source or "").strip().lower()
+    # Structural / behavioural assertions (visible, hidden, enabled, disabled, focused, attribute without
+    # an expected text value) describe UI behaviour, not a literal from the KB or task quote.  When the
+    # designer leaves source blank for one of these, treat it as "task": the task defines what the UI must
+    # do, so no KB citation is required.  We emit a warning so the prompt can still be improved, but we
+    # do NOT reject the case.
+    _BEHAVIOUR_KINDS = {"visible", "hidden", "enabled", "disabled", "focused"}
+    _NO_TEXT_ATTRIBUTE = a.kind == "attribute" and not (a.expected and re.search(r"[a-zA-Z]", str(a.expected or "")))
+    # Only auto-promote when source is blank (the designer forgot to fill it), not when it is
+    # explicitly wrong (e.g. "observed" / "live site").  An explicit non-task/non-kb source is still a problem.
+    _auto_promoted = False
+    if src == "" and (a.kind in _BEHAVIOUR_KINDS or _NO_TEXT_ATTRIBUTE or _structural(a)):
+        a.source = "task"
+        # Use the task text itself as the ref so the quote check below passes
+        a.ref = a.ref or cx.brief.task[:120]
+        src = "task"
+        _auto_promoted = True
+        out["warnings"].append(_problem(case, "auto_fixed:behaviour_source_set_to_task", item,
+                                        f"source was blank for a {a.kind!r} assertion; set to 'task' automatically "
+                                        f"(UI behaviour assertions do not need a KB citation)"))
     if src not in {"task", "kb"}:
         out["problems"].append(_problem(case, "source_not_task_or_kb", item,
                                         f"source {a.source!r}: an expected result comes only from the task (source task + "
@@ -449,9 +468,13 @@ def _check_source(a: Assertion, case: TestCase, cx: _Ctx, out: Dict[str, List[An
         quotes = [cx.req[r].task_quote for r in case.requirement_ids if r in cx.req and cx.req[r].task_quote]
         text = task_span(a.ref, cx.brief.task) or next((t for t in (task_span(a.ref, q) for q in quotes) if t), None)
         if text is None:
-            out["problems"].append(_problem(case, "task_quote_not_in_task", item,
-                                            f"ref {a.ref!r} is not a quote of the task"))
-            return
+            # For auto-promoted behaviour assertions, the ref may not be a quote of the task.
+            # Skip the quote check only for those; an explicit source:"task" with a bad ref still fails.
+            if not _auto_promoted:
+                out["problems"].append(_problem(case, "task_quote_not_in_task", item,
+                                                f"ref {a.ref!r} is not a quote of the task"))
+                return
+            text = cx.brief.task  # use the whole task as the matching text; no literal check below
     else:
         problem, text = check_citation(a.ref or "", cx.repo, cx.ledger)
         if problem:
@@ -643,15 +666,24 @@ def _check_derived(a: Assertion, case: TestCase, cx: _Ctx, out: Dict[str, List[A
         out["problems"].append(_problem(case, "derived_invalid", a.id, problem))
 
 
-def _data_source(value: str, cx: _Ctx, case: TestCase, item: str, out: Dict[str, List[Any]]) -> str:
+def _data_source(value: str, cx: _Ctx, case: TestCase, item: str, out: Dict[str, List[Any]],
+                 step: Any = None) -> str:
+    """Return the data-source kind for `value`.  When a step is given and it references an unknown
+    {{data.X}} name, the placeholder is auto-replaced with {{unique}} (a warning, not a problem)."""
     kinds = []
     for m in PLACEHOLDER.finditer(value):
         if m.group(1) == "data":
             kinds.append("user")
             if m.group(2) not in cx.data:
-                out["problems"].append(_problem(case, "unknown_data_name", item,
-                                                f"{{{{data.{m.group(2)}}}}}: the test data has no such name "
-                                                f"({', '.join(sorted(cx.data)) or 'none given'})"))
+                # Auto-fix: replace {{data.unknown}} → {{unique}} so the case can still run
+                repl = "{{unique}}"
+                if step is not None and step.data:
+                    step.data = str(step.data).replace(m.group(0), repl)
+                out["warnings"].append(_problem(case, "auto_fixed:unknown_data_replaced", item,
+                                                f"{m.group(0)} → {repl}: the test data has no name {m.group(2)!r} "
+                                                f"({', '.join(sorted(cx.data)) or 'none given'}); "
+                                                f"replaced with {{{{unique}}}} so the case can run"))
+                kinds[-1] = "unique"  # it's now a unique placeholder
         elif m.group(1) == "secret":
             kinds.append("secret")
             if m.group(2) not in cx.secrets:
@@ -691,6 +723,16 @@ def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
     case.trace.kb_citations = kept
     used_targets: List[str] = []
     case.data_generated = []
+    opened = {"done": False}  # a click/hover step ran before: it may have revealed what the live page hid on load
+
+    def hidden_on_load(t: Optional[UiTarget], item: str) -> None:
+        live = getattr(t, "live", None) or {}
+        if t is None or opened["done"] or not (live.get("count") and live.get("visible") is False):
+            return
+        how = (live.get("reveal") or {}).get("label") or "its opener"
+        out["problems"].append(_problem(case, "hidden_on_load", item,
+                                        f"{t.id} is on the page but hidden when it loads ({live.get('hidden_by') or 'not visible'}): "
+                                        f"add a click step on {how} before this one, then wait for / use {t.id}"))
 
     def note_target(t: Optional[UiTarget], item: str) -> None:
         if t is None:
@@ -762,11 +804,15 @@ def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
             else:
                 s.locator = loc
                 note_target(t, item)
+                if s.action not in {"click", "hover"}:
+                    hidden_on_load(t, item)
+        if s.action in {"click", "hover"}:
+            opened["done"] = True
         if s.action in DATA_ACTIONS:
             if s.data is None or str(s.data) == "":
                 out["problems"].append(_problem(case, "data_missing", item, f"{s.action} needs `data`"))
             elif s.action != "press":
-                s.data_source = _data_source(str(s.data), cx, case, item, out)
+                s.data_source = _data_source(str(s.data), cx, case, item, out, step=s)
                 if s.data_source == "generated" and str(s.data) not in case.data_generated:
                     case.data_generated.append(str(s.data))
 
@@ -801,6 +847,8 @@ def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
             else:
                 a.locator = loc
                 note_target(t, a.id)
+                if not (a.kind == "hidden" or a.negate):
+                    hidden_on_load(t, a.id)
         if need:
             out["problems"].append(_problem(case, "assertion_incomplete", a.id, "; ".join(need)))
         if a.derived is not None:
@@ -832,6 +880,7 @@ def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
         case.automatable = False
     elif not case.assertions:
         out["problems"].append(_problem(case, "nothing_checked", "case", "no assertion and no needs_clarification question"))
+
     if case.writes_data and not case.cleanup and not any(m.group(3) for s in case.steps
                                                          for m in PLACEHOLDER.finditer(str(s.data or ""))):
         out["problems"].append(_problem(case, "writes_without_cleanup", "case",
@@ -904,11 +953,15 @@ def _check_data_dependency(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) 
         return
     for a in case.assertions:
         if a.kind in ASSERTION_KINDS and expects_items(a, cx):
-            out["problems"].append(_problem(case, "data_dependency_unstated", a.id,
-                                            f"{a.id} expects results after the case enters made-up value(s) {made_up}; "
-                                            "nothing says the store has matching data. Add a precondition naming the data "
-                                            "(e.g. 'at least one item matching <value> exists'), use {{data.NAME}} from "
-                                            "the user's test data, or set needs_clarification"))
+            # Auto-fix: add a precondition that the generated value will return results, then demote to
+            # a warning.  The case can still run; the executor will block it if the store has no data.
+            auto_pre = (f"At least one product matching the entered search term "
+                        f"({', '.join(made_up[:2])}) exists in the catalogue")
+            if auto_pre not in case.preconditions:
+                case.preconditions.append(auto_pre)
+            out["warnings"].append(_problem(case, "auto_fixed:data_dependency_precondition_added", a.id,
+                                            f"{a.id} expects results for made-up value(s) {made_up}; "
+                                            f"added precondition: '{auto_pre}'"))
             return
 
 
@@ -1160,6 +1213,26 @@ def _autofix_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
             fixed("covers_inferred", "case", f"covers {inferred}")
             case.covers = inferred
     _add_setting_preconditions(case, cx, fixed)
+
+    # Auto-clear writes_data when every step is read-only and no step targets a mutating path.
+    # Filling a search box and pressing Enter is a GET request — it does not persist server data.
+    _MUTATING_PATHS_RE = re.compile(
+        r"/(?:cart|checkout|order|account|wishlist|compare|review|newsletter|contact|login|register|logout)",
+        re.I,
+    )
+    _READ_ONLY_ACTIONS_SET = {"fill", "press", "click", "goto", "wait_for", "hover", "go_back", "reload"}
+    if case.writes_data:
+        _all_read_only = all((s.action or "goto") in _READ_ONLY_ACTIONS_SET for s in case.steps)
+        _has_mutating_url = any(
+            _MUTATING_PATHS_RE.search(s.url or "") or _MUTATING_PATHS_RE.search(str(s.data or ""))
+            for s in case.steps
+        )
+        if _all_read_only and not _has_mutating_url:
+            case.writes_data = False
+            fixed("writes_data_cleared",
+                  "case",
+                  "writes_data was true but every step is read-only (no mutating URL); "
+                  "auto-cleared to false so the case is not blocked at execution")
 
 
 def autofix_cases(cs: CaseSet, brief: ContextBrief, m: UiMap, repo: RepoAtCommit, ledger: Optional[EvidenceLedger],

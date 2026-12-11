@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 """Task mode end to end: URL + task + the behaviour the user expects -> stage 1 (Context) -> stage 2 (Explorer) ->
-stages 3-4 (Designer + Judge), in one run folder. Each stage is the same runner its own command uses; this only chains them.
+stages 3-4 (Designer + Judge), in one run folder; with `execute=True` also stage 5 (the executor: specs, the browser run, verdicts,
+`execution.json` and `report.md`, see `execute_stage`). Each stage is the same runner its own command uses; this only chains them.
 
 The expected behaviour is part of the task the stages see (`compose_task`), so it can be quoted like the task: a
 requirement may come from it, and a test case may use its exact words as an expected result (`source: task`). The code
@@ -10,13 +11,22 @@ checks still compare every value with the code; where the user and the code disa
 The design stage leaves two files in the run folder: `cases.md` (for people: summary, coverage, obligations, every case, the
 judge's verdicts) and `cases.json` (for the next agent: the cases plus the judge's report under `judge`). A CSV is made on
 request with `qa_kb.py testgen-export`.
+
+Terminal logging and token counting come from `run_log.stage_logger` / `TokenTally`.  `run_task_pipeline` installs a
+tally, wraps each stage in `stage_logger`, and stores the per-stage token counts in the returned dict under
+`stage_tokens` plus the grand total under `total_tokens`.
 """
 
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Sequence
 from urllib.parse import urlsplit
 
+from src.providers.model_fallback import stage_model, stage_provider
+
 EXPECTED_HEADER = "Expected behaviour (written by the user):"
+
+# Default base directory for all run output folders: <project_root>/testgen_output/
+DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parent.parent.parent.parent / "testgen_output"
 
 
 def compose_task(task: str, expected: str = "") -> str:
@@ -47,40 +57,113 @@ def run_task_pipeline(project_id: str, url: str, task: str, expected: str = "", 
                       provider_name: Optional[str] = None, model_name: Optional[str] = None,
                       judge_provider: Optional[str] = None, judge_model: Optional[str] = None, use_judge: bool = True,
                       theme: Optional[str] = None,
-                      report: Optional[Callable[[str, Dict[str, Any]], None]] = None) -> Dict[str, Any]:
-    """Run stages 1-4 one after another. `report(stage, result)` is called after each stage (stage = context, explore,
-    design). Returns the results and the run folder. A stage that failed (no answer) or left nothing to build on (no
+                      report: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+                      execute: bool = False, auth: Optional[str] = None, allow_hosts: Sequence[str] = ()) -> Dict[str, Any]:
+    """Run stages 1-4 one after another (and stage 5 when `execute`, against `url`, with the login profile `auth` and the
+    extra hosts `allow_hosts`). `report(stage, result)` is called after each stage (stage = context, explore, design,
+    execute). Returns the results and the run folder. A stage that failed (no answer) or left nothing to build on (no
     requirements, no UI targets) stops the chain: the result then holds `stopped_after` (the stage) and `stop_reason`,
-    and the later stages are not run (they would spend model time on an empty input)."""
+    and the later stages are not run (they would spend model time on an empty input).
+
+    The returned dict always contains:
+      run_dir        – path to the run folder (str)
+      stage_tokens   – dict[stage_name -> {"in": int, "out": int, "total": int}]
+      total_tokens   – {"in": int, "out": int, "total": int}
+    """
     from src.qa_gen.agentic.context_stage import run_task_context
     from src.qa_gen.agentic.design_stage import run_design
     from src.qa_gen.agentic.explore_stage import run_explore
+    from src.qa_gen.agentic.run_log import TokenTally, stage_logger
+
+    # Use DEFAULT_OUTPUT_DIR when no explicit base is given (instead of data/testgen)
+    if out_base is None:
+        out_base = DEFAULT_OUTPUT_DIR
 
     url = check_url(url)
     text = compose_task(task, expected)
     done: Dict[str, Any] = {}
+    n_stages = 5 if execute else 4
 
-    def step(name: str, res: Dict[str, Any]) -> None:
-        done[name] = res
-        if report:
-            report(name, res)
+    tally = TokenTally()
+    tally.install()
+    try:
+        def step(name: str, res: Dict[str, Any]) -> None:
+            done[name] = res
+            if report:
+                report(name, res)
 
-    step("context", run_task_context(project_id, text, url, run_id, out_base, provider_name, model_name, theme))
-    d = Path(done["context"]["run_dir"])
-    why = stage_stop_reason("context", done["context"])
-    if why:
-        return {**done, "run_dir": str(d), "stopped_after": "context", "stop_reason": why}
-    step("explore", run_explore(d, provider_name, model_name))
-    why = stage_stop_reason("explore", done["explore"])
-    if why:
-        return {**done, "run_dir": str(d), "stopped_after": "explore", "stop_reason": why}
-    step("design", run_design(d, test_data, provider_name, model_name, judge_provider, judge_model, use_judge=use_judge))
-    return {**done, "run_dir": str(d)}
+        with stage_logger("context", 1, n_stages, tally=tally):
+            step("context", run_task_context(project_id, text, url, run_id, out_base,
+                                             stage_provider("context", provider_name),
+                                             stage_model("context", model_name), theme))
+        d = Path(done["context"]["run_dir"])
+        why = stage_stop_reason("context", done["context"])
+        if why:
+            return _result(done, d, tally, stopped_after="context", stop_reason=why)
+
+        with stage_logger("explore", 2, n_stages, tally=tally):
+            step("explore", run_explore(d, stage_provider("explorer", provider_name),
+                                        stage_model("explorer", model_name)))
+        why = stage_stop_reason("explore", done["explore"])
+        if why:
+            return _result(done, d, tally, stopped_after="explore", stop_reason=why)
+
+        if execute:  # one read-only visit of the live pages: which targets are hidden on load, and what opens them
+            from src.qa_gen.agentic.live_probe import run_probe
+
+            try:
+                done["probe"] = run_probe(d, url, tuple(allow_hosts or ()))
+            except Exception as exc:  # the probe only helps the designer; a failure never stops the run
+                done["probe"] = {"ok": False, "error": str(exc)[:300]}
+            if report:
+                report("probe", done["probe"])
+
+        with stage_logger("design", 3, n_stages, tally=tally):
+            step("design", run_design(d, test_data,
+                                      stage_provider("designer", provider_name),
+                                      stage_model("designer", model_name),
+                                      stage_provider("judge", judge_provider),
+                                      stage_model("judge", judge_model),
+                                      use_judge=use_judge))
+
+        if execute:
+            why = stage_stop_reason("design", done["design"])
+            if why:
+                return _result(done, d, tally, stopped_after="design", stop_reason=why)
+            from src.qa_gen.agentic.execute_stage import run_execute
+
+            with stage_logger("execute", 4, n_stages, tally=tally):
+                step("execute", run_execute(d, base_url=url, test_data=test_data, auth=auth,
+                                            allow_hosts=tuple(allow_hosts or ()), project=project_id))
+
+        tally.print_totals()
+        return _result(done, d, tally)
+    finally:
+        tally.uninstall()
+
+
+def _result(done: Dict[str, Any], d: Path, tally: "Any",
+            stopped_after: Optional[str] = None, stop_reason: Optional[str] = None) -> Dict[str, Any]:
+    """Build the return dict, adding token counts."""
+    from src.qa_gen.agentic.run_log import TokenTally
+    tok: "TokenTally" = tally
+    total = {"in": tok.total_in, "out": tok.total_out, "total": tok.grand_total}
+    base = {**done, "run_dir": str(d), "stage_tokens": dict(tok.stage_tokens), "total_tokens": total}
+    if stopped_after:
+        base["stopped_after"] = stopped_after
+    if stop_reason:
+        base["stop_reason"] = stop_reason
+    return base
 
 
 def stage_stop_reason(name: str, res: Dict[str, Any]) -> Optional[str]:
     """Why the chain must stop after stage `name` (its runner's result), or None. Only what the result says is used: a
     result without its document (e.g. a stub) never stops the chain."""
+    if name == "design":  # nothing to execute without an approved case (a result without its case set never stops)
+        cs = res.get("cases")
+        if cs is not None and not any((c.review or {}).get("status") == "approved" for c in getattr(cs, "cases", None) or []):
+            return "stage design produced no approved test case"
+        return None
     doc = res.get("brief") if name == "context" else res.get("ui_map") if name == "explore" else None
     if doc is None:
         return None

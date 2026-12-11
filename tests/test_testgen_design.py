@@ -240,7 +240,11 @@ def test_test_data_names_secret_names_and_generated_values(repo, tmp_path):
         {"action": "fill", "target": "T1", "data": "{{data.nope}} {{secret.other}}"},
         {"action": "press", "target": "T1", "data": "Enter"},
     ])], test_data=td)
-    assert _codes(cs) == [("C1", "step 6", "unknown_data_name"), ("C1", "step 6", "unknown_secret_name")]
+    # unknown_data_name is now auto-fixed (warning, not problem): {{data.nope}} → {{unique}}
+    # unknown_secret_name is still a problem (secrets cannot be invented)
+    assert _codes(cs) == [("C1", "step 6", "unknown_secret_name")]
+    # Step 6 has both {{unique}} (auto-replaced from {{data.nope}}) and {{secret.other}};
+    # "secret" wins when both kinds are present.
     assert [s.data_source for s in cs.cases[0].steps[1:6]] == ["user", "user", "secret", "generated", "secret"]
     assert cs.cases[0].data_generated == ["zzqxwv"] and cs.validation["data_generated"] == ["zzqxwv"]
     assert "hunter2" not in json.dumps(cs.model_dump(mode="json"))
@@ -550,3 +554,48 @@ def test_values_the_case_entered_need_no_source_but_the_text_around_them_does(re
     payload = jz.judge_payload(cs, _brief(), _map(), repo)
     told = {c["id"]: c["values_the_case_entered_itself"] for c in payload["cases"]}
     assert told["C1"] and "zzqxwv" in told["C1"][0] and not told["C3"]
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# live probe: a target the live page hides on load needs an opening step first
+# ----------------------------------------------------------------------------------------------------------------------
+def _hidden_map(monkeypatch):
+    orig = _map
+
+    def hidden():
+        m = orig()
+        for t in m.targets:
+            if t.id == "T1":
+                t.live = {"count": 1, "visible": False, "hidden_by": "visibility:hidden", "reveal": {"label": "search icon"}}
+        return m
+    monkeypatch.setattr(__import__(__name__, fromlist=["x"]), "_map", hidden)
+
+
+def test_hidden_on_load_target_needs_an_opening_click_first(repo, monkeypatch):
+    _hidden_map(monkeypatch)
+    cs = _gate(repo, [
+        _case("C1", steps=[{"action": "goto", "url": "/brands"}, {"action": "wait_for", "target": "T1"}]),
+        _case("C2", steps=[{"action": "goto", "url": "/brands"}, {"action": "click", "target": "T2"},
+                           {"action": "wait_for", "target": "T1"}]),
+        _case("C3", steps=[{"action": "goto", "url": "/brands"}], assertions=[
+            {"kind": "visible", "target": "T1", "source": "task", "ref": "filters brands by name"}]),
+    ])
+    hits = [(p["case"], p["item"]) for p in cs.validation["problems"] if p["code"] == "hidden_on_load"]
+    assert ("C1", "step 2") in hits  # waits for the hidden target straight after loading the page
+    assert not [h for h in hits if h[0] == "C2"]  # a click came first
+    assert ("C3", "A1") in hits  # a visibility assertion with no opening step
+
+
+def test_empty_state_targets_are_flagged_on_any_site_and_locatorless_ones_hidden():
+    from src.qa_gen.agentic.designer import map_for_prompt
+    from src.qa_gen.agentic.models import UiMap, UiTarget
+
+    def t(i, loc, name=""):
+        return UiTarget(id=i, page="/x", kind="element", name=name, locator=loc, code=["a.py:1-2@abc"])
+
+    m = UiMap.model_construct(targets=[t("T1", "page.locator('.no-results')"), t("T2", "page.locator('#list-empty')"),
+                                       t("T3", "page.locator('.minicart-wrapper')"), t("T4", None)], pages=[])
+    out = {x["id"]: x for x in map_for_prompt(m)["targets"]}
+    assert "EMPTY-STATE" in out["T1"]["note"] and "EMPTY-STATE" in out["T2"]["note"]
+    assert "note" not in out["T3"] or not out["T3"]["note"]
+    assert "T4" not in out

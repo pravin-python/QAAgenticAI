@@ -51,6 +51,12 @@ class ProviderDefaults(BaseModel):
     rerank_provider: str = "nvidia"
 
 
+class TestgenStageConfig(BaseModel):
+    provider: Optional[str] = None
+    model: Optional[str] = None
+
+
 class ProvidersFileConfig(BaseModel):
     defaults: ProviderDefaults = Field(default_factory=ProviderDefaults)
     providers: Dict[str, ProviderSpec] = Field(default_factory=dict)
+    testgen_stages: Dict[str, TestgenStageConfig] = Field(default_factory=dict)

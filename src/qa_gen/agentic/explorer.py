@@ -174,7 +174,7 @@ def build_explorer(project_id: str, log: CallLog, provider_name: Optional[str] =
     from src.retrieval.tools import graph, query_facts, read_source, search
     from src.skill_loader import load_skill
 
-    model = bound_model(get_provider_registry().get_adk_model(provider_name=provider_name, model_name=model_name))
+    model = bound_model(get_provider_registry().get_adk_model(provider_name=provider_name, model_name=model_name), stage="explorer")
     instruction = load_skill("testgen-explorer", fallback="Map each requirement to pages, elements and locators; reply with JSON only.")
     instruction += f"\n\nActive project_id: `{project_id}`. Pass it to every tool.\n\n{SOURCE_DATA_RULE}"
     tools, instruction = with_mcp(AGENT_NAME, [ui_scan, search, read_source, graph, query_facts], instruction)

@@ -306,3 +306,51 @@ docker compose up -d --build
 adk web .
 ```
 Select `qa_agent` in the ADK Web UI dropdown and start chatting!
+
+### 7. Agentic Test Generation (`testgen`)
+
+The `testgen` command runs all 6 pipeline stages in one go:
+**Context → Explorer → Designer → Judge → Executor → Specs + Report**
+
+```bash
+# All 6 stages: context, explore, design, judge, execute, report (default)
+python qa_kb.py testgen \
+  --project car \
+  --task "Test the search feature: form hidden until toggle clicked; query under 3 chars shows validation; valid query filters and shows count; no-match shows empty state." \
+  --url "http://127.0.0.1:PORT"
+
+# Stop after stage 4 (cases.json only, browser never opens)
+python qa_kb.py testgen \
+  --project car \
+  --task "..." \
+  --url "http://127.0.0.1:PORT" \
+  --no-execute
+
+# Run stages 5-6 separately on an existing run folder
+python qa_kb.py testgen-execute --run testgen_output/<run-folder>
+
+# Write specs only (no browser run)
+python qa_kb.py testgen-specs --run testgen_output/<run-folder>
+
+# Re-run the judge on an edited cases.json
+python qa_kb.py testgen-judge --run testgen_output/<run-folder>
+
+# Re-render report.md from an existing execution.json (no browser)
+python qa_kb.py testgen-report --run testgen_output/<run-folder>
+```
+
+**Output per run** (`testgen_output/<project>-<task>-<timestamp>/`):
+
+| File | Stage | Contents |
+|------|-------|----------|
+| `requirements.json` | 1 | KB findings with citations |
+| `ui_map.json` | 2 | Observed elements and interactions |
+| `cases.json` | 3-4 | Approved test cases (source of truth) |
+| `cases.md` | 3-4 | Human-readable cases |
+| `specs/*.spec.ts` | 5 | Runnable Playwright specs |
+| `execution.json` | 5 | Per-case verdict: pass / fail_app_bug / fail_test_defect / blocked |
+| `report.md` | 6 | Summary for people |
+
+**Allowed hosts:** by default only `localhost` / `127.0.0.1`. Add `--allow-host staging.example.test` for non-localhost staging. Production hosts are refused.
+
+**Rate limits:** default 2 LLM retries (`QA_LLM_RETRIES=2`). Override per run: `QA_LLM_RETRIES=4 python qa_kb.py testgen ...`

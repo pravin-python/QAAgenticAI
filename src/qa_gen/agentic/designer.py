@@ -122,7 +122,7 @@ def build_designer(project_id: str, log: CallLog, provider_name: Optional[str] =
     from src.retrieval.tools import query_facts, read_source, search
     from src.skill_loader import load_skill
 
-    model = bound_model(get_provider_registry().get_adk_model(provider_name=provider_name, model_name=model_name))
+    model = bound_model(get_provider_registry().get_adk_model(provider_name=provider_name, model_name=model_name), stage="designer")
     instruction = load_skill("testgen-designer", fallback="Write test cases with cited expected results; reply with JSON only.")
     instruction += f"\n\nActive project_id: `{project_id}`. Pass it to every tool.\n\n{SOURCE_DATA_RULE}"
     tools, instruction = with_mcp(AGENT_NAME, [read_source, search, form_rules, ui_scan, query_facts], instruction)
@@ -142,16 +142,32 @@ def build_designer(project_id: str, log: CallLog, provider_name: Optional[str] =
 # ----------------------------------------------------------------------------------------------------------------------
 # prompts
 # ----------------------------------------------------------------------------------------------------------------------
+_EMPTY_STATE = re.compile(r"(?:^|[\s._#\-\[\]=\"'])(?:empty|is-empty|no-?items?|no-?results?|nothing|blank|zero-state)(?=$|[\s._#\-\[\]=\"'])", re.I)
+
+
+def _is_empty_state(t: Any) -> bool:
+    """True when the target is shown only while something is empty (any site: the class, id, name or the template
+    condition says so)."""
+    hay = " ".join([t.locator or "", t.name or "", *t.shown_when, *t.state])
+    return bool(_EMPTY_STATE.search(hay))
+
+
 def map_for_prompt(m: UiMap) -> Dict[str, Any]:
     from src.qa_gen.agentic.judge import map_warnings
 
     v = m.validation or {}
     targets = []
     for t in m.targets:
+        if not t.locator:  # a case cannot act on or check it (the gate: "UI target has no locator")
+            continue
         d = {"id": t.id, "requirement_ids": t.requirement_ids, "page": t.page, "kind": t.kind, "name": t.name,
              "locator": t.locator, "locator_basis": t.locator_basis, "navigation": t.navigation, "state": t.state,
              "shown_when": t.shown_when, "code": t.code, "note": t.note}
-        for k in ("label", "eid", "constraints"):  # filled by stage 2 code when known
+        if _is_empty_state(t):
+            d["note"] = ((t.note + " ") if t.note else "") + ("EMPTY-STATE element: it is shown only while the list, cart, "
+                                                              "results or form has nothing in it. Never wait for or assert it "
+                                                              "after the action that fills it.")
+        for k in ("label", "eid", "constraints", "live"):  # filled by stage 2 code when known
             val = getattr(t, k, None)
             if val not in (None, "", {}, []):
                 d[k] = val
@@ -187,7 +203,9 @@ def design_prompt(brief: ContextBrief, m: UiMap, test_data: Dict[str, Any], fact
             {"id": r.id, "text": r.text, "task_quote": r.task_quote, "status": r.status, "code": r.code,
              "page_should": r.page_should.model_dump(), "pages": r.pages, "unclear_reason": r.unclear_reason}
             for r in brief.requirements]}, indent=1, ensure_ascii=False),
-        "STAGE 2 OUTPUT (the UI map: where and how to reach each thing; never the expected result):\n"
+        "STAGE 2 OUTPUT (the UI map: where and how to reach each thing; never the expected result). A target with "
+        "`live.visible` false is on the page but HIDDEN when it loads: start the case with the click in its `navigation` / "
+        "`live.reveal` (a click step on the opener) and only then wait for, assert or use the target; `live.disabled` true means it is on the page but disabled until the user does something (type in the field), so do not click it first:\n"
         + json.dumps(map_for_prompt(m), indent=1, ensure_ascii=False),
         "USER TEST DATA (use it before inventing values; secrets only by name as {{secret.NAME}}):\n"
         + json.dumps(data, indent=1, ensure_ascii=False),
@@ -215,7 +233,8 @@ def design_prompt(brief: ContextBrief, m: UiMap, test_data: Dict[str, Any], fact
         f"KB snapshot {kb.get('snapshot')} at commit {str(kb.get('commit') or '')[:10]}: copy citations from the brief, "
         "the UI map, the facts, the excerpts or tool results only. Read with the tools only what is still missing "
         "(a message or limit not in the facts or excerpts), in as few calls as you can.\n\n"
-        "Write the test cases, then reply with the JSON object only.")
+        "Write the test cases, then reply with the JSON object only: plain JSON, every value a literal (a 128-character "
+        "input is written out in full, never as code such as \"a\".repeat(128) or a concatenation).")
     return "\n\n".join(parts)
 
 
@@ -491,5 +510,11 @@ def _parse_or_none(reply: str, info: Dict[str, Any], parse: Callable[[str], Any]
     try:
         return parse(reply)
     except (ValueError, ValidationError, json.JSONDecodeError) as exc:
-        info["errors"].append({"error": f"{type(exc).__name__}: {str(exc)[:300]}", "reply_head": (reply or "")[:400]})
+        err = {"error": f"{type(exc).__name__}: {str(exc)[:300]}", "reply_head": (reply or "")[:400]}
+        pos = getattr(exc, "pos", None)
+        if isinstance(pos, int):  # where the JSON broke (the position is in the extracted object, close to the reply's own)
+            t = reply or ""
+            start = max(0, t.find("{"))
+            err["around_error"] = t[max(0, start + pos - 150): start + pos + 100]
+        info["errors"].append(err)
         return None

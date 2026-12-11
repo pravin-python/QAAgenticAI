@@ -112,3 +112,27 @@ providers:
       concurrency: 2
     reranker:
       default_model: null
+
+# Per-stage model assignments for the agentic testgen pipeline.
+# Each stage can be pointed at a different provider + model.
+# Resolution order: CLI --provider/--model flag > here > registry default.
+# Omit provider/model to inherit the global default for that stage.
+testgen_stages:
+  context:
+    provider: nvidia
+    model: nvidia/nemotron-3.5-lightning-30b-a3b
+  explorer:
+    provider: nvidia
+    model: nvidia/nemotron-3.5-lightning-30b-a3b
+    thinking: false   # reasoning off: ~4-5x fewer tokens per answer (NVIDIA chat_template_kwargs.enable_thinking)
+  designer:
+    provider: nvidia
+    model: nvidia/nemotron-3.5-super-vl-120b-a12b
+    thinking: true    # reasoning on: improves source/citation quality and revision loop success rate
+  judge:
+    provider: nvidia
+    model: nvidia/nemotron-3.5-lightning-30b-a3b
+    thinking: false   # reasoning off: ~4-5x fewer tokens per answer (NVIDIA chat_template_kwargs.enable_thinking)
+  executor:
+    provider: nvidia
+    model: nvidia/nemotron-3.5-bolt-e4b

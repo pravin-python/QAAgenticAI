@@ -76,10 +76,13 @@ def _brief_from_output(out: ResearcherOutput, *, run_id: str, project_id: str, t
 def run_task_context(project_id: str, task: str, url: Optional[str] = None, run_id: Optional[str] = None,
                      out_base: Optional[Path] = None, provider_name: Optional[str] = None,
                      model_name: Optional[str] = None, theme: Optional[str] = None) -> Dict[str, Any]:
+    from src.providers.model_fallback import stage_model, stage_provider
     from src.providers.registry import get_provider_registry
     from src.qa_gen.agentic.researcher import (AGENT_NAME, call_timeout, research_task, researcher_budget,
                                                revision_allowance, run_seconds)
     from src.retrieval.evidence import clear_ledger, start_ledger
+
+    provider_name, model_name = stage_provider("context", provider_name), stage_model("context", model_name)
 
     kb = kb_state(project_id, theme)
     run_id = run_id or new_run_id(task[:40])

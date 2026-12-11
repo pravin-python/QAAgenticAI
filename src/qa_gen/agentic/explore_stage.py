@@ -149,12 +149,15 @@ def finalize_map(m: UiMap, partial: bool) -> UiMap:
 def run_explore(run_path: Path, provider_name: Optional[str] = None, model_name: Optional[str] = None,
                 repo_dir: Optional[Path] = None) -> Dict[str, Any]:
     from src.config import get_settings
+    from src.providers.model_fallback import stage_model, stage_provider
     from src.providers.registry import get_provider_registry
     from src.qa_gen.agentic.explorer import (AGENT_NAME, RoundCheck, explore, explorer_budget, hard_factor,
                                              revision_allowance, revision_rounds, run_seconds, set_scan_context)
     from src.qa_gen.agentic.researcher import call_timeout
     from src.qa_gen.agentic.themes import candidate_themes
     from src.retrieval.evidence import clear_ledger, start_ledger
+
+    provider_name, model_name = stage_provider("explorer", provider_name), stage_model("explorer", model_name)
 
     run_dir = Path(run_path)
     if run_dir.is_file():

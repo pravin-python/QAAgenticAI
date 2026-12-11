@@ -56,7 +56,7 @@ def revision_allowance() -> int:
 
 def call_timeout() -> int:
     """Seconds one model request may take. LiteLLM waits 6000 s by default: a stuck request hung a live run for 20 min."""
-    return _env_int("QA_RESEARCHER_CALL_TIMEOUT", 180, 30)
+    return _env_int("QA_RESEARCHER_CALL_TIMEOUT", 400, 30)
 
 
 def run_seconds() -> int:
@@ -70,7 +70,7 @@ def llm_retries() -> int:
     return _env_int("QA_LLM_RETRIES", 8, 0)
 
 
-def bound_model(model: Any) -> Any:
+def bound_model(model: Any, stage: Optional[str] = None) -> Any:
     """Per-request limits of a LiteLLM model of ADK: a timeout (LiteLLM waits 6000 s by default) and retries on 429.
 
     The project's FallbackLiteLlm retries transient errors itself (Retry-After, back-off time reported to the stage
@@ -87,6 +87,13 @@ def bound_model(model: Any) -> Any:
             extra["num_retries"] = 0
         elif llm_retries():
             extra.setdefault("num_retries", llm_retries())
+        if stage:
+            from src.providers.model_fallback import stage_thinking
+
+            if stage_thinking(stage) is False:  # providers.yaml testgen_stages.<stage>.thinking: false
+                body = dict(extra.get("extra_body") or {})
+                body["chat_template_kwargs"] = {**(body.get("chat_template_kwargs") or {}), "enable_thinking": False}
+                extra["extra_body"] = body
     return model
 
 
@@ -118,10 +125,94 @@ def extract_json(text: str) -> Dict[str, Any]:
         if start < 0 or end <= start:
             raise ValueError("no JSON object in the reply")
         t = t[start:end + 1]
-    data = json.loads(t)
+    try:
+        data = json.loads(t)
+    except json.JSONDecodeError as first:
+        fixed = repair_json(t)  # a long reply often has one missing comma or an unescaped quote: fix that, not the whole answer
+        if fixed is None:
+            raise first
+        data = fixed
     if not isinstance(data, dict):
         raise ValueError("the reply is not a JSON object")
     return data
+
+
+_REPEAT = re.compile(r'''((?:"(?:[^"\\\n]|\\.)*"\s*\+\s*)*)"((?:[^"\\\n]|\\.)*)"\.repeat\(\s*(\d{1,4})\s*\)((?:\s*\+\s*"(?:[^"\\\n]|\\.)*")*)''')
+_LITERAL = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
+
+
+def _expand_repeats(text: str) -> str:
+    """A model writing a boundary value often puts code in the JSON: `"a" + "a".repeat(127)`. Replace such an expression
+    (string literals joined with +, with .repeat(n)) by the string it stands for."""
+    def lit(s: str) -> str:
+        return "".join(json.loads('"' + m.group(1) + '"') for m in _LITERAL.finditer(s))
+
+    def one(m: "re.Match[str]") -> str:
+        try:
+            body = lit(m.group(1)) + json.loads('"' + m.group(2) + '"') * int(m.group(3)) + lit(m.group(4))
+        except (ValueError, json.JSONDecodeError):
+            return m.group(0)
+        return json.dumps(body, ensure_ascii=False)
+    return _REPEAT.sub(one, text) if ".repeat(" in text else text
+
+
+def repair_json(text: str, max_fixes: int = 60) -> Any:
+    """Parse `text` after fixing the usual slips of a model writing long JSON: a missing comma between values, an unescaped
+    quote inside a string, a trailing comma, a reply cut off before its closing brackets. Returns the parsed value, or None when
+    it cannot be repaired. Only these mechanical fixes: no value is invented."""
+    t = _expand_repeats(text)
+    for _ in range(max_fixes):
+        try:
+            return json.loads(t)
+        except json.JSONDecodeError as e:
+            pos, msg = e.pos, e.msg
+            if msg.startswith("Expecting ',' delimiter"):
+                prev = t[:pos].rstrip()
+                if pos < len(t) and t[pos] in '"{[' and prev[-1:] in '}]"0123456789el':
+                    t = t[:pos] + "," + t[pos:]  # `"a": "x" "b": 1` / `} {`: the comma is missing
+                    continue
+                if prev.endswith('"') and pos < len(t):
+                    q = len(prev) - 1
+                    t = t[:q] + '\\"' + t[q + 1:]  # `"say "hi" now"`: the string ended early at an inner quote
+                    continue
+                if pos >= len(t):  # cut off: close what is open
+                    break
+                return None
+            if msg.startswith(("Expecting property name", "Expecting value")):
+                m = re.search(r",\s*$", t[:pos])
+                if m:  # a trailing comma before } or ]
+                    t = t[:m.start()] + t[m.end():]
+                    continue
+                if pos >= len(t):
+                    break
+                return None
+            if msg.startswith("Unterminated string") or pos >= len(t) - 1:
+                break
+            return None
+    # cut off: drop the unfinished tail and close the open brackets
+    stack: List[str] = []
+    in_str = esc = False
+    end = 0
+    for i, ch in enumerate(t):
+        if in_str:
+            esc = (ch == "\\" and not esc)
+            if ch == '"' and not esc:
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]" and stack:
+            stack.pop()
+            end = i + 1
+    if not stack:
+        return None
+    head = re.sub(r",\s*$", "", t[:end] if in_str else t.rstrip())
+    try:
+        return json.loads(head + "".join(reversed(stack)))
+    except json.JSONDecodeError:
+        return None
 
 
 def parse_output(text: str) -> ResearcherOutput:
@@ -891,15 +982,18 @@ class Deadline:
         self.t0 = clock()
         self.waited = 0.0
         self.paused_total = 0.0
+        self.waited_by_kind: Dict[str, float] = {}
         self._pause_depth = 0
         self._pause_t0 = 0.0
         self._lock = threading.Lock()
 
-    def add_wait(self, seconds: float) -> None:
+    def add_wait(self, seconds: float, kind: str = "") -> None:
         """Provider back-off / throttle wait. Ignored while paused (that time is already excluded)."""
         with self._lock:
             if self._pause_depth == 0:
                 self.waited += max(0.0, float(seconds))
+                if kind:
+                    self.waited_by_kind[kind] = self.waited_by_kind.get(kind, 0.0) + max(0.0, float(seconds))
 
     @contextlib.contextmanager
     def paused(self) -> Iterator[None]:
@@ -948,6 +1042,7 @@ class Deadline:
         return {"limit_s": round(self.seconds, 1), "hard_cap_s": round(self.hard_seconds, 1), "wall_s": round(self.wall(), 1),
                 "active_s": round(self.active(), 1), "rate_limit_wait_s": round(self.waited, 1),
                 "paused_s": round(self.paused_total, 1),
+                "waits_by_kind_s": {k: round(v, 1) for k, v in sorted(self.waited_by_kind.items())},
                 "wall_ceiling_s": round(self.wall_ceiling, 1), "stopped_by": self.stop_reason}
 
 
