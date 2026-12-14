@@ -258,6 +258,9 @@ def test_a_failure_counts_only_against_the_requirement_its_failed_check_belongs_
     assert ex.failed_requirements(case, row, ctx, []) == ["R2"]
     # a failed check that names no requirement of the case: no narrowing
     assert ex.failed_requirements(case, {"failed_asserts": [{"id": "A1"}]}, ctx, []) is None
+    # a failed step (numbered from 1, as the MCP executor numbers them) narrows to its target's requirement
+    assert ex.failed_requirements(case, {"failed_step": {"i": 2, "action": "fill"}}, ctx, []) == ["R2"]
+    assert ex.failed_requirements(case, {"failed_step": {"i": 1, "action": "goto"}}, ctx, []) is None
 
     from src.qa_gen.agentic.report import render_report
 

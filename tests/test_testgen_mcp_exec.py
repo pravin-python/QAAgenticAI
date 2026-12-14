@@ -201,6 +201,39 @@ def test_blocked_verdicts_environment_host_writes_executor_and_steps():
     assert v["verdict"] == "blocked" and v["blocked_kind"] == "step"
 
 
+def test_a_page_s_own_bot_check_or_analytics_post_does_not_make_a_read_only_case_blocked_writes():
+    # seen live: Cloudflare's challenge script POSTs to /cdn-cgi/ on every page load, a read-only a11y case came back
+    # "blocked: writes" and its real result was hidden
+    case = mk_case(assertions=[A(kind="visible", expected=None, target="T1")])
+    infra = [{"reason": "write_blocked", "method": "POST", "navigation": False,
+              "url": "https://shop.test/cdn-cgi/challenge-platform/h/b/jsd/oneshot/abc/0.5:17:x/y"},
+             {"reason": "write_blocked", "method": "POST", "navigation": False, "url": "https://shop.test/g/collect?v=2&tid=G-1"}]
+    v = verdict(case, DONE, {"A1": claim("mismatch", 1, quote='heading "Brands" [level=1]')}, [call(1, snapshot=PAGE)], guard=infra)
+    assert v["verdict"] == "fail_needs_review" and v["blocked_kind"] is None
+    # a write of the case itself still blocks it
+    own = infra + [{"reason": "write_blocked", "method": "POST", "navigation": False, "url": "https://shop.test/contact/index/post/"}]
+    v = verdict(case, DONE, {"A1": claim("mismatch", 1, quote='heading "Brands" [level=1]')}, [call(1, snapshot=PAGE)], guard=own)
+    assert v["verdict"] == "blocked" and v["blocked_kind"] == "writes" and "/contact/index/post/" in v["reason"]
+    assert me.infra_request("https://x.test/cdn-cgi/rum?") and not me.infra_request("https://x.test/checkout/collect-payment")
+
+
+def test_an_accessible_name_with_a_required_marker_is_the_expected_name_decided_by_code():
+    form = snap('- textbox "Name*" [ref=e133]', '- textbox "Email *" [ref=e134]', '- button "Send" [ref=e140]')
+    calls = [call(1, snapshot=form)]
+    name = mk_case(assertions=[A(kind="accessible_name", expected="Name", target="T1")])
+    # the executor compared literally and said mismatch: code reads the quoted name and sees the required marker
+    v = verdict(name, DONE, {"A1": claim("mismatch", 1, quote='textbox "Name*" [ref=e133]', observed='"Name*", not "Name"')}, calls)
+    assert v["verdict"] == "pass"
+    email = mk_case(assertions=[A(kind="accessible_name", expected="Email", target="T2")])
+    assert verdict(email, DONE, {"A1": claim("verified", 1, quote='textbox "Email *"')}, calls)["verdict"] == "pass"
+    # a real difference stays a mismatch for a person; a "verified" whose own quote names another element is not backed
+    other = mk_case(assertions=[A(kind="accessible_name", expected="Full name", target="T1")])
+    assert verdict(other, DONE, {"A1": claim("mismatch", 1, quote='textbox "Name*"')}, calls)["verdict"] == "fail_needs_review"
+    v = verdict(other, DONE, {"A1": claim("verified", 1, quote='textbox "Name*"')}, calls)
+    assert v["verdict"] == "fail_needs_review" and "not backed" in v["reason"]
+    assert me.bare_name("Name (required)") == me.bare_name("* name") == "name" and me.bare_name("Star*ter") == "star*ter"
+
+
 def test_a_case_with_no_checks_is_not_a_pass():
     case = mk_case(assertions=[])
     assert verdict(case, DONE, {}, [call(1, snapshot=PAGE)])["verdict"] == "fail_needs_review"

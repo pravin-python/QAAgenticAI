@@ -38,6 +38,7 @@ VERDICTS = ("pass", "fail_app_bug", "fail_test_defect", "fail_needs_review", "bl
 FAILING = ("fail_app_bug", "fail_test_defect", "fail_needs_review")
 DEFAULT_TIMEOUT_S = 1800  # a child process (the login); env QA_EXEC_TIMEOUT overrides
 LOG_LIMIT = 400_000  # bytes of child-process output kept in the logs
+STEP_INDEX_BASE = 1  # `failed_step["i"]` counts the case's steps from 1 (mcp_exec: enumerate(case.steps, 1))
 
 
 class ExecuteError(ValueError):

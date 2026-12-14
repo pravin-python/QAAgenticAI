@@ -38,6 +38,15 @@ _FENCE = re.compile(r"```yaml\n(?P<y>.*?)\n```", re.S)
 _ERROR_BLOCK = re.compile(r"^### Error\s*\n(?P<e>.*?)(?:\n###|\Z)", re.S | re.M)
 _STATUS = re.compile(r"\[(?P<m>[A-Z]+)\]\s+(?P<u>\S+)\s+=>\s+\[(?P<s>\d{3})\]")
 _PLACEHOLDER_PCT = re.compile(r"%\d\b")
+# a required-field marker around an accessible name: `Name*`, `* Name`, `Name (required)`. Forms add it to the label, so the
+# accessibility tree reads "Name*" where the task / code says "Name" (seen live on a contact form: a false app bug).
+_REQUIRED_MARK = re.compile(r"^\s*\*\s*|\s*(?:\*|\(\s*required\s*\)|\brequired\b)\s*$", re.I)
+_QUOTED_NAME = re.compile(r'"((?:[^"\\]|\\.)*)"')
+# requests a page sends on its own (CDN bot checks, analytics, error/RUM reporting): a blocked one is not a write of the case.
+# Seen live: Cloudflare's challenge script POSTs to /cdn-cgi/challenge-platform/... on every page load, and a read-only case
+# was reported "blocked: writes".
+_INFRA_PATH = re.compile(r"/cdn-cgi/|/(?:[gjr]/)?collect(?:[/?]|$)|/beacon\b|/rum(?:[/?]|$)|/__rum|/api/\d+/(?:envelope|store)/|"
+                         r"/v1/(?:traces|logs|metrics)\b", re.I)
 
 
 def norm(text: Any) -> str:
@@ -162,6 +171,22 @@ def quote_in(snapshot: Optional[str], quote: Any) -> bool:
     return len(q) >= MIN_QUOTE and q.lower() in page_text(snapshot).lower()
 
 
+def bare_name(name: Any) -> str:
+    """An accessible name without a required-field marker, whitespace collapsed, lower case: the form names are compared in."""
+    return _REQUIRED_MARK.sub("", norm(name)).strip().lower()
+
+
+def quoted_name(quote: Any) -> Optional[str]:
+    """The accessible name in a quoted snapshot line (`textbox "Name*" [ref=e12]` -> `Name*`), or None."""
+    m = _QUOTED_NAME.search(str(quote or ""))
+    return norm(m.group(1)) if m else None
+
+
+def infra_request(url: Any) -> bool:
+    """A request the page sends on its own (CDN bot check, analytics, error reporting), not one a test step makes."""
+    return bool(_INFRA_PATH.search(str(url or "")))
+
+
 def _g(o: Any, k: str, default: Any = None) -> Any:
     return o.get(k, default) if isinstance(o, dict) else getattr(o, k, default)
 
@@ -244,6 +269,19 @@ def evaluate_check(assertion: Any, claim: Dict[str, Any], calls: Sequence[CallRe
         row.update(status="unverified", basis="none",
                    error="the quote is not in the page snapshot of the cited call" if quote else "no quote of the page is given")
         return row
+    name = quoted_name(quote) if kind == "accessible_name" and expected is not None and not negate else None
+    if name is not None:
+        # the quote is in the page and names the element: code compares the name, a required-field marker aside
+        held = bare_name(name) == bare_name(expected)
+        if held:
+            row.update(status="verified", ok=True, basis="code", actual=name)
+            if said == "mismatch":
+                row["note"] = f"the name {name!r} is {expected!r} with a required-field marker"
+            return row
+        if said == "verified":
+            row.update(status="unverified", ok=None, basis="none",
+                       error=f"the executor said verified, but the element it quotes is named {name!r}, not {expected!r}")
+            return row
     row.update(status=said, ok=(said == "verified"), basis="quote")
     return row
 
@@ -341,7 +379,7 @@ def classify(case: Any, steps: Sequence[Dict[str, Any]], checks: Sequence[Dict[s
         return _verdict("blocked", f"the case opens a page the run does not allow ({b.get('url')}: {b.get('reason')}); "
                                    "list the host with --allow-host if it is part of the site under test", "high",
                         blocked_kind="host", failed_step=bad_steps[0] if bad_steps else None)
-    write_blocks = [b for b in guard_blocks if b.get("reason") == "write_blocked"]
+    write_blocks = [b for b in guard_blocks if b.get("reason") == "write_blocked" and not infra_request(b.get("url"))]
     if write_blocks and unclean:
         b = write_blocks[0]
         return _verdict("blocked", f"the case sends a write request ({b.get('method')} {b.get('url')}) and the run does not allow "
