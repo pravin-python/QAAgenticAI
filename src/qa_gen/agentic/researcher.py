@@ -90,10 +90,15 @@ def bound_model(model: Any, stage: Optional[str] = None) -> Any:
         if stage:
             from src.providers.model_fallback import stage_thinking
 
-            if stage_thinking(stage) is False:  # providers.yaml testgen_stages.<stage>.thinking: false
+            thinking = stage_thinking(stage)
+            if thinking is False:  # providers.yaml testgen_stages.<stage>.thinking: false
                 body = dict(extra.get("extra_body") or {})
                 body["chat_template_kwargs"] = {**(body.get("chat_template_kwargs") or {}), "enable_thinking": False}
                 extra["extra_body"] = body
+            elif thinking is True and hasattr(model, "_qa_thinking_switch"):
+                # thinking: true says this model's thinking can be switched off: a request dropped after a long wait
+                # is sent again without it (model_fallback.call_with_retries) instead of identically.
+                model._qa_thinking_switch = True
     return model
 
 
@@ -1167,7 +1172,8 @@ def build_researcher(project_id: str, log: CallLog, provider_name: Optional[str]
     from src.skill_loader import load_skill
 
     # LiteLLM: bound each request (default 6000 s; a timeout raises, the run keeps its best answer) and retry a 429
-    model = bound_model(get_provider_registry().get_adk_model(provider_name=provider_name, model_name=model_name))
+    model = bound_model(get_provider_registry().get_adk_model(provider_name=provider_name, model_name=model_name),
+                        stage="context")
     instruction = load_skill("testgen-researcher", fallback="Turn the task into requirements with code citations; reply with JSON only.")
     instruction += f"\n\nActive project_id: `{project_id}`. Pass it to every tool.\n\n{SOURCE_DATA_RULE}"
     tools, instruction = with_mcp(AGENT_NAME, [search, read_source, graph, query_facts, customizations, form_rules], instruction)

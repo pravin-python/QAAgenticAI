@@ -121,6 +121,7 @@ testgen_stages:
   context:
     provider: nvidia
     model: nvidia/nemotron-3.5-lightning-30b-a3b
+    thinking: true    # the model's default; `true` also lets a request dropped after a long wait be resent without thinking
   explorer:
     provider: nvidia
     model: nvidia/nemotron-3.5-lightning-30b-a3b

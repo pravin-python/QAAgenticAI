@@ -2006,9 +2006,11 @@ def _target_ids(c: Dict[str, Any], targets: List[Any], rs: Optional[_Resolver] =
     return sorted(set(out), key=_id_key)
 
 
-def _id_key(x: str) -> Tuple[str, int]:
+def _id_key(x: str) -> Tuple[str, int, str]:
+    """T2 < T2-msg < T10. The rest of the id breaks ties: without it T2 and T2-msg sorted equal and their order came from
+    set iteration, which changes with Python's per-process string hashing (target_ids differed between runs)."""
     m = re.match(r"([A-Za-z]*)(\d*)", x or "")
-    return (m.group(1), int(m.group(2) or 0)) if m else (x, 0)
+    return (m.group(1), int(m.group(2) or 0), x[m.end():]) if m else (x or "", 0, "")
 
 
 def _setting_used(c: Dict[str, Any], targets: List[Any], cited: bool) -> bool:

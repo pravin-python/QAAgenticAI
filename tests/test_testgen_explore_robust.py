@@ -492,3 +492,58 @@ def test_a_label_filled_from_data_is_a_computed_name_not_the_word_label():
     assert name("<span>{{ 'I agree'|trans }}</span>") == ("I agree", "label")
     assert name("<span data-bind=\"i18n: 'I agree'\"></span>") == ("I agree", "label")
     assert name("<span>I   agree</span>") == ("I agree", "label")
+
+
+CHARS = f"{MODULE}/view/frontend/templates/character.phtml"
+CHARS_T = """<?php $params = $this->getRequest()->getParams(); ?>
+<ul class="characters-filter">
+<?php if (isset($params['keyword'])): ?>
+    <li><a title="<?php echo __('0-9'); ?>" href="<?php echo $url . '?char=0-9&keyword=' . $params['keyword']; ?>"><?php echo __('0-9'); ?></a></li>
+    <?php foreach (range('A', 'Z') as $char): ?>
+        <li><a href="<?php echo $url . '?char=' . $char . '&keyword=' . $params['keyword']; ?>"><?php echo $char; ?></a></li>
+    <?php endforeach; ?>
+<?php else: ?>
+    <li><a title="<?php echo __('0-9'); ?>" href="<?php echo $url . '?char=0-9'; ?>"><?php echo __('0-9'); ?></a></li>
+    <?php foreach (range('A', 'Z') as $char): ?>
+        <li><a href="<?php echo $url . '?char=' . $char; ?>"><?php echo $char; ?></a></li>
+    <?php endforeach; ?>
+<?php endif; ?>
+</ul>
+"""
+
+
+def test_a_locator_reaching_one_element_written_in_both_branches_of_an_if_wins_over_the_eid(repo):
+    # seen live: 'character link A' with page.getByRole('link', { name: 'A' }) and the eid of the '0-9' link two lines up;
+    # the locator reached the A-Z link of both branches (with and without a search keyword), so code took the eid's
+    # element and the case would have clicked '0-9'
+    from src.qa_gen.agentic import explore_pack as ep
+
+    _w(repo.repo_dir, CHARS, CHARS_T)
+    ep.clear_caches()
+    m = _check(repo, _t("T1", "link", 4, "page.getByRole('link', { name: 'A' })", name="character link A",
+                        eid=f"{CHARS}:4", code=[f"{CHARS}:4-4@{C}", f"{CHARS}:9-9@{C}"]))
+    t = m.targets[0]
+    assert "name: 'A'" in t.locator and "0-9" not in t.locator
+    assert t.eid == f"{CHARS}:6" and _fixes(m, "eid_follows_locator") and not m.validation["eid_locator_conflicts"]
+    # both branch copies stay cited (the conditions read 'one of'), the '0-9' links are no longer cited
+    assert {c.split("@")[0] for c in t.code if c.startswith(CHARS)} == {f"{CHARS}:6-6", f"{CHARS}:11-11"}
+
+
+def test_requirement_absent_live_is_decided_by_its_controls_not_by_a_container_found_around_them(tmp_path, monkeypatch):
+    # seen live: 'clicking View All' mapped to the View All link (absent: the live theme dropped it) and to the character
+    # list around it (present), so the requirement passed as present and cases were planned for a link that is not there
+    run = _probe_run(tmp_path, [
+        UiTarget(id="T1", requirement_ids=["R1"], page="/brand", kind="link", locator="page.getByRole('link', { name: 'A' })", code=["a:1-1@abc"]),
+        UiTarget(id="T2", requirement_ids=["R2"], page="/brand", kind="link", locator="page.getByRole('link', { name: 'View All' })", code=["a:1-1@abc"]),
+        UiTarget(id="T3", requirement_ids=["R2", "R3"], page="/brand", kind="element", locator="page.locator('ul.characters-filter')", code=["a:1-1@abc"]),
+        UiTarget(id="T4", requirement_ids=["R3"], page="/brand", kind="element", locator="page.locator('div.brand-list')", code=["a:1-1@abc"])])
+    monkeypatch.setattr(live_probe, "code_candidates", lambda m, d: {})
+
+    def fake(cfg, out):
+        Path(out).write_text(json.dumps({"pages": {"/brand": {"status": 200}}, "targets": {
+            "T1": {"count": 1, "visible": True}, "T2": {"count": 0, "visible": False, "matches_nothing": True},
+            "T3": {"count": 1, "visible": True}, "T4": {"count": 0, "visible": False, "matches_nothing": True}}}))
+
+    res = live_probe.run_probe(run, "https://shop.test", ["shop.test"], runner=fake)
+    # R2: its one control is missing; R3 has no control and one of its elements is there; R1's link is there
+    assert res["requirements_absent_live"] == ["R2"]

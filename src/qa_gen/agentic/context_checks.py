@@ -38,6 +38,39 @@ def quoted_values(line: str) -> List[str]:
     rest = _DOUBLE_QUOTED.sub(" ", line)
     found += [m.group(1) for m in _SINGLE_QUOTED.finditer(rest)]
     return found
+
+
+_LABEL_LIKE = re.compile(r"[A-Za-z][A-Za-z0-9 '&-]{1,38}[A-Za-z0-9]")
+_SENTENCE_START = re.compile(r"(^|[.!?:;\n]\s*|\(\s*)$")
+
+
+def task_named_labels(req: Requirement) -> List[str]:
+    """Plain `page_should.contain` entries that the user's own words (`task_quote`) write as a UI label: quoted, or in
+    Title Case inside a sentence ("Clicking View All returns..."). Such an entry is literal page text, so it is checked
+    against the cited code like a quoted value (seen live: "View All" listed under contain and never checked, while the
+    live theme's template had dropped the link). A description ("brand list"), a dynamic value ("?char=A") or a label
+    the task does not name is not one."""
+    quote = req.task_quote or ""
+    if not quote:
+        return []
+    out: List[str] = []
+    for entry in req.page_should.contain:
+        e = entry.strip()
+        if not _LABEL_LIKE.fullmatch(e) or len(e.split()) > 5 or quoted_values(entry):
+            continue
+        if any(q.strip().lower() == e.lower() for q in quoted_values(quote)):
+            out.append(e)
+            continue
+        for m in re.finditer(r"(?<![\w-])" + re.escape(e) + r"(?![\w-])", quote, re.I):
+            written = m.group(0)
+            words = [w for w in written.split() if len(w) >= 3 or w == written.split()[0]]
+            title_case = all(w[0].isupper() for w in words if w[0].isalpha())
+            if title_case and not _SENTENCE_START.search(quote[:m.start()]):
+                out.append(e)
+                break
+    return out
+
+
 _INDEX = "index"
 _TEST_CODE = re.compile(r"(^|/)(dev/tests/|Test/|tests?/|Mftf/)", re.I)
 
@@ -152,6 +185,8 @@ def page_values(req: Requirement) -> List[Tuple[str, str]]:
         unquoted = _SINGLE_QUOTED.sub(" ", _DOUBLE_QUOTED.sub(" ", line))
         for n in _NUMBER.findall(_INLINE_REF.sub(" ", unquoted)):
             out.append((n, n))
+    for label in task_named_labels(req):
+        out.append((f'"{label}"', label.lower()))
     seen: List[Tuple[str, str]] = []
     for v in out:
         if v not in seen:
@@ -588,7 +623,9 @@ def issues_for_revision(brief: ContextBrief) -> List[str]:
         out.append(f"{rid}: only test code is cited. Cite the code the site runs (template, validation rule via form_rules, controller, config).")
     for f in v.get("values_not_in_cited_code", []):
         out.append(f"{f['requirement']}: page_should mentions {', '.join(f['not_in_cited_code'])} but the cited code does not contain it. "
-                   "Cite the line that holds the value, or remove the value.")
+                   "Cite the line that holds the value, or remove the value. If the task names it and no code the store "
+                   "renders (the live theme's copy of the template) holds it, keep it, set the requirement's status to "
+                   "unclear and say in unclear_reason which file the store renders and that it lacks the value.")
     for u in v.get("urls", []):
         if u["status"] in {"unknown", "front_name", "external"}:
             out.append(f"URL {u['url']}: {u['status']} ({u.get('note', '')}). Use a URL whose route exists (query_facts 'endpoints', the routes.xml of the module) or drop it.")

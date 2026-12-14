@@ -22,6 +22,19 @@ and, once that request is answered, the seed is left out for that model for the 
 
 Every FallbackLiteLlm request has a bounded timeout (`request_timeout`, QA_LLM_REQUEST_TIMEOUT) unless the caller set one,
 since timeouts are retried here.
+
+Requests are streamed (QA_LLM_STREAM, default on) even when the caller asked for one whole answer: the caller still gets only
+the final, complete responses (the partial chunks are dropped here), but bytes keep flowing while the model works. Why: a
+non-streamed request to a reasoning model (nemotron-3.5-super with thinking on) sends nothing until the whole answer is ready;
+the NVIDIA gateway closed such silent connections after 340 s, every time, so the designer failed with "Connection error"
+on all 6 identical attempts (2026-12-14). With streaming the request timeout is the longest silence between chunks, not the
+whole answer. A stream that ends without a finish reason (cut off) is retried like a dropped connection.
+
+A request that failed only after a long time (QA_LLM_LONG_ATTEMPT, default 120 s: a dropped connection or a timeout, not a
+quick 5xx) is not simply sent again, since the same request tends to fail the same way. If the model's thinking can be
+switched off (providers.yaml testgen_stages.<stage>.thinking: true), the next attempt goes without thinking, and once such
+an attempt is answered the model stays without thinking for the rest of the process. Otherwise only QA_LLM_LONG_RETRIES
+(default 1) more identical attempts are made before the error is raised.
 """
 
 import asyncio
@@ -48,6 +61,7 @@ except Exception:  # noqa: BLE001 - never break the import
 _LOCK = threading.Lock()
 _GONE: Dict[str, str] = {}  # retired model -> reason
 _USED: Dict[str, str] = {}  # configured model -> model that answered instead
+_DEGRADED: Dict[str, str] = {}  # model -> what was turned off after long dropped requests ("thinking off")
 
 _NOT_FOUND = re.compile(r"(model|function)[^\n]{0,80}(not found|does not exist|is not available|retired|deprecated|end of life)", re.I)
 
@@ -78,7 +92,7 @@ def model_used(configured: str) -> str:
 
 def fallback_report() -> Dict[str, Any]:
     with _LOCK:
-        return {"retired": dict(_GONE), "replaced_by": dict(_USED)}
+        return {"retired": dict(_GONE), "replaced_by": dict(_USED), "degraded": dict(_DEGRADED)}
 
 
 def reset() -> None:
@@ -87,6 +101,7 @@ def reset() -> None:
         _USED.clear()
         _SEED_REJECTED.clear()
         _THROTTLES.clear()
+        _DEGRADED.clear()
 
 
 
@@ -300,6 +315,45 @@ def llm_retries() -> int:
     return int(_env_float("QA_LLM_RETRIES", 5, 0))
 
 
+def stream_requests() -> bool:
+    """Stream every request, even when the caller wants one whole answer (QA_LLM_STREAM, default on; 0 turns it off)."""
+    return os.getenv("QA_LLM_STREAM", "1").strip().lower() not in {"0", "false", "no", "off"}
+
+
+def long_attempt_seconds() -> float:
+    """A transient failure that came after this many seconds (QA_LLM_LONG_ATTEMPT, default 120) is a long failure: a
+    dropped connection or a timeout on a slow request, which the identical request tends to repeat."""
+    return _env_float("QA_LLM_LONG_ATTEMPT", 120.0, 0.01)
+
+
+def long_retries() -> int:
+    """Identical attempts allowed after long failures, once nothing is left to switch off (QA_LLM_LONG_RETRIES, default 1)."""
+    return int(_env_float("QA_LLM_LONG_RETRIES", 1, 0))
+
+
+def is_degraded(model: str) -> bool:
+    with _LOCK:
+        return model in _DEGRADED
+
+
+class StreamCutOff(ConnectionError):
+    """A streamed answer that ended without a finish reason: the connection was closed before the model finished."""
+
+
+_CUT_OFF = re.compile(r"stream ended without a finish reason|stream carrying them most likely ended early", re.I)
+
+
+async def final_responses(responses: AsyncIterator[Any]) -> AsyncIterator[Any]:
+    """The complete responses of a streamed request, as a non-streamed request would give them: partial chunks are dropped,
+    and an answer the stream cut off raises StreamCutOff (a ConnectionError, so it is retried)."""
+    async for resp in responses:
+        if getattr(resp, "partial", False):
+            continue
+        if _CUT_OFF.search(str(getattr(resp, "error_message", "") or "")):
+            raise StreamCutOff(f"Connection closed before the answer was complete: {resp.error_message}")
+        yield resp
+
+
 # Per-stage model overrides -----------------------------------------------------------------------
 # Configure in providers.yaml under `testgen_stages:`.
 # Resolution order: CLI --provider/--model flag > providers.yaml testgen_stages > registry default.
@@ -402,17 +456,25 @@ def _drop_seed(llm_request: Any) -> None:
 
 async def call_with_retries(factory: Callable[[], AsyncIterator[Any]], llm_request: Any, model: str, key: str = "",
                             retries: Optional[int] = None, sleep: Callable[[float], Any] = asyncio.sleep,
-                            rng: Optional[random.Random] = None) -> AsyncIterator[Any]:
+                            rng: Optional[random.Random] = None,
+                            degrade: Optional[Callable[[], Optional[str]]] = None) -> AsyncIterator[Any]:
     """Run `factory()` (one model request) and yield its responses; on a transient error before anything was yielded, sleep
     and try again, up to `retries` times and QA_LLM_RETRY_TOTAL_WAIT (default 900 s) of sleeping in total. Every sleep, and
     the time of each failed transient attempt (e.g. a request timeout), is recorded with `record_wait`. A seed rejection
     gets one retry without the seed; the model is remembered as seedless (for the process) only once that retry got an
     answer, so a 400 about something else does not turn the seed off. Other errors are raised unchanged (the
-    model-retired fallback is decided by the caller)."""
+    model-retired fallback is decided by the caller).
+
+    A long failure (a transient error after `long_attempt_seconds()`, other than a rate limit) is not resent as it was:
+    `degrade()` is called once to make the request lighter (it returns what it turned off, e.g. "thinking off", or None when
+    nothing can be). Once a lightened request is answered, the model is remembered as degraded for the process. When nothing
+    could be lightened, at most `long_retries()` identical attempts follow long failures."""
     retries = llm_retries() if retries is None else retries
     total_cap = _env_float("QA_LLM_RETRY_TOTAL_WAIT", 900.0, 0.0)
     attempt, slept, seed_retry_used = 0, 0.0, False
     seed_pending: Optional[str] = None  # the seed rejection message, until a seedless request gets an answer
+    degraded: Optional[str] = None  # what degrade() turned off, until a lightened request gets an answer
+    degrade_tried, long_identical = False, 0
     while True:
         if seed_rejected(model):
             _drop_seed(llm_request)
@@ -427,6 +489,12 @@ async def call_with_retries(factory: Callable[[], AsyncIterator[Any]], llm_reque
                     logger.warning("Model %s rejected the seed parameter (%s); sending requests without it.", model,
                                    seed_pending[:160])
                     seed_pending = None
+                if not yielded and degraded is not None:
+                    with _LOCK:
+                        _DEGRADED[model] = degraded
+                    logger.warning("Model %s answered with %s after a long dropped request; it keeps %s for the rest of "
+                                   "this run.", model, degraded, degraded)
+                    degraded = None
                 yielded = True
                 yield resp
             return
@@ -445,6 +513,26 @@ async def call_with_retries(factory: Callable[[], AsyncIterator[Any]], llm_reque
             if attempt >= retries or not transient or slept >= total_cap:
                 raise
             rl = is_rate_limit_error(exc)
+            if not rl and failed_s >= long_attempt_seconds():
+                # The same request would most likely be dropped again after the same wait: lighten it, else stop soon.
+                lightened = None
+                if not degrade_tried and degrade is not None:
+                    degrade_tried = True
+                    try:
+                        lightened = degrade()
+                    except Exception:  # noqa: BLE001 - a failed switch just leaves the request as it was
+                        lightened = None
+                if lightened:
+                    degraded = lightened
+                    logger.warning("Model %s: %s (the failed attempt took %.1f s); sending it again with %s instead of "
+                                   "the same request.", model, str(exc)[:160], failed_s, lightened)
+                    attempt += 1
+                    continue
+                long_identical += 1
+                if long_identical > long_retries():
+                    logger.warning("Model %s: %s after %.1f s again; not sending the same request once more "
+                                   "(QA_LLM_LONG_RETRIES=%d).", model, str(exc)[:160], failed_s, long_retries())
+                    raise
             delay = min(backoff_delay(attempt, retry_after_seconds(exc), rate_limited=rl, rng=rng),
                         max(0.0, total_cap - slept))
             kind = "rate-limited" if rl else "transient"
@@ -516,11 +604,38 @@ def fallback_lite_llm(fallback_models: List[str], **kwargs: Any) -> Any:
         _qa_fallbacks: List[str] = PrivateAttr(default_factory=list)
         _qa_owns_retries: bool = PrivateAttr(default=True)  # bound_model reads this and turns LiteLLM's num_retries off
         _qa_default_timeout: bool = PrivateAttr(default=False)  # the timeout is request_timeout(), not the caller's
+        # Thinking can be switched off per request (chat_template_kwargs.enable_thinking, as providers.yaml
+        # testgen_stages.<stage>.thinking does); bound_model sets it for a stage configured with `thinking: true`.
+        _qa_thinking_switch: bool = PrivateAttr(default=False)
+
+        def _qa_thinking_off(self, llm_request: Any) -> Optional[str]:
+            """Send this request without thinking; returns "thinking off", or None when it cannot be switched off here."""
+            if not self._qa_thinking_switch:
+                return None
+            cfg = getattr(llm_request, "config", None)
+            if cfg is None:
+                return None
+            from google.genai import types
+
+            opts = cfg.http_options or types.HttpOptions()
+            # http_options.extra_body replaces the model's extra_body in the request, so carry the model's over.
+            body = {**(self._additional_args.get("extra_body") or {}), **(opts.extra_body or {})}
+            body["chat_template_kwargs"] = {**(body.get("chat_template_kwargs") or {}), "enable_thinking": False}
+            opts.extra_body = body
+            cfg.http_options = opts
+            return "thinking off"
 
         async def generate_content_async(self, llm_request: Any, stream: bool = False):  # type: ignore[override]
             configured = self.model
             candidates = [configured] + [m for m in self._qa_fallbacks if m != configured]
             parent = super().generate_content_async
+            # Streamed even when the caller wants one whole answer, so the connection never sits silent (module doc).
+            inner_stream = stream or stream_requests()
+
+            def request() -> AsyncIterator[Any]:
+                if inner_stream and not stream:
+                    return final_responses(parent(llm_request, stream=True))
+                return parent(llm_request, stream=stream)
             key = str(self._additional_args.get("api_base") or "") or configured
             if self._additional_args.get("timeout") is None:  # timeouts are retried: never wait LiteLLM's 6000 s
                 self._additional_args["timeout"] = request_timeout()
@@ -530,9 +645,12 @@ def fallback_lite_llm(fallback_models: List[str], **kwargs: Any) -> Any:
                 if is_gone(model) and i < len(candidates) - 1:
                     continue
                 llm_request.model = model
+                if is_degraded(model):
+                    self._qa_thinking_off(llm_request)
                 try:
                     last_resp: Optional[Any] = None
-                    async for resp in call_with_retries(lambda: parent(llm_request, stream=stream), llm_request, model, key):
+                    async for resp in call_with_retries(request, llm_request, model, key,
+                                                        degrade=lambda: self._qa_thinking_off(llm_request)):
                         last_resp = resp
                         yield resp
                     # ADK sets usage_metadata on the final LlmResponse when streaming with include_usage=True.

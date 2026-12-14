@@ -317,10 +317,14 @@ def add_live_messages(m: Any, run_dir: Path, res: Dict[str, Any]) -> List[Dict[s
 def requirements_absent_live(m: Any, res: Dict[str, Any]) -> List[str]:
     """Requirements none of whose probed elements is on a live page that loaded (seen live: a product page whose store
     has reviews off; every review target matched nothing, yet cases were planned for them). Only requirements with at
-    least one probed target, every one of them a definite miss (page answered, no element, no reveal, no replacement)."""
+    least one probed target, every one of them a definite miss (page answered, no element, no reveal, no replacement).
+    When a requirement has control targets (link, button, field), they alone decide: a container or a layout element
+    found on the page is no sign that the control the requirement is about is there (seen live: 'clicking View All'
+    mapped to the View All link, absent on the live theme, and to the character list around it, present, so the
+    requirement passed as present)."""
     pages = res.get("pages") or {}
     recs = res.get("targets") or {}
-    by_req: Dict[str, List[bool]] = {}
+    by_req: Dict[str, List[Tuple[bool, bool]]] = {}
     for t in m.targets:
         rec = recs.get(t.id)
         if getattr(t, "runtime", False) or not rec or rec.get("error"):
@@ -330,9 +334,18 @@ def requirements_absent_live(m: Any, res: Dict[str, Any]) -> List[str]:
             continue
         missing = bool(rec.get("matches_nothing")) or (not rec.get("count") and not rec.get("working_locator")
                                                        and not rec.get("reveal"))
+        control = (t.kind or "") in _CONTROL_KINDS
         for rid in t.requirement_ids:
-            by_req.setdefault(rid, []).append(missing)
-    return sorted((r for r, xs in by_req.items() if xs and all(xs)), key=lambda s: (len(s), s))
+            by_req.setdefault(rid, []).append((control, missing))
+
+    def absent(xs: List[Tuple[bool, bool]]) -> bool:
+        controls = [miss for is_control, miss in xs if is_control]
+        return all(controls) if controls else bool(xs) and all(miss for _, miss in xs)
+
+    return sorted((r for r, xs in by_req.items() if xs and absent(xs)), key=lambda s: (len(s), s))
+
+
+_CONTROL_KINDS = {"link", "button", "field"}
 
 
 def _opener_target(m: Any, hidden: Any, rv: Dict[str, Any]) -> Any:

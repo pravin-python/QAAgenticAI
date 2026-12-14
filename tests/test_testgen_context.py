@@ -104,6 +104,23 @@ def test_values_in_page_should_must_be_in_the_cited_code():
     assert values_missing_from_code(req, "nothing here") == ['"This is a required field."', "8"]
 
 
+def test_a_label_the_task_names_is_checked_even_when_contain_lists_it_unquoted():
+    # seen live: the task said "clicking View All returns to the unfiltered brand page"; contain held `View All` (no
+    # quotes), so it was never compared with the cited template, whose live-theme copy had dropped the link
+    def req(quote, contain):
+        return Requirement(id="R1", text=quote, source="task", task_quote=quote, page_should={"contain": contain})
+
+    r = req("Clicking View All returns to the unfiltered brand page", ["View All", "brand list", "?char=A"])
+    assert values_missing_from_code(r, '<ul class="characters-filter"></ul>') == ['"View All"']
+    assert values_missing_from_code(r, "<a><?php echo __('View All'); ?></a>") == []
+    # descriptions, dynamic values and words that merely start a sentence are not labels
+    assert values_missing_from_code(req("Brand list shows every brand", ["Brand list"]), "") == []
+    assert values_missing_from_code(req("then add to cart is enabled", ["add to cart"]), "") == []
+    assert values_missing_from_code(req('Press the "Add to Cart" button', ["Add to Cart"]), "") == ['"Add to Cart"']
+    # change mode (no task quote): unchanged
+    assert values_missing_from_code(Requirement(id="R1", text="t", page_should={"contain": ["View All"]}), "") == []
+
+
 def _brief(reqs, task="The contact form needs a name; an invalid email address is rejected.", urls=()):
     return ContextBrief(run_id="r", project="p", mode="task", task=task, url="https://shop.test/",
                         kb={"snapshot": 1, "commit": C}, stage={}, requirements=reqs, candidate_urls=list(urls))

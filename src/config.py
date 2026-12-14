@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
@@ -9,6 +10,16 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+
+# LiteLLM downloads its model cost map from GitHub when it is first imported; on a slow or offline network that times
+# out and prints a warning. The cost map shipped with the package is enough here, so use it unless the environment
+# or .env says otherwise. Set LITELLM_LOCAL_MODEL_COST_MAP=False to download it again.
+if "LITELLM_LOCAL_MODEL_COST_MAP" not in os.environ:
+    from dotenv import dotenv_values
+
+    os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = (
+        dotenv_values(ROOT_DIR / ".env").get("LITELLM_LOCAL_MODEL_COST_MAP") or "True"
+    )
 
 
 class AppSettings(BaseSettings):

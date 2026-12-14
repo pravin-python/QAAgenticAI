@@ -1613,7 +1613,37 @@ def _element_by_locator(t: UiTarget, rec: Dict[str, Any], els: Dict[str, Dict[st
         hits = [r for r in els.values() if r["file"] in files and _rec_matches(t.locator, r)]
     if not hits:
         hits = [r for r in _requirement_pool(t, els, pack) if r["file"] != rec["file"] and _rec_matches(t.locator, r)]
-    return hits[0] if len(hits) == 1 else None
+    return hits[0] if len(hits) == 1 else _pick_branch_copy(hits, rec)
+
+
+def _copy_key(r: Dict[str, Any]) -> Tuple[Any, ...]:
+    """What tells two scanned elements apart for a locator: the same key is the same element written twice."""
+    return (r.get("file"), str(r.get("tag") or "").lower(), r.get("text"), bool(r.get("text_computed")),
+            tuple(r.get("locators") or []), tuple(sorted(r.get("classes") or [])), r.get("id"), r.get("name"),
+            r.get("type"), r.get("title"), r.get("aria_label"))
+
+
+def _pick_branch_copy(hits: List[Dict[str, Any]], rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Several elements the locator reaches that are one element written in each branch of an if / else (seen live: the
+    A-Z links of a brand filter, once with a search keyword and once without; the locator `link 'A'` reached both, so
+    the model's eid, off by two lines on the '0-9' link, replaced it). Which copy is the eid does not change what the
+    locator finds: the one whose conditions are most like the eid's, then the nearest line. None when the hits differ."""
+    if len(hits) < 2 or len({_copy_key(h) for h in hits}) != 1:
+        return None
+    conds = list(rec.get("shown_when") or [])
+
+    def rank(h: Dict[str, Any]) -> Tuple[int, int]:
+        near = -abs(int(h.get("line") or 0) - int(rec.get("line") or 0)) if h.get("file") == rec.get("file") else -10 ** 6
+        return _condition_likeness(conds, list(h.get("shown_when") or [])), near
+
+    return max(hits, key=rank)
+
+
+def _branch_copy_citations(t: UiTarget, rec: Dict[str, Any], repo: RepoAtCommit) -> List[str]:
+    """Citations of the other copies of `rec` (same element in another branch) that the target's locator reaches."""
+    return [r["citation"] for r in _file_records(repo, rec["file"])
+            if r["eid"] != rec["eid"] and r.get("citation") and _copy_key(r) == _copy_key(rec)
+            and _rec_matches(t.locator, r)]
 
 
 _NAME_STOP = {"field", "input", "button", "link", "form", "page", "box", "text", "element", "message", "area", "selection",
@@ -1886,6 +1916,8 @@ def autofix_map(m: UiMap, brief: ContextBrief, pack: Optional[Dict[str, Any]], r
                     changes.append({"target": t.id, "fix": "eid_follows_locator", "from": t.eid, "to": other["eid"],
                                     "note": f"the locator {t.locator} reaches {other['eid']}, not the eid's element"})
                     t.eid, rec = other["eid"], other
+                    # the same element in the other branch stays cited, so its conditions read 'one of' the branches
+                    t.code += [c for c in _branch_copy_citations(t, other, repo) if c not in t.code]
                 elif _eid_in_doubt(t, rec, repo):  # the eid is used (as before); the model is asked which one it meant
                     conflict = True
                     changes.append({"target": t.id, "fix": "eid_locator_conflict", "from": t.locator, "to": t.eid,
