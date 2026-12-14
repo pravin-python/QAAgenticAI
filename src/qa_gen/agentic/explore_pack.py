@@ -79,7 +79,7 @@ def _scan(repo: RepoAtCommit, path: str) -> List[Dict[str, Any]]:
 
 def clear_caches() -> None:
     """Forget cached scans and indexes (tests that change files between calls)."""
-    for f in (_repo, _scan_cached, _layout_index, _requirejs_map, _live_templates, _dynamic_handles):
+    for f in (_repo, _scan_cached, _layout_index, _requirejs_map, _live_templates, _dynamic_handles, _created_blocks_cached):
         f.cache_clear()
 
 
@@ -389,7 +389,66 @@ def page_template_entries(page_or_handle: str, repo: RepoAtCommit, themes: List[
                             "via": "component", "component": c["component"]})
         if len(out) >= MAX_TEMPLATES_PER_PAGE:
             break
+    # templates the placed templates render through blocks they create in PHP (one level down)
+    for row in list(out):
+        if len(out) >= MAX_TEMPLATES_PER_PAGE:
+            break
+        for tid, line in created_block_templates(row["file"], repo):
+            for f in _tid_files(tid, repo, themes):
+                if f in seen:
+                    continue
+                seen.add(f)
+                out.append({"file": f, "tid": list(tid), "handle": row["handle"], "page_wide": row["page_wide"],
+                            "cite": _cite(row["file"], line, line, repo.commit), "via": "created_by_code",
+                            "created_in": row["file"]})
     return out
+
+
+_CREATE_BLOCK = re.compile(r"""createBlock\(\s*(?:['"]\\?([A-Za-z_][\w\\]*)['"]|\\?([A-Za-z_][\w\\]*)::class)""")
+_SET_TEMPLATE = re.compile(r"""setTemplate\(\s*['"]([^'"]+\.p?html)['"]\s*\)""")
+_CLASS_TEMPLATE = re.compile(r"""(?:\$_template\s*=\s*|setTemplate\(\s*)['"]([^'"]+\.phtml)['"]""")
+
+
+def _class_template(cls: str, repo: RepoAtCommit) -> Optional[Tuple[str, str]]:
+    """(template ref, module) a block class sets for itself (`protected $_template = '...'` or `$this->setTemplate(...)`
+    in its file), for a class of a module of the code (`Vendor\\Module\\Block\\X` -> <module dir>/Block/X.php)."""
+    parts = [p for p in cls.strip("\\").split("\\") if p]
+    if len(parts) < 3:
+        return None
+    module = f"{parts[0]}_{parts[1]}"
+    d = _module_dirs(repo_key(repo)).get(module)
+    if not d:
+        return None
+    m = _CLASS_TEMPLATE.search("\n".join(repo.lines(f"{d}/{'/'.join(parts[2:])}.php") or []))
+    return (m.group(1), module) if m else None
+
+
+@lru_cache(maxsize=2048)
+def _created_blocks_cached(key: Tuple[str, ...], path: str) -> Tuple[Tuple[Tuple[str, str], int], ...]:
+    repo = _repo(key)
+    from src.qa_gen.agentic.themes import template_id
+
+    own = template_id(path, repo)
+    out: List[Tuple[Tuple[str, str], int]] = []
+    for n, line in enumerate(repo.lines(path) or [], 1):
+        for m in _CREATE_BLOCK.finditer(line):
+            cls = m.group(1) or m.group(2)
+            chained = _SET_TEMPLATE.search(line[m.end():])
+            got = (chained.group(1), (own or ("", ""))[0]) if chained else _class_template(cls, repo)
+            tid = _template_ref_tid(got[0], got[1] or cls.replace("\\", "_")) if got else None
+            if tid and (tid, n) not in out:
+                out.append((tid, n))
+    return tuple(out)
+
+
+def created_block_templates(path: str, repo: RepoAtCommit) -> List[Tuple[Tuple[str, str], int]]:
+    """Templates a template renders through blocks it creates in PHP (`$block->getLayout()->createBlock('...\\Name')`,
+    optionally `->setTemplate('X::y.phtml')`): (template id, line of the createBlock call). Layout XML never names them, so
+    without this the fields they draw (a register form's first and last name, date of birth, gender) are on no page (seen
+    live: the registration form mapped without its name fields)."""
+    if repo.repo_dir is None or not is_template(path):
+        return []
+    return list(_created_blocks_cached(_key(repo), path))
 
 
 def page_templates(page_or_handle: str, repo: RepoAtCommit, themes: List[str]) -> List[str]:
@@ -1165,7 +1224,9 @@ class _PackBuilder:
         repo, themes = self.repo, self.themes
         cited = _cited(r)
         out: Dict[str, Any] = {"id": r.id, "status": r.status, "pages": [], "handles": [], "templates": [], "cited_eids": [],
-                               "eids": [], "forms": [], "widgets": [], "toggles": [], "notes": []}
+                               "eids": [], "forms": [], "widgets": [], "toggles": [], "notes": [],
+                               "words": sorted(requirement_words(f"{r.text or ''} {getattr(r, 'task_quote', '') or ''}")),
+                               "kind_words": sorted({w.lower() for w in re.findall(r"[A-Za-z]+", r.text or "")} & set(_TAG_WORDS))}
         templates: List[Tuple[str, str]] = []  # (live file, why)
         handles: List[str] = []
         live_cited: List[str] = []
@@ -1357,6 +1418,91 @@ def _row(rec: Dict[str, Any]) -> Dict[str, Any]:
     return row
 
 
+# words of a requirement that say nothing about WHICH element (actions, page words, kinds of things)
+_RELEVANCE_STOP = {"the", "and", "for", "with", "when", "then", "that", "this", "into", "from", "under", "over", "after",
+                   "before", "shows", "show", "shown", "displays", "display", "click", "clicking", "clicks", "enter",
+                   "entering", "submit", "submitting", "submits", "type", "typing", "opens", "open", "goes", "navigates",
+                   "navigate", "returns", "page", "pages", "form", "field", "fields", "box", "value", "values", "message",
+                   "messages", "error", "errors", "button", "link", "blocks", "client", "side", "valid", "invalid", "empty",
+                   "test", "user", "users", "should", "must", "will", "are", "not", "non", "same", "again", "please", "its",
+                   "into", "only", "any", "all", "each", "every", "one", "has", "have", "was", "were", "been", "but",
+                   "able", "can", "via", "using", "there", "their", "your", "you", "required", "requires", "enabled"}
+_TAG_WORDS = {"link": {"a"}, "button": {"button", "a", "input"}, "checkbox": {"input"}, "dropdown": {"select"},
+              "select": {"select"}, "textarea": {"textarea"}, "field": {"input", "select", "textarea"},
+              "box": {"input", "textarea", "select"}, "form": {"form"}, "tab": {"a", "li", "div"}, "image": {"img"}}
+
+
+def requirement_words(text: str) -> set:
+    """The words of a requirement that can name an element ('Back', 'Confirm', 'Password', 'GDPR', 'First', 'Name'). A
+    quoted message ("Please enter a valid email address (Ex: johndoe@domain.com).") is what the site says, not a name
+    of an element: its words are left out. A quoted short label ('Go back', "Add to Cart") names one and is kept."""
+    def drop_message(mt: "re.Match[str]") -> str:
+        inner = mt.group(0)[1:-1].strip()
+        sentence = bool(re.search(r"[.!?]\)?$", inner)) or len(inner.split()) > 4
+        return " " if sentence else f" {inner} "
+    bare = re.sub(r"\"[^\"]*\"|“[^”]*”|(?<![A-Za-z])'[^']+'(?![A-Za-z])", drop_message, text or "")
+    return {w.lower() for w in re.findall(r"[A-Za-z][A-Za-z0-9]{2,}", bare)} - _RELEVANCE_STOP
+
+
+def _element_words(rec: Dict[str, Any]) -> set:
+    parts = [rec.get(k) for k in ("text", "label", "placeholder", "title", "aria_label", "id", "name", "testid")]
+    parts += list(rec.get("classes") or [])
+    text = " ".join(str(p) for p in parts if p)
+    return {w.lower() for w in re.findall(r"[A-Za-z][A-Za-z0-9]{2,}", re.sub(r"[-_\[\]]", " ", text))}
+
+
+def _same_word(a: str, b: str) -> bool:
+    """'confirm' ~ 'confirmation', 'qty' ~ 'quantity', 'pass' ~ 'password': equal, a prefix of 4+ letters, or an
+    abbreviation (a short word with no vowel, its letters in order: 'qty', 'pwd', 'btn'; not 'com', not 'add')."""
+    if a == b:
+        return True
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    if len(short) >= 4 and long_.startswith(short):
+        return True
+    if len(short) <= 4 and short[0] == long_[0] and not re.search(r"[aeiou]", short):
+        it = iter(long_)
+        return all(ch in it for ch in short)
+    return False
+
+
+_CONTROL_TAGS = ("input", "select", "textarea", "button")
+_WRAPPERS_READ = 3
+
+
+def relevance(words: Any, req_text_kinds: Any, rec: Dict[str, Any]) -> float:
+    """How strongly an element's own words (text, label, placeholder, title, id, name, classes) match a requirement's
+    words; a kind the requirement names ('link', 'checkbox') that the element's tag can be adds a little."""
+    have = _element_words(rec)
+    score = float(sum(1 for w in words if any(_same_word(w, h) for h in have)))
+    if not score and rec.get("tag") in _CONTROL_TAGS:
+        # a control whose id/name the template computes (`id="<?= $block->getFieldId('firstname') ?>"`) has no words
+        # of its own: it takes those of its nearest wrappers (`div.field.field-name-firstname`), and a little more so
+        # it ranks above the wrapper itself
+        for anc in (rec.get("ancestors") or [])[:_WRAPPERS_READ]:
+            near = {w.lower() for w in re.findall(r"[A-Za-z][A-Za-z0-9]{2,}", re.sub(r"[-_.#\[\]]", " ", anc))}
+            got = float(sum(1 for w in words if any(_same_word(w, h) for h in near)))
+            if got:
+                score = got + 0.25
+                break
+    if score and any(rec.get("tag") in tags for k, tags in _TAG_WORDS.items() if k in req_text_kinds):
+        score += 0.5
+    return score
+
+
+def _relevant(req: Dict[str, Any], pack: Dict[str, Any], eids: List[str]) -> Dict[str, float]:
+    els = pack.get("elements", {})
+    words = set(req.get("words") or [])
+    kinds = {w for w in _TAG_WORDS if w in words or w in (req.get("kind_words") or [])}
+    if not words:
+        return {}
+    out = {}
+    for e in eids:
+        sc = relevance(words, kinds, els.get(e, {}))
+        if sc >= 1:
+            out[e] = sc
+    return out
+
+
 def _rank(req: Dict[str, Any], pack: Dict[str, Any]) -> List[str]:
     """Element order for one requirement: cited lines, then root elements of the widgets bound to its fields and its
     linked forms; then by template rank (see `_PackBuilder.requirement`), taking templates of the same rank in turn
@@ -1386,11 +1532,16 @@ def _rank(req: Dict[str, Any], pack: Dict[str, Any]) -> List[str]:
         for i, e in enumerate(sorted(lst, key=group)):
             pos[e] = i
 
-    def key(eid: str) -> Tuple[int, int, int, int, str]:
+    # elements whose own words match the requirement's ('Back' for "Clicking the Back link", 'First Name' for "required
+    # fields (First Name, ...)") come next: without this a link or a field drawn by a child template ranked after
+    # every form control and was cut from the prompt (seen live: the explorer never saw the Back link it was asked for)
+    rel = _relevant(req, pack, all_eids)
+
+    def key(eid: str) -> Tuple[int, float, int, int, int, str]:
         p = eid_parts(eid)[0]
-        top = 0 if eid in cited else 1 if eid in first else 2
+        top = 0 if eid in cited else 1 if eid in first else 2 if eid in rel else 3
         rank, order = torder.get(p, (3, 10 ** 6))
-        return top, rank, pos.get(eid, 0), order, eid
+        return top, -rel.get(eid, 0.0), rank, pos.get(eid, 0), order, eid
 
     return sorted(all_eids, key=key)
 
@@ -1448,7 +1599,8 @@ def pack_for_prompt(pack: Dict[str, Any], max_chars: int = 24000) -> Dict[str, A
         })
     used_forms = sorted({fe for q in reqs for fe in q["forms"]})
     keep = {rid: list(v) for rid, v in ranked.items()}
-    # never trimmed: the elements of the lines stage 1 cited and the roots of the widgets bound to its fields
+    # never trimmed: the elements of the lines stage 1 cited and the roots of the widgets bound to its fields. The
+    # elements the requirement names come next in the ranking, so the trim (which cuts from the end) reaches them last.
     must: Dict[str, set] = {}
     for r in pack.get("requirements", []):
         must[r["id"]] = set(r.get("cited_eids", [])) | {e for w in r.get("widgets", []) if not w.get("nested")

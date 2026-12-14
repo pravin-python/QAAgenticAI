@@ -160,8 +160,37 @@ def ui_scan(project_id: str, path: str, around_line: int = 0) -> Dict[str, Any]:
     return scan_for_agent(ctx["repo"], path, ctx["themes"], ctx["configured"], around_line)
 
 
+# A model sometimes writes a word for `kind` / `locator_basis` that is not in the schema's enum but clearly means one
+# of its values (HTML/DOM vocabulary a model reaches for naturally: "fieldset", "dropdown", "textarea", ...). Fixing
+# this ourselves is more reliable than a repair turn: a small/fast model asked to retry often repeats the exact same
+# word verbatim (it is not "wrong JSON" to it), which is what actually happened live - the explorer failed twice in a
+# row on `kind: "fieldset"`. This coercion works for any site or task; a word not listed here still goes through
+# ExplorerOutput's own validation (and the repair turn), nothing is silently invented.
+_KIND_SYNONYMS = {
+    "fieldset": "form", "input": "field", "textarea": "field", "select": "field", "checkbox": "field",
+    "radio": "field", "radiobutton": "field", "dropdown": "field", "textbox": "field", "text_input": "field",
+    "image": "element", "icon": "element", "text": "element", "span": "element", "div": "element", "label": "element",
+    "table": "list", "ul": "list", "ol": "list", "grid": "list", "anchor": "link", "hyperlink": "link",
+    "section": "element", "container": "element", "modal": "element", "dialog": "element", "popup": "element",
+}
+_LOCATOR_BASIS_SYNONYMS = {"id": "css", "selector": "css", "xpath": "css", "text": "semantic", "role": "semantic"}
+
+
+def _normalize_target_enums(data: Dict[str, Any]) -> Dict[str, Any]:
+    for t in data.get("targets") or []:
+        if not isinstance(t, dict):
+            continue
+        k = str(t.get("kind") or "").strip().lower()
+        if k in _KIND_SYNONYMS:
+            t["kind"] = _KIND_SYNONYMS[k]
+        b = str(t.get("locator_basis") or "").strip().lower()
+        if b in _LOCATOR_BASIS_SYNONYMS:
+            t["locator_basis"] = _LOCATOR_BASIS_SYNONYMS[b]
+    return data
+
+
 def parse_output(text: str) -> ExplorerOutput:
-    return ExplorerOutput.model_validate(extract_json(text))
+    return ExplorerOutput.model_validate(_normalize_target_enums(extract_json(text)))
 
 
 def build_explorer(project_id: str, log: CallLog, provider_name: Optional[str] = None, model_name: Optional[str] = None) -> Any:
@@ -356,8 +385,7 @@ def explore(project_id: str, brief: ContextBrief, validate: Validate, provider_n
         out = _parse_or_none(await turn(prompt), info)
         if out is None:  # one repair turn for unparseable output, with the tools really removed (not only asked)
             force_final(log, "the reply must be the JSON object")
-            out = _parse_or_none(await turn(
-                "Your reply was not the JSON object described. Reply with ONLY that JSON object now, no tool calls."), info)
+            out = _parse_or_none(await turn(_repair_prompt(info["errors"][-1]["error"])), info)
         return out
 
     async def flow(turn: Any) -> Optional[ExplorerOutput]:
@@ -378,7 +406,13 @@ def explore(project_id: str, brief: ContextBrief, validate: Validate, provider_n
             if revised is None:
                 break
             n += 1
+            before = sorted(check.issues)
             check = evaluate(revised, n)
+            if sorted(check.issues) == before:
+                # the same problems after a revision: more rounds repeat them (seen live: one unfixable warning sent
+                # back three times), so stop and keep the best answer
+                info["stopped_unchanged"] = n
+                break
         return best["out"]
 
     try:
@@ -399,6 +433,15 @@ def explore(project_id: str, brief: ContextBrief, validate: Validate, provider_n
     info["time"] = deadline.summary()
     info["seconds"] = round(time.perf_counter() - t0, 1)
     return out, info
+
+
+def _repair_prompt(error: str) -> str:
+    """Tell the model exactly what was wrong (the field, the bad value, what is allowed), not just "retry" - a generic
+    retry prompt often gets the identical bad reply back (seen live: `kind: "fieldset"` twice in a row), because the
+    model does not know what to change. Mirrors designer.py's `repair_prompt`."""
+    return ("Your reply was not the JSON object described. The parser said:\n" + error[:600] +
+            "\n\nReply with ONLY the corrected JSON object now (fix the field(s) named above; keep everything else "
+            "the same), no tool calls.")
 
 
 def _parse_or_none(reply: str, info: Dict[str, Any]) -> Optional[ExplorerOutput]:

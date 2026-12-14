@@ -258,6 +258,19 @@ def literal_fragments(expected: str, kind: str) -> List[str]:
     return out
 
 
+_HIDDEN_INPUT = re.compile(r'type\s*=\s*["\']hidden["\']|\bhidden\s+(?:field|input)\b', re.I)
+
+
+def _is_native_hidden_input(t: Optional[UiTarget]) -> bool:
+    """True for a `<input type="hidden">` target (a CSRF token, a product/form id, ...): invisible on every page
+    load by design, on any site, not something a user action ever reveals."""
+    if t is None or t.kind != "field":
+        return False
+    if (t.constraints or {}).get("type", "").lower() == "hidden":
+        return True
+    return bool(_HIDDEN_INPUT.search(" ".join([t.locator or "", t.name or "", *t.code])))
+
+
 def _structural(a: Assertion) -> bool:
     """Values that need no source text: "at least one" / "more than zero" counts and a 200 page status."""
     v = _expected_str(a.expected) if a.expected is not None else ""
@@ -445,10 +458,13 @@ def _check_source(a: Assertion, case: TestCase, cx: _Ctx, out: Dict[str, List[An
     # do NOT reject the case.
     _BEHAVIOUR_KINDS = {"visible", "hidden", "enabled", "disabled", "focused"}
     _NO_TEXT_ATTRIBUTE = a.kind == "attribute" and not (a.expected and re.search(r"[a-zA-Z]", str(a.expected or "")))
-    # Only auto-promote when source is blank (the designer forgot to fill it), not when it is
-    # explicitly wrong (e.g. "observed" / "live site").  An explicit non-task/non-kb source is still a problem.
+    # A behaviour/structural assertion has no literal to cite (the kind itself, not any text value, is what is
+    # checked), so neither a KB citation nor a literal task quote is required for it. This holds whether the
+    # designer left source blank (we fill it in) or wrote source:"task" itself with a ref that merely describes
+    # the check instead of quoting the task - either way there is nothing to quote.
+    _no_citation_needed = a.kind in _BEHAVIOUR_KINDS or _NO_TEXT_ATTRIBUTE or _structural(a)
     _auto_promoted = False
-    if src == "" and (a.kind in _BEHAVIOUR_KINDS or _NO_TEXT_ATTRIBUTE or _structural(a)):
+    if src == "" and _no_citation_needed:
         a.source = "task"
         # Use the task text itself as the ref so the quote check below passes
         a.ref = a.ref or cx.brief.task[:120]
@@ -468,9 +484,10 @@ def _check_source(a: Assertion, case: TestCase, cx: _Ctx, out: Dict[str, List[An
         quotes = [cx.req[r].task_quote for r in case.requirement_ids if r in cx.req and cx.req[r].task_quote]
         text = task_span(a.ref, cx.brief.task) or next((t for t in (task_span(a.ref, q) for q in quotes) if t), None)
         if text is None:
-            # For auto-promoted behaviour assertions, the ref may not be a quote of the task.
-            # Skip the quote check only for those; an explicit source:"task" with a bad ref still fails.
-            if not _auto_promoted:
+            # For a behaviour/structural assertion the ref need not be a literal quote of the task (there is no
+            # text to quote); skip the check for those, whether we auto-promoted source or the designer wrote
+            # source:"task" itself. An explicit source:"task" on a value-bearing assertion with a bad ref still fails.
+            if not (_auto_promoted or _no_citation_needed):
                 out["problems"].append(_problem(case, "task_quote_not_in_task", item,
                                                 f"ref {a.ref!r} is not a quote of the task"))
                 return
@@ -728,6 +745,10 @@ def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
     def hidden_on_load(t: Optional[UiTarget], item: str) -> None:
         live = getattr(t, "live", None) or {}
         if t is None or opened["done"] or not (live.get("count") and live.get("visible") is False):
+            return
+        if _is_native_hidden_input(t):
+            # A `type="hidden"` field (CSRF token, product id, ...) is invisible by design on every load: no click
+            # ever reveals it, so this is not the "flyout/menu hidden until opened" case the gate exists for.
             return
         how = (live.get("reveal") or {}).get("label") or "its opener"
         out["problems"].append(_problem(case, "hidden_on_load", item,
@@ -1188,8 +1209,17 @@ def _autofix_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
                                                               f"{attr}: kind -> 'accessible_name'")
                 a.kind = "accessible_name"
             else:
-                fixed("field_text_to_value", a.id, f"{a.kind} on input {t.id} reads no text: kind -> 'value'")
-                a.kind = "value"
+                # a message about the field (its validation error) is in its own element when stage 2 found one: read it
+                # there; the field's value is what was typed (seen live: "expected 'Please enter a valid email address',
+                # actual 'invalid-email'" reported as an app bug)
+                msg = next((x for x in cx.idx.targets.values() if x.kind == "message" and x.for_target == t.id), None)
+                if msg is not None:
+                    fixed("field_text_to_message", a.id, f"{a.kind} on input {t.id} reads no text; its message is "
+                                                          f"{msg.id}: target -> {msg.id}")
+                    a.target, a.locator = msg.id, msg.locator
+                else:
+                    fixed("field_text_to_value", a.id, f"{a.kind} on input {t.id} reads no text: kind -> 'value'")
+                    a.kind = "value"
 
     if cx.obligations:
         known = {o.id for o in cx.obligations}

@@ -27,7 +27,8 @@ from src.qa_gen.agentic.models import ContextBrief, ExplorerOutput, UiMap
 STAGE_GOAL = "Find, from the KB only, where and how to exercise each requirement: page, path, elements, locators, conditions"
 # validation keys that make `validation.ok` false (the same set validate_ui_map uses); they rank the rounds
 BLOCKING_KEYS = ("targets_rejected", "not_in_live_theme", "locators_unparsed", "locators_not_in_code", "no_template_cited",
-                 "templates_not_on_page", "requirements_not_mapped", "unknown_requirement_ids", "pages_not_in_brief")
+                 "templates_not_on_page", "targets_share_locator", "requirements_not_mapped", "unknown_requirement_ids",
+                 "pages_not_in_brief")
 
 
 def load_brief(path: Path) -> ContextBrief:
@@ -199,7 +200,11 @@ def run_explore(run_path: Path, provider_name: Optional[str] = None, model_name:
         errors = [e["error"] for e in (info.get("errors") or []) if e.get("error", "").startswith("explorer ")]
         if out is None:
             out = ExplorerOutput(targets=[])
-            stage["failed"] = errors[-1] if errors else "the explorer never returned valid JSON"
+            parse_errs = [e["error"] for e in (info.get("errors") or []) if e.get("error") and not e["error"].startswith("explorer ")]
+            # Say what actually went wrong (e.g. a bad enum value), not a generic "not valid JSON" - the reply was
+            # valid JSON every time this was seen live; it failed the schema, and the real error is more useful here
+            # than in parse_errors alone, which this failure message otherwise duplicates without explaining.
+            stage["failed"] = errors[-1] if errors else (parse_errs[-1] if parse_errs else "the explorer never returned valid JSON")
         elif errors:
             stage["stopped_early"] = errors[-1]
         m, _issues, _fixed = check_output(out, brief, stage, repo, ledger, themes, pack)
@@ -217,6 +222,8 @@ def run_explore(run_path: Path, provider_name: Optional[str] = None, model_name:
                  tool_calls=len(info.get("kb_calls") or []), repeat_reads_skipped=info.get("repeat_reads_skipped", 0),
                  repeated_calls_blocked=stats.get("repeated_calls_blocked", 0), final_forced=info.get("final_forced"),
                  time=info.get("time"), parse_errors=info.get("errors") or [])
+    if info.get("stopped_unchanged"):
+        stage["stopped_unchanged_after_round"] = info["stopped_unchanged"]
     m.stage = stage
     m.kb_calls = info.get("kb_calls") or []
     return {"ui_map": m, "path": str(write_map(m, run_dir)), "run_dir": str(run_dir)}

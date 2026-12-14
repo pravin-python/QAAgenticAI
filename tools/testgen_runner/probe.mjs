@@ -11,7 +11,7 @@ const [inFile, outFile] = process.argv.slice(2);
 const cfg = JSON.parse(fs.readFileSync(inFile, 'utf8'));
 const hosts = new Set((cfg.hosts || []).map((h) => h.toLowerCase()));
 const out = { pages: {}, targets: {} };
-const NAV_MS = 25000;
+const NAV_MS = Number(process.env.PROBE_NAV_MS || 60000);
 
 const browser = await chromium.launch({ headless: true });
 try {
@@ -25,7 +25,7 @@ try {
     const url = new URL(pg.path, cfg.base).toString();
     let status = null, error = null;
     try {
-      const resp = await page.goto(url, { waitUntil: 'load', timeout: NAV_MS });
+      const resp = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: NAV_MS });
       status = resp ? resp.status() : null;
       await page.waitForTimeout(1500); // late scripts that hide or move things
     } catch (e) { error = String(e.message || e).split('\n')[0]; }
@@ -33,7 +33,7 @@ try {
     let dirty = false;  // a click of an earlier target changed the page: every target is judged on a freshly loaded page
     for (const t of pg.targets || []) {
       if (dirty && !error) {
-        try { await page.goto(url, { waitUntil: 'load', timeout: NAV_MS }); await page.waitForTimeout(1000); } catch { /* judged as is */ }
+        try { await page.goto(url, { waitUntil: 'domcontentloaded', timeout: NAV_MS }); await page.waitForTimeout(1000); } catch { /* judged as is */ }
         dirty = false;
       }
       const rec = { count: 0, visible: false, reveal: null, error: null };
@@ -91,7 +91,7 @@ try {
     for (const sel of openers) {
       if (!open.length || error) break;
       try {
-        await page.goto(url, { waitUntil: 'load', timeout: NAV_MS });
+        await page.goto(url, { waitUntil: 'domcontentloaded', timeout: NAV_MS });
         await page.waitForTimeout(1000);
         await page.locator(sel).first().click({ timeout: 3000 });
         await page.waitForTimeout(700);
@@ -122,6 +122,53 @@ try {
           }
         }
       } catch { /* leave them as seen */ }
+    }
+    // targets the map's locator still does not find: try its alternatives and the same control written in other
+    // templates (`candidates`, from code) on a fresh page; one locator that finds exactly one element replaces it. Without
+    // this a wrong locator on a page with no openers was never retried nor reported (seen live: a header login field
+    // mapped on the login page, count 0, no note)
+    const lost = (pg.targets || []).filter((t) => { const r = out.targets[t.id]; return r && !r.error && r.count === 0 && !r.working_locator; });
+    if (lost.length && !error) {
+      try { await page.goto(url, { waitUntil: 'domcontentloaded', timeout: NAV_MS }); await page.waitForTimeout(1000); } catch { /* judged as is */ }
+      for (const t of lost) {
+        const r = out.targets[t.id];
+        const tries = [...(t.alternatives || []).map((l) => ({ locator: l, from: 'alternative' })),
+          ...(t.candidates || []).map((c, i) => ({ locator: c.locator, from: 'code_candidate', candidate: i }))];
+        let found = null;
+        for (const wantVisible of [true, false]) {
+          for (const c of tries) {
+            try {
+              const al = new Function('page', `return (${c.locator});`)(page);
+              if ((await al.count()) === 1 && (!wantVisible || (await al.first().isVisible()))) { found = c; break; }
+            } catch { /* next */ }
+          }
+          if (found) break;
+        }
+        if (found) {
+          const al = new Function('page', `return (${found.locator});`)(page);
+          r.working_locator = found.locator; r.working_from = found.from;
+          if (found.candidate !== undefined) r.candidate = found.candidate;
+          r.count = 1; r.visible = await al.first().isVisible().catch(() => false);
+          if (r.visible) r.disabled = await al.first().isDisabled().catch(() => false);
+          delete r.matches_nothing;
+        } else {
+          r.matches_nothing = true;
+        }
+      }
+    }
+    // what the live page says a field is: its id and name (a template may compute them: `getFieldId('firstname')`)
+    // and whether it is validated (`required`, aria-required, a `required-entry` class, data-validate). The stage uses
+    // them for the validation message a script writes next to it (id + '-error'), which code alone cannot name then
+    for (const t of (pg.targets || [])) {
+      const r = out.targets[t.id];
+      if (t.kind !== 'field' || !r || r.error || !r.count) continue;
+      try {
+        const loc = new Function('page', `return (${r.working_locator || t.locator});`)(page);
+        r.attrs = await loc.first().evaluate((el) => ({
+          id: el.id || null, name: el.getAttribute('name'), type: (el.getAttribute('type') || el.tagName || '').toLowerCase(),
+          cls: el.getAttribute('class'), required: el.required === true || el.getAttribute('aria-required') === 'true',
+          validate: el.getAttribute('data-validate') }), null, { timeout: 3000 });
+      } catch { /* left out */ }
     }
     await ctx.close();
   }

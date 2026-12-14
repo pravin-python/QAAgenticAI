@@ -175,13 +175,34 @@ def _sibling_templates(path: str, repo: RepoAtCommit, configured: Optional[str])
     return out[:MAX_SIBLINGS]
 
 
+def _placed_on_page(path: str, handle: Optional[str], repo: RepoAtCommit) -> bool:
+    """Can layout put template `path` on the page whose layout handle is `handle`? True whenever that is not known (no
+    handle, no layout placement found for the template: a block may render it from code)."""
+    from src.qa_gen.agentic.context_checks import repo_key
+    from src.qa_gen.agentic.themes import template_id
+
+    if handle is None or repo.repo_dir is None or not is_template(path):
+        return True
+    tid = template_id(path, repo)
+    handles = _template_handles(repo_key(repo)).get(tid) if tid else None
+    if not handles:
+        return True
+    added = code_added_handles(repo_key(repo))
+    return handle in handles or any(_PAGE_WIDE_HANDLES.match(h) or (h in added and code_handle_applies(added[h], handle))
+                                    for h in handles)
+
+
 def _unique_among_siblings(t: UiTarget, element: Dict[str, Any], file_elements: List[Dict[str, Any]], path: str,
-                           repo: RepoAtCommit, scans: _Scans, configured: Optional[str], v: Dict[str, List[Any]]) -> None:
+                           repo: RepoAtCommit, scans: _Scans, configured: Optional[str], v: Dict[str, List[Any]],
+                           page_handle_: Optional[str] = None) -> None:
     """A locator that also matches in another template of the module is not unique on the page: scope it to the nearest
     ancestor of the element that the other templates do not have. Id locators are checked too (seen live: one id
-    written in two templates of the page), but only against the same id."""
+    written in two templates of the page), but only against the same id. Only templates that layout can place on the
+    target's own page count: the same id in the register and the forgot-password forms is no clash (seen live: that
+    warning came back unchanged in every revision round, since no locator can fix it, and scoped locators needlessly)."""
     by_id = t.locator.strip().startswith("page.locator('#")
-    others = [(p, match_locator(t.locator, scans.get(p) or [])["matches"]) for p in _sibling_templates(path, repo, configured)]
+    others = [(p, match_locator(t.locator, scans.get(p) or [])["matches"]) for p in _sibling_templates(path, repo, configured)
+              if _placed_on_page(p, page_handle_, repo)]
     if by_id:
         others = [(p, [e for e in hit if e.get("id") and e.get("id") == element.get("id")]) for p, hit in others]
     others = [(p, hit) for p, hit in others if hit]
@@ -196,6 +217,18 @@ def _unique_among_siblings(t: UiTarget, element: Dict[str, Any], file_elements: 
             t.alternatives = _merge([t.locator], t.alternatives)
             t.locator = cand
             return
+    # no ancestor tells them apart: another locator of the same element may (its id or name where the other copy has none)
+    for o in locators_for(element):
+        cand = o["playwright"]
+        if cand == t.locator or match_locator(cand, file_elements)["matches"] != [element]:
+            continue
+        if not any(match_locator(cand, scans.get(p) or [])["matches"] for p, _ in others):
+            v["locators_scoped"].append({"target": t.id, "from": t.locator, "to": cand, "because_also_in": shared})
+            t.alternatives = _merge([t.locator], t.alternatives)
+            t.locator = cand
+            return
+    # code found no locator that only this copy has, and the model has the same evidence: a doubt the live probe settles
+    # (it counts the matches on the real page), not a revision issue (seen live: sent back unchanged in every round)
     v["locators_shared_with_other_templates"].append({"target": t.id, "locator": t.locator, "also_in": shared})
 
 
@@ -739,7 +772,8 @@ def _templates_on_page(t: UiTarget, brief: ContextBrief, repo: RepoAtCommit, v: 
 
 
 def check_target(t: UiTarget, repo: RepoAtCommit, ledger: Optional[EvidenceLedger], scans: _Scans,
-                 theme_list: List[str], configured: Optional[str], v: Dict[str, List[Any]]) -> bool:
+                 theme_list: List[str], configured: Optional[str], v: Dict[str, List[Any]],
+                 page_handle_: Optional[str] = None) -> bool:
     """Check and repair one target in place; append findings to `v`. False = reject the target."""
     # 1. citations
     kept: List[str] = []
@@ -818,6 +852,14 @@ def check_target(t: UiTarget, repo: RepoAtCommit, ledger: Optional[EvidenceLedge
         t.locator_basis = "unknown"
         return True
 
+    # 4. the element must be able to be what the target says (a 'button' that is a <div> wrapper is the wrong element); a
+    # script-bound element (onclick, data-mage-init, data-bind, data-role) is a real click target whatever its tag
+    if kind_fits(t.kind, element) is False and not (
+            t.kind in {"button", "link"} and any(element.get(k) for k in ("onclick", "mage_init", "data_bind"))):
+        hidden = str(element.get("type") or "").lower() == "hidden"
+        v["targets_kind_mismatch"].append({"target": t.id, "kind": t.kind, "tag": element.get("tag"), "locator": t.locator,
+                                           **({"hidden_input": True} if hidden else {})})
+
     # 5. a better locator of the same element
     # only to a written selector (test id, id, name, aria-label), or from a bare CSS class to role + name: a text or
     # placeholder is not steadier than what the model chose
@@ -835,24 +877,40 @@ def check_target(t: UiTarget, repo: RepoAtCommit, ledger: Optional[EvidenceLedge
 
     # 6. scope to the form
     res = match_locator(t.locator, file_elements)
+    base = t.locator
     if element.get("form") and kind not in {"testid", "id"} and not res["scoped"] and t.locator.strip().startswith("page."):
         scoped = scope_to(element["form"], t.locator)
         if match_locator(scoped, file_elements)["matches"]:
             v["locators_scoped"].append({"target": t.id, "from": t.locator, "to": scoped})
             t.alternatives = _merge([t.locator], t.alternatives)
             t.locator = scoped
-    elif kind not in {"testid", "id"}:
+    if kind not in {"testid", "id"}:
         # elements in other branches of an if / else are never on the page together: only the same conditions count
         # an element whose text is computed matches any name: it is a duplicate only of another computed one
-        same = sorted({e["line"] for e in res["matches"] if e.get("shown_when") == element.get("shown_when")
-                       and (not e.get("text_computed") or element.get("text_computed"))})
+        def same_lines(loc: str) -> List[int]:
+            return sorted({e["line"] for e in match_locator(loc, file_elements)["matches"]
+                           if e.get("shown_when") == element.get("shown_when")
+                           and (not e.get("text_computed") or element.get("text_computed"))})
+
+        same = same_lines(t.locator)
         if len(same) > 1:
-            v["locators_ambiguous_in_file"].append({"target": t.id, "locator": t.locator, "lines": same[:10]})
+            # several elements of the template match (two inputs of one form, both `input.input-text`, their ids
+            # computed): the nearest ancestor that only this one is inside (`div.field-name-firstname`)
+            for anc in element.get("ancestors", []):
+                cand = scope_to(anc, base)
+                if element in match_locator(cand, file_elements)["matches"] and same_lines(cand) == [element["line"]]:
+                    v["locators_scoped"].append({"target": t.id, "from": t.locator, "to": cand,
+                                                 "because": f"several elements of its template match (lines {same[:10]})"})
+                    t.alternatives = _merge([t.locator], t.alternatives)
+                    t.locator = cand
+                    break
+            else:
+                v["locators_ambiguous_in_file"].append({"target": t.id, "locator": t.locator, "lines": same[:10]})
 
     # 6b. the same markup in another template of the module (a block that can be on the same page); an id too, since
     # an id is not always unique on a live page
     if kind != "testid":
-        _unique_among_siblings(t, element, file_elements, element_path, repo, scans, configured, v)
+        _unique_among_siblings(t, element, file_elements, element_path, repo, scans, configured, v, page_handle_)
 
     # 7. conditions: from every cited element the locator reaches. Two citations in the two branches of an if / else
     # are alternatives, not a conjunction: keep what all branches share and list the rest as "one of"
@@ -895,6 +953,177 @@ def _has_routes(repo: RepoAtCommit) -> bool:
     return repo.repo_dir is not None and repo.head_matches and bool(route_table(repo_key(repo)))
 
 
+def _merge_same_element(targets: List[UiTarget], v: Dict[str, List[Any]]) -> List[UiTarget]:
+    """Targets on the same page with the same locator name one element. Of the same kind they are one target (requirement
+    ids, steps, conditions, citations and notes merged into the first). Of different kinds one of them names the wrong
+    element: reported (blocking), since a test would act on the wrong thing (seen live: a 'Back link' target holding the
+    'Create an Account' button's locator, so the case clicked submit and the URL check failed as an 'app bug')."""
+    groups: Dict[Tuple[str, str], List[UiTarget]] = {}
+    for t in targets:
+        if t.locator:
+            groups.setdefault((_norm_page(t.page), re.sub(r"\s+", "", t.locator)), []).append(t)
+    drop: set = set()
+    for ts in groups.values():
+        if len(ts) < 2:
+            continue
+        if len({t.kind for t in ts}) == 1:
+            keep = ts[0]
+            for o in ts[1:]:
+                keep.requirement_ids = list(dict.fromkeys([*keep.requirement_ids, *o.requirement_ids]))
+                keep.navigation = _merge(keep.navigation, o.navigation)
+                keep.state = _merge(keep.state, o.state)
+                keep.shown_when = _merge(keep.shown_when, o.shown_when)
+                keep.code = _merge(keep.code, o.code)
+                keep.alternatives = _merge(keep.alternatives, [a for a in o.alternatives if a != keep.locator])
+                if o.note and o.note not in (keep.note or ""):
+                    keep.note = f"{keep.note} | {o.note}" if keep.note else o.note
+                drop.add(id(o))
+            v["targets_merged"].append({"target": keep.id, "merged": [o.id for o in ts[1:]], "locator": keep.locator})
+        else:
+            ids = [t.id for t in ts]
+            for t in ts:
+                v["targets_share_locator"].append({"target": t.id, "group": ids, "locator": t.locator,
+                                                   "names": [f"{x.id} ({x.kind} '{x.name}')" for x in ts]})
+    return [t for t in targets if id(t) not in drop]
+
+
+# a requirement about what the user is told: only then is a field's validation message a target
+_MESSAGE_WORDS = re.compile(r"\b(error|message|valid|invalid|required|reject|warn|mismatch|match|same value|minimum|maximum)",
+                            re.I)
+_ERROR_ID = re.compile(r"""idOrName\(\s*\w+\s*\)\s*\+\s*['"](-[\w-]+)['"]""")
+_PLAIN_ID = re.compile(r"^[A-Za-z_][\w-]*$")
+_CHECKABLE = {"checkbox", "radio"}
+
+
+@lru_cache(maxsize=8)
+def _validator_message_id(repo_key_: Tuple[str, ...]) -> Optional[Tuple[str, str]]:
+    """(id suffix, citation) of the client-side validator in the code that writes each field's message in an element of
+    its own, whose id is the field's id (a checkbox or radio: its name) plus a suffix: jQuery Validate's
+    `idOrName(element) + '-error'`, used by Magento and many other sites. None when the code holds no such validator:
+    then no message element is assumed (nothing is invented)."""
+    import subprocess
+
+    from src.qa_gen.agentic.context_checks import _repo_from_key
+
+    repo = _repo_from_key(repo_key_)
+    if repo.repo_dir is None:
+        return None
+    in_git = (repo.repo_dir / ".git").exists() and bool(repo.commit)
+    args = ["git", "-C", str(repo.repo_dir), "grep", *([] if in_git else ["--no-index"]), "-n", "-E",
+            r"idOrName\(\s*\w+\s*\)\s*\+\s*['\"]-", *([repo.commit] if in_git else [])]
+    try:
+        r = subprocess.run([*args, "--", "*.js"], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    hits: List[Tuple[int, str, int, str]] = []
+    for row in (r.stdout or "").splitlines():
+        if repo.commit and row.startswith(f"{repo.commit}:"):
+            row = row[len(repo.commit) + 1:]
+        path, _, rest = row.partition(":")
+        line, _, text = rest.partition(":")
+        m = _ERROR_ID.search(text)
+        if m and line.isdigit():
+            generated = path.startswith(("var/", "pub/", "generated/", "dev/")) or ".min." in path
+            hits.append((int(generated) * 2 + int(path.startswith("vendor/")), path, int(line), m.group(1)))
+    if not hits:
+        return None
+    _, path, line, suffix = min(hits, key=lambda h: (h[0], len(h[1]), h[1]))
+    return suffix, _cite(path, line, line, repo.commit)
+
+
+def _field_identity(t: UiTarget, repo: RepoAtCommit) -> Tuple[Optional[str], Optional[str], str]:
+    """(id, name, type) of a field target's element: from its eid (the scanned element), else from an id locator."""
+    rec = _resolve_eid(t.eid, repo) if t.eid else None
+    if rec is not None:
+        return rec.get("id"), rec.get("name"), str(rec.get("type") or t.constraints.get("type") or "").lower()
+    m = re.search(r"#([A-Za-z_][\w-]*)'\)\s*$", t.locator or "")
+    return (m.group(1) if m else None), None, str(t.constraints.get("type") or "").lower()
+
+
+def add_runtime_messages(m: UiMap, brief: ContextBrief, repo: RepoAtCommit, v: Dict[str, List[Any]]) -> None:
+    """A client-side validation message is in no template: the validator script creates it when the check fails, so the
+    explorer can never cite it and, without it, a test reads the field's own value instead of the message (seen live:
+    'expected "Please enter a valid email address", actual "invalid-email"' reported as an app bug three times). For every
+    field with validation rules that serves a requirement about what the user is told, add a `message` target (runtime)
+    at the element the code's own validator writes, citing that code."""
+    for x in _message_targets(m, brief, repo, None):
+        v["runtime_messages_added"].append(x)
+
+
+def live_message_targets(m: UiMap, brief: ContextBrief, repo: RepoAtCommit,
+                         live_attrs: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """`add_runtime_messages` for the fields the live probe found validated, keyed by their live id / name (for a
+    field whose id its template computes); adds the targets to `m` and returns one record each."""
+    return _message_targets(m, brief, repo, live_attrs)
+
+
+def _message_targets(m: UiMap, brief: ContextBrief, repo: RepoAtCommit,
+                     live_attrs: Optional[Dict[str, Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    if repo.repo_dir is None:
+        return []
+    from src.qa_gen.agentic.context_checks import repo_key
+
+    conv = _validator_message_id(repo_key(repo))
+    if conv is None:
+        return []
+    suffix, lib_cite = conv
+    req_text = {r.id: r.text or "" for r in brief.requirements}
+    have = {re.sub(r"\s+", "", t.locator or "") for t in m.targets}
+    served = {t.for_target for t in m.targets if t.runtime and t.for_target}
+    added: List[UiTarget] = []
+    records: List[Dict[str, Any]] = []
+    for t in m.targets:
+        if t.kind != "field" or t.runtime or t.id in served:
+            continue
+        live = (live_attrs or {}).get(t.id) if live_attrs is not None else None
+        if live_attrs is not None and not live:
+            continue
+        if live is None and not (t.constraints.get("validators") or t.constraints.get("required")):
+            continue
+        reqs = [r for r in t.requirement_ids if _MESSAGE_WORDS.search(req_text.get(r, ""))]
+        if not reqs:
+            continue
+        if live is not None:
+            el_id, el_name, typ = live.get("id"), live.get("name"), str(live.get("type") or "").lower()
+        else:
+            el_id, el_name, typ = _field_identity(t, repo)
+            if el_id and re.search(r"[<$]", el_id):
+                el_id = None  # a computed id (`<?= $block->getFieldId(...) ?>`): the live probe reads it
+        if typ == "hidden":
+            continue
+        key = el_name if typ in _CHECKABLE and el_name else (el_id or el_name)
+        if not key or "'" in key or '"' in key or re.search(r"[<$]", key):
+            continue
+        mid = f"{key}{suffix}"
+        loc = f"page.locator('#{mid}')" if _PLAIN_ID.match(mid) else f"page.locator('[id=\"{mid}\"]')"
+        if re.sub(r"\s+", "", loc) in have:
+            continue
+        name = re.sub(r"\s*(field|input|box)\s*$", "", t.name or t.id, flags=re.I).strip() or t.id
+        msg = UiTarget(
+            id=f"{t.id}-msg", requirement_ids=reqs, page=t.page, kind="message", name=f"{name} validation message",
+            locator=loc, navigation=[*t.navigation, f"fill {t.id} with an invalid value (or leave it empty) and submit its "
+                                                    "form: the validator writes this message then"],
+            shown_when=[f"after the client-side validation of {t.id} fails"], code=[lib_cite, *t.code[:1]],
+            note=(f"Written at runtime by the site's validator (id = the field's {'name' if typ in _CHECKABLE else 'id'} + "
+                  f"'{suffix}'), so it is in no template and absent when the page loads. Read the message text here, never "
+                  f"the value of {t.id}." + (" The field's id was read from the live page (its template computes it)."
+                                             if live is not None else "")),
+            runtime=True, for_target=t.id)
+        msg.locator_basis = locator_kind(loc)[1]  # type: ignore[assignment]
+        added.append(msg)
+        have.add(re.sub(r"\s+", "", loc))
+        records.append({"target": msg.id, "field": t.id, "locator": loc, "rule": lib_cite,
+                        **({"from": "live page"} if live is not None else {})})
+    m.targets.extend(added)
+    if live_attrs is not None:  # the map is final already: its coverage is not computed again
+        for msg in added:
+            for r in msg.requirement_ids:
+                m.coverage.setdefault(r, [])
+                if msg.id not in m.coverage[r]:
+                    m.coverage[r].append(msg.id)
+    return records
+
+
 def validate_ui_map(m: UiMap, brief: ContextBrief, repo: RepoAtCommit, ledger: Optional[EvidenceLedger],
                     theme_list: Optional[List[str]] = None, pack: Optional[Dict[str, Any]] = None) -> UiMap:
     """Check and repair the map in place (see module doc). With an evidence `pack` (explore_pack.build_pack), the
@@ -909,12 +1138,18 @@ def validate_ui_map(m: UiMap, brief: ContextBrief, repo: RepoAtCommit, ledger: O
         "locators_unparsed", "no_template_cited", "citations_moved_to_element", "locators_not_in_code", "locators_promoted",
         "locators_scoped", "locators_shared_with_other_templates", "locators_ambiguous_in_file", "pages_behind_a_setting",
         "widget_templates_not_used", "templates_not_on_page", "config_dependent", "unknown_requirement_ids",
-        "requirements_not_mapped", "pages_not_in_brief", "pages_unverified")}
+        "requirements_not_mapped", "pages_not_in_brief", "pages_unverified", "targets_merged", "targets_share_locator",
+        "targets_kind_mismatch", "runtime_messages_added", "eid_locator_conflicts", "targets_name_mismatch")}
     v["autofixed"] = autofixed
+    v["eid_locator_conflicts"] = [{"target": x["target"], "locator": x["from"], "eid": x["to"], "element": x.get("note")}
+                                  for x in autofixed if x.get("fix") == "eid_locator_conflict"]
+    v["targets_name_mismatch"] = [{"target": x["target"], "name": x["from"], "eid": x["to"], "element": x.get("note")}
+                                  for x in autofixed if x.get("fix") == "name_element_mismatch"]
     scans = _Scans(repo)
     req_ids = {r.id for r in brief.requirements}
     kept: List[UiTarget] = []
     seen_ids: set = set()
+    handles: Dict[str, Optional[str]] = {}
     for t in m.targets:
         if t.id in seen_ids:  # duplicate ids: number them so coverage stays exact
             t.id = f"{t.id}-{len(seen_ids)}"
@@ -923,10 +1158,13 @@ def validate_ui_map(m: UiMap, brief: ContextBrief, repo: RepoAtCommit, ledger: O
         if bad:
             v["unknown_requirement_ids"].append({"target": t.id, "ids": bad})
             t.requirement_ids = [r for r in t.requirement_ids if r in req_ids]
-        if check_target(t, repo, ledger, scans, themes_checked, configured, v):
+        if t.page not in handles:
+            handles[t.page] = page_handle(t.page, brief.url, repo) if repo.repo_dir is not None else None
+        if check_target(t, repo, ledger, scans, themes_checked, configured, v, handles[t.page]):
             kept.append(t)
             _templates_on_page(t, brief, repo, v)
-    m.targets = kept
+    m.targets = _merge_same_element(kept, v)
+    add_runtime_messages(m, brief, repo, v)
 
     # coverage
     cov: Dict[str, List[str]] = {r.id: [] for r in brief.requirements}
@@ -964,7 +1202,7 @@ def validate_ui_map(m: UiMap, brief: ContextBrief, repo: RepoAtCommit, ledger: O
         "basis_counts": {b: sum(1 for t in m.targets if t.locator_basis == b) for b in ("kb_selector", "semantic", "css", "unknown")},
     }
     blocking = ("targets_rejected", "not_in_live_theme", "locators_unparsed", "locators_not_in_code", "no_template_cited",
-                "templates_not_on_page",
+                "templates_not_on_page", "targets_share_locator",
                 "requirements_not_mapped", "unknown_requirement_ids", "pages_not_in_brief")
     m.done_when = {
         "every_cited_requirement_has_a_target_or_a_reason": not v["requirements_not_mapped"],
@@ -994,9 +1232,29 @@ def issues_for_revision(m: UiMap) -> List[str]:
     for x in v.get("locators_not_in_code", []):
         out.append(f"{x['target']}: locator {x['locator']} matches no element in {', '.join(x['cited'])}. Use an id, name, "
                    "class or text written in that template (ui_scan lists them), or cite the template that has it.")
-    for x in v.get("locators_shared_with_other_templates", []):
-        out.append(f"{x['target']}: locator {x['locator']} also matches {', '.join(x['also_in'])}, another block of the "
-                   "same module that can be on the page. Scope it to an id or class only its own list or form has.")
+    # `locators_shared_with_other_templates` is not sent back: code already tried every ancestor scope and every other
+    # locator of the element; it stays in the map as a doubt and the live probe's match count settles it
+    for x in v.get("targets_share_locator", []):
+        if x["target"] == x["group"][0]:
+            out.append(f"{' and '.join(x['names'])} have the same locator {x['locator']}, so one of them names the wrong "
+                       "element. Give each the eid of its own element (the pack lists them), or drop the wrong one.")
+    for x in v.get("eid_locator_conflicts", []):
+        out.append(f"{x['target']}: its locator {x['locator']} does not reach its eid {x['eid']} ({x['element']}), so code "
+                   "used the eid's element. If that is not the element you mean, give the eid of the right one (the pack "
+                   "or ui_scan lists it); a locator alone must match an element written in the template.")
+    for x in v.get("targets_name_mismatch", []):
+        out.append(f"{x['target']}: it is named '{x['name']}' but its eid {x['eid']} is {x['element']}, which shares no "
+                   "word with that name. Check the file as well as the line: give the eid of the element the name means "
+                   "(the pack lists every template's elements under its own file), or rename the target.")
+    for x in v.get("targets_kind_mismatch", []):
+        if x.get("hidden_input"):
+            out.append(f"{x['target']}: its element is a hidden input ({x['locator']}): no user types into or clicks it, "
+                       f"so it cannot be a {x['kind']}. If the name means a visible control, give that control's eid "
+                       "(check the file as well as the line: the pack lists each template's elements under its own "
+                       "file); drop the target if no case needs it.")
+            continue
+        out.append(f"{x['target']}: it is a {x['kind']} but its element is a <{x['tag']}> ({x['locator']}). Use the eid "
+                   f"of the {x['kind']} itself (the pack lists it), not of a wrapper or a neighbour.")
     for x in v.get("pages_behind_a_setting", []):
         if x["default_takes_this_branch"]:
             continue
@@ -1294,6 +1552,203 @@ def _widget_replacements(pack: Dict[str, Any]) -> Tuple[Dict[str, Tuple[str, Dic
     return replace, ambiguous
 
 
+_NOT_A_FIELD_TYPE = {"submit", "button", "image", "reset"}
+_FIELD_ROLES = {"textbox", "searchbox", "combobox", "listbox", "checkbox", "radio", "spinbutton", "slider", "switch"}
+_CLICKABLE_ROLES = {"button", "link", "tab", "menuitem", "option"}
+
+
+def kind_fits(kind: str, el: Dict[str, Any]) -> Optional[bool]:
+    """Can an element with this tag / type / role be a target of `kind`? None when the kind has no rule (element,
+    message, list, widget, page: any element can be one)."""
+    tag = str(el.get("tag") or "").lower()
+    typ = str(el.get("type") or (el.get("constraints") or {}).get("type") or "").lower()
+    role = str(el.get("role") or "").lower()
+    if not tag:
+        return None
+    if tag == "input" and typ == "hidden" and kind in ("field", "button", "link"):
+        return False  # nobody types into or clicks a hidden input (seen live: 'Last Name field' on default_billing)
+    if kind == "field":
+        return tag in {"select", "textarea"} or (tag == "input" and typ not in _NOT_A_FIELD_TYPE) or role in _FIELD_ROLES
+    if kind == "button":
+        return tag in {"button", "a"} or (tag == "input" and typ in _NOT_A_FIELD_TYPE) or role in _CLICKABLE_ROLES
+    if kind == "link":
+        return tag in {"a", "button"} or role in _CLICKABLE_ROLES
+    if kind == "form":
+        return tag == "form"
+    return None
+
+
+def _file_records(repo: RepoAtCommit, path: str) -> List[Dict[str, Any]]:
+    from src.qa_gen.agentic.explore_pack import _records
+
+    return _records(repo, path) if repo.exists(path) else []
+
+
+def _requirement_pool(t: UiTarget, els: Dict[str, Dict[str, Any]], pack: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The pack elements of the target's requirements (every template the pack found for them, in rank order)."""
+    pool: List[str] = []
+    for r in (pack or {}).get("requirements") or []:
+        if r.get("id") in t.requirement_ids:
+            pool += list(r.get("cited_eids") or []) + list(r.get("eids") or [])
+    return [els[e] for e in dict.fromkeys(pool) if e in els]
+
+
+def _element_by_locator(t: UiTarget, rec: Dict[str, Any], els: Dict[str, Dict[str, Any]],
+                        repo: RepoAtCommit, pack: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """The one element the target's own locator reaches when its eid names another one: in the eid's file first, then
+    in the pack elements of its cited files, then in those of its requirements (an eid with the right line and the wrong
+    file comes with a citation of that wrong file: seen live, `div.field-name-firstname input` with the eid and citation
+    of the parent template). None when the locator reaches none or several (then the eid decides)."""
+    if not t.locator:
+        return None
+    hits = [r for r in _file_records(repo, rec["file"]) if r["eid"] != rec["eid"] and _rec_matches(t.locator, r)]
+    if not hits:
+        files = {c[0] for c in (_cite_file_line(x) for x in t.code) if c} - {rec["file"]}
+        hits = [r for r in els.values() if r["file"] in files and _rec_matches(t.locator, r)]
+    if not hits:
+        hits = [r for r in _requirement_pool(t, els, pack) if r["file"] != rec["file"] and _rec_matches(t.locator, r)]
+    return hits[0] if len(hits) == 1 else None
+
+
+_NAME_STOP = {"field", "input", "button", "link", "form", "page", "box", "text", "element", "message", "area", "selection",
+              "select", "the", "and", "for", "with", "div", "span", "group", "control", "required", "action", "primary",
+              "secondary", "label", "list", "item", "items", "icon", "wrapper", "container", "block", "section", "main"}
+
+
+def _words(*parts: Any) -> set:
+    text = " ".join(str(p) for p in parts if p)
+    return {w.lower() for w in re.findall(r"[A-Za-z]{3,}", text)} - _NAME_STOP
+
+
+def _abbrev_of(short: str, long: str) -> bool:
+    """'qty' of 'quantity', 'pwd' of 'password': the same first letter and the short word's letters in order."""
+    if not short or not long or short[0] != long[0]:
+        return False
+    it = iter(long)
+    return all(ch in it for ch in short)
+
+
+def _eid_in_doubt(t: UiTarget, rec: Dict[str, Any], repo: RepoAtCommit) -> bool:
+    """When the target's locator does not reach its eid's element and names no other single element: is the eid itself in
+    doubt? Yes when the locator reaches several real elements (none the eid's), or when it reaches none and the target's
+    name shares no word with the element (seen live: 'Rating selection field' with the eid of the nickname wrapper). A
+    made-up locator on a target whose name fits the element is the usual slip: then the eid stands, silently."""
+    hits = [r for r in _file_records(repo, rec["file"]) if _rec_matches(t.locator, r)]
+    if hits:
+        return True
+    want = _words(t.name)
+    have = _words(rec.get("id"), rec.get("name"), rec.get("text"), rec.get("label"), rec.get("placeholder"),
+                  rec.get("title"), rec.get("aria_label"), *[c.replace("-", " ").replace("_", " ") for c in rec.get("classes") or []])
+    if not want or not have:
+        return False
+    return not any(w == h or _abbrev_of(w, h) or _abbrev_of(h, w) for w in want for h in have)
+
+
+# words of a target name that say what kind of thing it is, not which one ('GDPR check validation message')
+_NAME_KIND_WORDS = {"validation", "error", "errors", "check", "indicator", "checkbox", "radio", "dropdown", "textarea",
+                    "tab", "option", "toggle", "entry", "value", "values", "show", "shows", "hidden", "visible"}
+_CONTROL_KINDS = ("field", "button", "link")
+
+
+def _is_hidden_input(rec: Dict[str, Any]) -> bool:
+    return str(rec.get("tag") or "").lower() == "input" and str(rec.get("type") or "").lower() == "hidden"
+
+_WRAPPERS_NAMING = 3
+
+
+def _name_words(name: Optional[str]) -> set:
+    return _words(name) - _NAME_KIND_WORDS
+
+
+def _element_name_words(rec: Dict[str, Any]) -> set:
+    """The words an element is known by: its id, name, text, label, placeholder, title, aria label, test id, classes; for
+    a control, also those of its nearest wrappers (`div.field.field-name-firstname` around an input whose id the
+    template computes)."""
+    parts = [rec.get(k) for k in ("id", "name", "text", "label", "placeholder", "title", "aria_label", "testid", "value")]
+    parts += [c for c in rec.get("classes") or []]
+    if str(rec.get("tag") or "").lower() in ("input", "select", "textarea", "button"):
+        parts += list(rec.get("ancestors") or [])[:_WRAPPERS_NAMING]
+    return _words(*[re.sub(r"[-_.#\[\]=\"']", " ", str(p)) for p in parts if p])
+
+
+def _word_meets(w: str, h: str) -> bool:
+    from src.qa_gen.agentic.explore_pack import _same_word
+
+    return _same_word(w, h) or (len(w) >= 4 and len(h) >= 4 and (w in h or h in w))
+
+
+def name_fits_element(name: Optional[str], rec: Dict[str, Any]) -> Optional[bool]:
+    """Does a target's name share a word with its element ('Last Name field' ~ `div.field-name-lastname > input`,
+    'Add to Cart button' ~ `#product-addtocart-button`)? None when either has no words to compare."""
+    want, have = _name_words(name), _element_name_words(rec)
+    if not want or not have:
+        return None
+    return any(_word_meets(w, h) for w in want for h in have)
+
+
+def _element_named(t: UiTarget, rec: Dict[str, Any], els: Dict[str, Dict[str, Any]],
+                   pack: Optional[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], int]:
+    """The one element of the target's requirements (in the pack) that is of the target's kind and is known by every
+    word of its name; (element, number of such elements)."""
+    want = _name_words(t.name)
+    if not want or not pack:
+        return None, 0
+    fits = []
+    for c in _requirement_pool(t, els, pack):
+        if c.get("eid") == rec.get("eid") or kind_fits(t.kind, c) is False or (
+                t.kind in _CONTROL_KINDS and kind_fits(t.kind, c) is not True) or _is_hidden_input(c):
+            continue
+        have = _element_name_words(c)
+        if all(any(_word_meets(w, h) for h in have) for w in want):
+            fits.append(c)
+    return (fits[0] if len(fits) == 1 else None), len(fits)
+
+
+def _fitting_element_inside(rec: Dict[str, Any], kind: str, repo: RepoAtCommit) -> Optional[Dict[str, Any]]:
+    """The one element inside `rec` (a wrapper the model chose: `div.primary` for the submit button, `div.email` for the
+    email input) that can be a target of `kind`, from the elements after it in its file until the wrapper closes."""
+    recs = _file_records(repo, rec["file"])
+    i = next((n for n, r in enumerate(recs) if r["eid"] == rec["eid"]), None)
+    if i is None or rec.get("depth") is None:
+        return None
+    inside = []
+    for r in recs[i + 1:]:
+        if r.get("depth") is None or r["depth"] <= rec["depth"]:
+            break
+        if kind_fits(kind, r):
+            inside.append(r)
+    return inside[0] if len(inside) == 1 else None
+
+
+_PREPROCESSED = re.compile(r"^(?:var/view_preprocessed/pub/static/|var/view_preprocessed/)")
+_EID_CITE = re.compile(r"^(?P<path>.+?):(?P<line>\d+)#(?P<n>\d+)(?:@(?P<commit>[0-9a-f]{7,40}))?$")
+
+
+def _normalize_citations(t: UiTarget, repo: RepoAtCommit, changes: List[Dict[str, Any]]) -> None:
+    """Citations a model copies in a form the checker rejects, though the file and line are real: a generated copy
+    (`var/view_preprocessed/pub/static/<source path>`, seen live: every target of a run dropped for it, three rounds
+    running) -> the source file; an element id with its `#n` (`<file>:<line>#2@commit`) -> that element's citation."""
+    out: List[str] = []
+    for c in t.code:
+        new = c.strip().strip("[]`")
+        p = _PREPROCESSED.match(new)
+        if p and repo.repo_dir is not None:
+            rest = new[p.end():]
+            got = _CITE_PARTS.match(rest) or _EID_CITE.match(rest)
+            if got and repo.exists(got.group("path")):
+                new = rest
+        e = _EID_CITE.match(new)
+        if e and repo.repo_dir is not None:
+            rec = _resolve_eid(f"{e.group('path')}:{e.group('line')}#{e.group('n')}", repo)
+            if rec is not None:
+                new = rec["citation"]
+        if new != c:
+            changes.append({"target": t.id, "fix": "citation_normalized", "from": c, "to": new})
+        if new not in out:
+            out.append(new)
+    t.code = out
+
+
 def _resolve_eid(eid: str, repo: RepoAtCommit) -> Optional[Dict[str, Any]]:
     """The element record of an eid the pack does not hold (ui_scan of a template outside the pack, or no pack at all):
     that file is scanned the way ui_scan and the pack scan it, so the eid names the same element."""
@@ -1363,6 +1818,11 @@ def autofix_map(m: UiMap, brief: ContextBrief, pack: Optional[Dict[str, Any]], r
     moved_from: set = set()
 
     for t in m.targets:
+        _normalize_citations(t, repo, changes)
+        if t.eid:
+            got = _PREPROCESSED.match(t.eid)
+            if got:
+                t.eid = t.eid[got.end():]
         # 1. which element the target means
         if t.eid and t.eid not in els:
             rec0 = _resolve_eid(t.eid, repo)
@@ -1408,6 +1868,54 @@ def autofix_map(m: UiMap, brief: ContextBrief, pack: Optional[Dict[str, Any]], r
         # 1b. fill locator / citation / constraints from the element
         if t.eid in els:
             rec = els[t.eid]
+            # the model's locator names another real element than its eid: an eid copied off by a line or two is the
+            # usual slip, the locator (role + name, id) is what it meant (seen live: 'Back link' -> the submit button,
+            # 'Submit Review button' -> a rating radio, both from the eid while the locator was right)
+            conflict = False
+            if t.locator and not _rec_matches(t.locator, rec):
+                other = _element_by_locator(t, rec, els, repo, pack)
+                if other is not None and kind_fits(t.kind, other) is not False:
+                    els.setdefault(other["eid"], other)
+                    changes.append({"target": t.id, "fix": "eid_follows_locator", "from": t.eid, "to": other["eid"],
+                                    "note": f"the locator {t.locator} reaches {other['eid']}, not the eid's element"})
+                    t.eid, rec = other["eid"], other
+                elif _eid_in_doubt(t, rec, repo):  # the eid is used (as before); the model is asked which one it meant
+                    conflict = True
+                    changes.append({"target": t.id, "fix": "eid_locator_conflict", "from": t.locator, "to": t.eid,
+                                    "note": f"<{rec.get('tag')}> {(rec.get('text') or rec.get('id') or '')[:40]}"})
+            # a wrapper instead of the control (`div.primary` for the button): the one control of that kind inside it
+            # (only when the model's locator agrees with its eid: on a conflict the eid itself is in doubt)
+            if not conflict and kind_fits(t.kind, rec) is False:
+                inner = _fitting_element_inside(rec, t.kind, repo)
+                if inner is not None:
+                    els.setdefault(inner["eid"], inner)
+                    changes.append({"target": t.id, "fix": "kind_fit_inside", "from": t.eid, "to": inner["eid"],
+                                    "note": f"a {t.kind} target on a <{rec.get('tag')}>: the {t.kind} inside it"})
+                    t.eid, rec = inner["eid"], inner
+            # the name names another element than the eid's (seen live: 'First Name field' on the email input and
+            # 'Last Name field' on a hidden input of the parent template: the right line, the wrong file): the one
+            # element of its kind in the requirement's templates known by every word of the name, else ask
+            # (a target that names its element is never moved, even when the kind is wrong: 'product hidden field' on
+            # the hidden `product` input is the element meant, and the kind check reports it; an 'element' target is
+            # checked only on a hidden input: a list item or a container is often known by no word of its own)
+            nf = name_fits_element(t.name, rec)
+            if not t.runtime and nf is not True and (
+                    (t.kind in _CONTROL_KINDS and (nf is False or kind_fits(t.kind, rec) is False))
+                    or (t.kind == "element" and _is_hidden_input(rec))):
+                alt, n_alt = _element_named(t, rec, els, pack)
+                if alt is not None:
+                    if conflict:  # the name settles which element the target means
+                        changes[:] = [x for x in changes if not (x["target"] == t.id and x["fix"] == "eid_locator_conflict")]
+                        conflict = False
+                    changes.append({"target": t.id, "fix": "eid_follows_name", "from": t.eid, "to": alt["eid"],
+                                    "note": f"'{t.name}' is not <{rec.get('tag')}> "
+                                            f"{(rec.get('name') or rec.get('id') or rec.get('text') or '')[:30]}"})
+                    keep = t.locator if t.locator and _rec_matches(t.locator, alt) else None
+                    t.eid, rec, t.locator = alt["eid"], alt, keep
+                elif not conflict and nf is False and (kind_fits(t.kind, rec) is not False or t.kind == "element"):
+                    changes.append({"target": t.id, "fix": "name_element_mismatch", "from": t.name, "to": t.eid,
+                                    "note": f"<{rec.get('tag')}> {(rec.get('name') or rec.get('id') or rec.get('text') or '')[:40]}"
+                                            + (f"; {n_alt} elements fit the name" if n_alt else "")})
             before = (t.locator, list(t.code))
             _set_element(t, rec, repo=repo)
             if (t.locator, t.code) != before:
@@ -1548,6 +2056,9 @@ def normalize_target_ids(m: UiMap) -> Dict[str, str]:
         t.id = f"T{n}"
         targets.append(t)
     m.targets = targets
+    for t in m.targets:
+        if t.for_target:
+            t.for_target = mapping.get(t.for_target, t.for_target)
     m.coverage = {r: [mapping.get(x, x) for x in ids] for r, ids in m.coverage.items()}
     for k, val in list(m.validation.items()):
         if isinstance(val, list):

@@ -167,7 +167,7 @@ def map_for_prompt(m: UiMap) -> Dict[str, Any]:
             d["note"] = ((t.note + " ") if t.note else "") + ("EMPTY-STATE element: it is shown only while the list, cart, "
                                                               "results or form has nothing in it. Never wait for or assert it "
                                                               "after the action that fills it.")
-        for k in ("label", "eid", "constraints", "live"):  # filled by stage 2 code when known
+        for k in ("label", "eid", "constraints", "live", "runtime", "for_target"):  # filled by stage 2 code when known
             val = getattr(t, k, None)
             if val not in (None, "", {}, []):
                 d[k] = val

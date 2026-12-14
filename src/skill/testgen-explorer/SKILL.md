@@ -86,6 +86,19 @@ Scope to the form or list that contains the element: `page.locator('#<form-id>')
 `page.locator('ul.<list-class>').getByRole('link', { name: '<Text>', exact: true })`. The pack's element `form` and
 `ancestors` tell you the scope.
 
+### One element per target, of the target's kind
+- The `eid` and the `locator` of a target must name the SAME element. When they disagree, code follows a locator that
+  names exactly one element; otherwise it keeps the eid and sends the target back to you.
+- Pick the control itself, not its wrapper: a `button` target is the `<button>` / `<a>` / submit input, a `field` is the
+  `<input>` / `<select>` / `<textarea>`, a `link` is the `<a>`, a `form` is the `<form>`. A `<div>` around them is not.
+- Two targets never share one locator: one element serving several requirements is ONE target listing all of them.
+
+### Validation messages written by a script
+A client-side validation message (the error under a field after a failed submit) is created by the validator script, so
+it is in no template. Do not invent a locator for it: map the field (with its `eid`, which carries its rules) and
+code adds the message target from the site's own validator. Messages that ARE written in a template (a page notice,
+a success box) are mapped like any element.
+
 ### Locators (when you write one yourself)
 - Order of preference: **test id → id → name → aria-label → role + accessible name → placeholder → label → text → CSS
   class**. The code replaces a locator with a better one of the same element.

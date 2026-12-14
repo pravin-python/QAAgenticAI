@@ -151,14 +151,15 @@ def test_expected_values_must_be_written_in_their_cited_code_or_task_quote(repo)
         _case("C1"),  # right: the message is on the cited line
         _case("C2", assertions=[{"kind": "text_contains", "target": "T3", "expected": "No brands found", "source": "kb", "ref": f"{T}:14-14@{C}"}]),
         _case("C3", assertions=[{"kind": "visible", "target": "T3", "source": "observed", "ref": "live site, 2026-12-09"}]),
+        # C4: a behaviour (visible) assertion with an explicit source:"task" whose ref merely describes the check
+        # instead of quoting the task - there is no literal to quote for a behaviour kind, so this passes.
         _case("C4", assertions=[{"kind": "visible", "target": "T3", "source": "task", "ref": "shows a friendly empty message"}]),
         _case("C5", reqs=("R1",), assertions=[{"kind": "url_contains", "expected": "keyword=", "source": "task", "ref": "filters brands by name"}]),
         _case("C6", reqs=("R1",), assertions=[{"kind": "url_contains", "expected": "keyword=", "source": "kb", "ref": f"{T}:2-2@{C}"}]),
         _case("C7", assertions=[{"kind": "visible", "target": "T3", "source": "kb", "ref": f"{T}:1-99@{C}"}]),
     ])
     assert _codes(cs) == [("C2", "A1", "literal_not_in_source"), ("C3", "A1", "source_not_task_or_kb"),
-                          ("C4", "A1", "task_quote_not_in_task"), ("C5", "A1", "literal_not_in_source"),
-                          ("C7", "A1", "citation_invalid")]
+                          ("C5", "A1", "literal_not_in_source"), ("C7", "A1", "citation_invalid")]
     c1 = cs.cases[0]
     assert c1.steps[1].locator == "page.locator('#brand_q')" and c1.trace.ui_target_ids == ["T1", "T2", "T3"]
     assert c1.trace.kb_citations == [f"{T}:14-14@{C}"] and c1.expected[0].startswith("A1: ")
@@ -586,6 +587,26 @@ def test_hidden_on_load_target_needs_an_opening_click_first(repo, monkeypatch):
     assert ("C3", "A1") in hits  # a visibility assertion with no opening step
 
 
+def test_a_native_hidden_input_needs_no_opening_click(repo, monkeypatch):
+    """Seen on a real site, any task: a `type="hidden"` field (CSRF token, product id, ...) is invisible by design on
+    every load. No click ever reveals it, so asserting it exists must not be rejected as hidden_on_load."""
+    orig = _map
+
+    def hidden():
+        m = orig()
+        for t in m.targets:
+            if t.id == "T1":
+                t.kind, t.constraints = "field", {"type": "hidden"}
+                t.live = {"count": 1, "visible": False, "hidden_by": "display:none on <input>"}
+        return m
+    monkeypatch.setattr(__import__(__name__, fromlist=["x"]), "_map", hidden)
+    cs = _gate(repo, [
+        _case("C1", steps=[{"action": "goto", "url": "/brands"}], assertions=[
+            {"kind": "count", "target": "T1", "count_op": "gte", "expected": 1, "source": "task", "ref": "hidden field"}]),
+    ])
+    assert not [p for p in cs.validation["problems"] if p["code"] == "hidden_on_load"]
+
+
 def test_empty_state_targets_are_flagged_on_any_site_and_locatorless_ones_hidden():
     from src.qa_gen.agentic.designer import map_for_prompt
     from src.qa_gen.agentic.models import UiMap, UiTarget
@@ -599,3 +620,15 @@ def test_empty_state_targets_are_flagged_on_any_site_and_locatorless_ones_hidden
     assert "EMPTY-STATE" in out["T1"]["note"] and "EMPTY-STATE" in out["T2"]["note"]
     assert "note" not in out["T3"] or not out["T3"]["note"]
     assert "T4" not in out
+
+
+def test_behaviour_and_structural_assertions_need_no_literal_task_quote_even_with_source_set(repo):
+    # Seen on a real site, any task: the designer writes source:"task" itself (not left blank) on a hidden/count
+    # assertion, with a ref that describes the check rather than quoting the task word-for-word. There is no text
+    # to quote for these kinds, so this must not be rejected as task_quote_not_in_task.
+    cs = _gate(repo, [
+        _case("C1", assertions=[{"kind": "hidden", "target": "T3", "source": "task", "ref": "the field stays hidden"}]),
+        _case("C2", assertions=[{"kind": "count", "target": "T3", "count_op": "gte", "expected": 1, "source": "task",
+                                 "ref": "the brand list has at least one item"}]),
+    ])
+    assert _codes(cs) == []

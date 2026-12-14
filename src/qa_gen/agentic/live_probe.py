@@ -16,10 +16,10 @@ import json
 import re
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
-PROBE_TIMEOUT_S = 240
+PROBE_TIMEOUT_S = 600
 _GENERIC = {"input", "text", "form", "button", "field", "element", "header", "main", "wrapper", "container", "content", "icon", "page"}
 
 
@@ -33,15 +33,71 @@ def _tokens(target: Any) -> List[str]:
     return out[:6]
 
 
-def probe_inputs(ui_map: Any) -> List[Dict[str, Any]]:
-    """Pages to visit with the targets on them. Only fixed paths (no `{term}` templates) and targets with a locator."""
+def probe_inputs(ui_map: Any, candidates: Optional[Dict[str, List[Dict[str, Any]]]] = None) -> List[Dict[str, Any]]:
+    """Pages to visit with the targets on them. Only fixed paths (no `{term}` templates) and targets with a locator;
+    runtime targets (a validation message a script writes after a submit) are not on a freshly loaded page, so they are
+    not probed. `candidates`: per target id, locators of the same control in other templates (code_candidates)."""
     by_page: Dict[str, List[Dict[str, Any]]] = {}
     for t in ui_map.targets:
-        if not t.locator or "{" in (t.page or "") or not (t.page or "").startswith("/"):
+        if not t.locator or getattr(t, "runtime", False) or "{" in (t.page or "") or not (t.page or "").startswith("/"):
             continue
-        by_page.setdefault(t.page, []).append({"id": t.id, "locator": t.locator, "tokens": _tokens(t),
-                                               "alternatives": list(t.alternatives or [])})
+        by_page.setdefault(t.page, []).append({"id": t.id, "kind": t.kind, "locator": t.locator, "tokens": _tokens(t),
+                                               "alternatives": list(t.alternatives or []),
+                                               "candidates": [{"locator": c["locator"]} for c in (candidates or {}).get(t.id, [])]})
     return [{"path": p, "targets": ts} for p, ts in by_page.items()]
+
+
+_CONTROL_KINDS = {"field", "button", "link", "form"}
+MAX_CANDIDATES = 4
+
+
+def code_candidates(m: Any, run_dir: Path) -> Dict[str, List[Dict[str, Any]]]:
+    """Per control target (field, button, link, form): the same control written in another template of its module, as
+    {locator, eid, citation}. A form posts the same field names wherever it is drawn (the header mini-login and the login
+    page both post `login[username]`), and a button keeps its role and name; when the map chose the copy the live page
+    does not render, the probe finds the one it does. From code only; {} when there is no code mirror."""
+    out: Dict[str, List[Dict[str, Any]]] = {}
+    try:
+        from src.config import get_settings
+        from src.qa_gen.agentic.context_checks import RepoAtCommit
+        from src.qa_gen.agentic.explore_checks import (_best_locator, _file_records, _placed_on_page, _resolve_eid,
+                                                       _role_names, _sibling_templates, page_handle)
+        from src.qa_gen.agentic.explore_stage import load_brief
+
+        brief = load_brief(run_dir)
+        kb = brief.kb or {}
+        rd = get_settings().raw_dir / brief.project / "git_mirror"
+        if not rd.exists():
+            return out
+        repo = RepoAtCommit(rd, kb.get("commit") or "")
+        configured = kb.get("theme")
+        for t in m.targets:
+            if getattr(t, "runtime", False) or t.kind not in _CONTROL_KINDS or not t.eid:
+                continue
+            rec = _resolve_eid(t.eid, repo)
+            if rec is None:
+                continue
+            name = rec.get("name") if isinstance(rec.get("name"), str) and not re.search(r"[<$]", rec.get("name") or "") else None
+            roles = _role_names(rec)
+            handle = page_handle(t.page, brief.url, repo)
+            found: List[Tuple[int, Dict[str, Any]]] = []
+            for path in _sibling_templates(rec["file"], repo, configured):
+                placed = _placed_on_page(path, handle, repo)  # a template layout puts on this page comes first
+                for r in _file_records(repo, path):
+                    if r.get("tag") != rec.get("tag") or not ((name and r.get("name") == name) or (roles & _role_names(r))):
+                        continue
+                    loc = _best_locator(r)
+                    if loc and loc != t.locator:
+                        found.append((0 if placed else 1, {"locator": loc, "eid": r["eid"], "citation": r["citation"]}))
+            uniq: List[Dict[str, Any]] = []
+            for _, f in sorted(found, key=lambda x: x[0]):  # stable: the same folder first within a rank
+                if all(f["locator"] != u["locator"] for u in uniq):
+                    uniq.append(f)
+            if uniq:
+                out[t.id] = uniq[:MAX_CANDIDATES]
+    except Exception:  # noqa: BLE001 - candidates are an aid: the probe runs without them
+        return out
+    return out
 
 
 def remap_dead_pages(run_dir: Path, dead: Sequence[str]) -> Optional[str]:
@@ -99,7 +155,8 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
     allow_hosts = [*configured, *allow_hosts]
     base = validate_target_url(base_url, sorted({h.strip().lower() for h in allow_hosts if h and h.strip()}))  # refuses production unless listed
     host = (urlsplit(base).hostname or "").lower()
-    pages = probe_inputs(m)
+    cands = code_candidates(m, run_dir)
+    pages = probe_inputs(m, cands)
     if not pages:
         return {"ok": True, "skipped": "no target with a fixed page and a locator", "targets": 0}
     cfg = {"base": base, "hosts": sorted({host, *[h.strip().lower() for h in allow_hosts if h and h.strip()]}), "pages": pages}
@@ -136,11 +193,22 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
         t.live = {k: rec[k] for k in ("count", "visible", "hidden_by", "reveal", "reveal_candidates", "disabled", "matches_nothing") if rec.get(k) not in (None, [], "")}
         t.live["visible"] = bool(rec.get("visible"))
         if rec.get("working_locator"):  # the map's locator found nothing live, an alternative did: use it
-            t.alternatives = [t.locator, *[a for a in t.alternatives if a != rec["working_locator"]]]
+            old = t.locator
+            t.alternatives = [old, *[a for a in t.alternatives if a not in (rec["working_locator"], old)]]
             t.locator = rec["working_locator"]
             t.live["locator_replaced_by_probe"] = True
             t.live.pop("matches_nothing", None)
             rec["matches_nothing"] = False
+            pool, i = cands.get(t.id) or [], rec.get("candidate")
+            cand = pool[i] if rec.get("working_from") == "code_candidate" and isinstance(i, int) and 0 <= i < len(pool) else None
+            if cand:  # the same control in another template: that template is what the page renders, cite it
+                from src.qa_gen.agentic.explore_checks import is_template
+
+                t.eid = cand["eid"]
+                t.code = [cand["citation"], *[c for c in t.code if not is_template(c.split(":")[0])]]
+                t.live["element_moved_by_probe"] = {"from": old, "to": cand["eid"]}
+                t.note = ((t.note + " ") if t.note else "") + (
+                    f"LIVE PROBE: the mapped element ({old}) is not on the live page; the same control in {cand['eid']} is.")
         if rec.get("matches_nothing"):
             t.note = ((t.note + " ") if t.note else "") + "LIVE PROBE: this locator matched nothing on the page as loaded (even after opening it). It may appear only after an earlier step (a search, a submit): reach it by those steps, or use an alternative locator."
         if rec.get("count") and not rec.get("visible"):
@@ -153,9 +221,74 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
                 if not any(n.startswith(f"click {opener.id} ") for n in t.navigation):
                     t.navigation.append(step)
                 t.live["reveal"] = {**rv, "target": opener.id}
+    live_msgs = add_live_messages(m, run_dir, res)
+    absent = requirements_absent_live(m, res)
+    for rid in absent:
+        for t in m.targets:
+            if rid in t.requirement_ids and not getattr(t, "runtime", False) and "LIVE PROBE: none of" not in (t.note or ""):
+                t.note = ((t.note + " ") if t.note else "") + (
+                    f"LIVE PROBE: none of {rid}'s elements is on the live page (as loaded, openers and alternatives "
+                    "tried): the feature may be off in this store (an admin setting, a theme or a module). Do not write "
+                    "cases that need it until that is confirmed.")
+    m.validation = {**(m.validation or {}), "live": {"requirements_absent_live": absent}}
     write_map(m, run_dir)
+    if live_msgs:
+        m.validation["live"]["runtime_messages_added"] = live_msgs
+        write_map(m, run_dir)
     return {"ok": True, "targets": len(res.get("targets") or {}), "hidden_on_load": hidden, "revealed_by_click": revealed,
+            "requirements_absent_live": absent, "runtime_messages_added": [x["target"] for x in live_msgs],
             "pages": res.get("pages")}
+
+
+_LIVE_VALIDATED = re.compile(r"\brequired(?:-entry)?\b|\bvalidate-[\w-]+")
+
+
+def add_live_messages(m: Any, run_dir: Path, res: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Validation message targets for fields whose id the template computes (`getFieldId('firstname')`), which the
+    explore stage could not name: from the live element's own id (or name, for a checkbox / radio) and only when the live
+    element is validated (`required`, aria-required, a `required-entry` / `validate-*` class, data-validate). Same rule
+    and citations as `explore_checks.add_runtime_messages`. [] when there is no code mirror or no validator convention."""
+    try:
+        from src.config import get_settings
+        from src.qa_gen.agentic.context_checks import RepoAtCommit
+        from src.qa_gen.agentic.explore_checks import live_message_targets
+        from src.qa_gen.agentic.explore_stage import load_brief
+
+        brief = load_brief(run_dir)
+        rd = get_settings().raw_dir / brief.project / "git_mirror"
+        if not rd.exists():
+            return []
+        repo = RepoAtCommit(rd, (brief.kb or {}).get("commit") or "")
+    except Exception:  # noqa: BLE001 - an aid: the probe result stands without it
+        return []
+    attrs = {}
+    for tid, rec in (res.get("targets") or {}).items():
+        a = rec.get("attrs") or {}
+        validated = bool(a.get("required") or a.get("validate") or _LIVE_VALIDATED.search(a.get("cls") or ""))
+        if a and validated:
+            attrs[tid] = a
+    return live_message_targets(m, brief, repo, attrs)
+
+
+def requirements_absent_live(m: Any, res: Dict[str, Any]) -> List[str]:
+    """Requirements none of whose probed elements is on a live page that loaded (seen live: a product page whose store
+    has reviews off; every review target matched nothing, yet cases were planned for them). Only requirements with at
+    least one probed target, every one of them a definite miss (page answered, no element, no reveal, no replacement)."""
+    pages = res.get("pages") or {}
+    recs = res.get("targets") or {}
+    by_req: Dict[str, List[bool]] = {}
+    for t in m.targets:
+        rec = recs.get(t.id)
+        if getattr(t, "runtime", False) or not rec or rec.get("error"):
+            continue
+        page = pages.get(t.page) or {}
+        if page.get("error") or (page.get("status") or 0) >= 400:
+            continue
+        missing = bool(rec.get("matches_nothing")) or (not rec.get("count") and not rec.get("working_locator")
+                                                       and not rec.get("reveal"))
+        for rid in t.requirement_ids:
+            by_req.setdefault(rid, []).append(missing)
+    return sorted((r for r, xs in by_req.items() if xs and all(xs)), key=lambda s: (len(s), s))
 
 
 def _opener_target(m: Any, hidden: Any, rv: Dict[str, Any]) -> Any:

@@ -341,6 +341,48 @@ def test_explorer_repairs_json_and_revises_once_when_the_checks_find_problems(mo
     assert [r["round"] for r in info["rounds"]] == [1, 2] and info["rounds"][1]["issues"] == []
 
 
+def test_a_non_schema_kind_word_is_coerced_not_rejected():
+    # Seen live, any site/task: the explorer wrote kind:"fieldset" (a real HTML concept, just not in the schema's
+    # enum) and a bare "retry" repair turn got the identical reply back twice. Code must fix the common synonyms
+    # itself instead of gambling on a second model call repeating the same word.
+    out = ex.parse_output(json.dumps({"targets": [
+        {"id": "T1", "requirement_ids": ["R1"], "page": "/", "kind": "fieldset", "locator": "page.locator('#f')", "code": ["a:1@abc1234567"]},
+        {"id": "T2", "requirement_ids": ["R1"], "page": "/", "kind": "dropdown", "locator_basis": "xpath", "locator": "page.locator('#d')", "code": ["a:1@abc1234567"]},
+    ]}))
+    assert out.targets[0].kind == "form" and out.targets[1].kind == "field" and out.targets[1].locator_basis == "css"
+
+
+def test_an_unrecognized_kind_still_fails_validation_rather_than_being_guessed():
+    with pytest.raises(Exception):
+        ex.parse_output(json.dumps({"targets": [
+            {"id": "T1", "requirement_ids": ["R1"], "page": "/", "kind": "frobnicator", "locator": "page.locator('#f')", "code": ["a:1@abc1234567"]},
+        ]}))
+
+
+def test_explorer_repair_turn_tells_the_model_the_actual_schema_error(monkeypatch):
+    # The generic "that wasn't valid JSON, retry" prompt is exactly what let a weak model repeat its own bad answer
+    # verbatim (kind:"fieldset" twice in a row, seen live). The repair turn must carry the parser's real error.
+    bad = json.dumps({"targets": [{"id": "T1", "requirement_ids": ["R1"], "page": "/", "kind": "frobnicator",
+                                  "locator": "page.locator('#x')", "code": ["a:1@abc1234567"]}]})
+    good = json.dumps({"targets": [{"id": "T1", "requirement_ids": ["R1"], "page": "/", "locator": "page.locator('#x')",
+                                   "code": ["a:1@abc1234567"]}]})
+    replies = iter([bad, good])
+    prompts = []
+
+    async def turn(text):
+        prompts.append(text)
+        return next(replies)
+
+    async def fake_run(agent, flow):
+        return await flow(turn)
+
+    monkeypatch.setattr(ex, "build_explorer", lambda *a, **k: object())
+    monkeypatch.setattr(ex, "_run", fake_run)
+    out, info = ex.explore("p", _brief(), lambda o: [])
+    assert out.targets[0].locator == "page.locator('#x')"
+    assert "frobnicator" in prompts[1] and "Reply with ONLY" in prompts[1]
+
+
 def test_stage_runner_writes_ui_map_next_to_requirements(repo, tmp_path, monkeypatch):
     run = tmp_path / "run"
     run.mkdir()
