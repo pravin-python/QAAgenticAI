@@ -42,6 +42,18 @@ CLAIM_EMPTY = re.compile(
     r"(?:do(?:es)? not|don't|doesn't|never|without|no step)\s+(?:\w+\s+){0,3}?(?:fill|leav|set up the empty|interact|"
     r"enter|type|clear)|precondition is empty|empty state|set up the empty", re.I)
 CLAIM_SETTING = re.compile(r"admin (?:settings?|preconditions?|config)|\bsettings?\b|\bconfig(?:uration)?\b", re.I)
+# "the case fills the wrong fields": a test of one empty field fills the OTHER fields on purpose (seen live: "C3 expects the
+# Content message but filled Name and Email instead of Content" on the empty-Content case)
+CLAIM_WRONG_FILL = re.compile(
+    r"\bfill(?:s|ed|ing)?\b[^.;]{0,100}?\binstead of\b|\b(?:fill(?:s|ed)?|typ(?:es|ed)) (?:in )?the wrong (?:fields?|inputs?)|"
+    r"\bwrong fields?\b", re.I)
+# "pressing Enter in the field does not submit the form": it does in a single-line field (HTML implicit submission), not
+# in a textarea (seen live: two correct keyboard-submit cases held back for this)
+CLAIM_ENTER = re.compile(
+    r"\benter\b[^.;]{0,140}?\b(?:does not|doesn't|do not|don't|will not|won't|cannot|can't|never)\s+(?:\w+\s+){0,2}"
+    r"submit", re.I)
+SINGLE_LINE_TYPES = {"text", "email", "password", "search", "tel", "url", "number", "date", "datetime-local", "month",
+                     "week", "time"}
 # anything code cannot decide: the claim stands
 UNDECIDABLE = re.compile(
     r"store data|made[- ]up|test data|data_dependency|map[_ ]warning|ambiguous|other templates?|wrong (?:element|target|"
@@ -223,15 +235,41 @@ def _setting_refuted(c: Any, text: str, m: Any, cs: Any = None) -> Optional[str]
     return "the preconditions name every admin setting involved" if all(p in said for p in paths) else None
 
 
+def _enter_refuted(c: Any, m: Any) -> Optional[str]:
+    """The claim "Enter does not submit" is refuted when every Enter the case presses is in a single-line field (its input
+    type from the template is text, email, password ...): HTML submits a form on Enter there (implicit submission)."""
+    targets = _targets(m)
+    by_loc = {t.locator: t for t in targets.values() if t.locator}
+    presses = [s for s in c.steps if s.action == "press" and str(s.data or "").strip().lower() == "enter"]
+    if not presses:
+        return None
+    kinds = []
+    for s in presses:
+        t = targets.get(s.target or "") or by_loc.get(s.locator or "")
+        typ = str(((getattr(t, "constraints", None) or {}).get("type") or "")).lower() if t is not None else ""
+        if t is None or t.kind != "field" or typ not in SINGLE_LINE_TYPES:
+            return None
+        kinds.append(typ)
+    return (f"Enter is pressed in a single-line field (input type {', '.join(sorted(set(kinds)))}): HTML submits the form "
+            "on Enter there (implicit submission); only a textarea does not")
+
+
 def check_claim(text: str, c: Any, ids: Sequence[str], cs: Any, m: Any, repo: RepoAtCommit,
                 about_assertions: bool = False) -> Optional[str]:
     """Why code overrules this claim, or None when it stands. `ids`: the assertions the claim is about (all of the
     case's when it names none). `about_assertions`: the claim says assertions are bad (a `bad_assertions` entry, or a
     problem marked so): whatever else it says, it stands unless code established each of those assertions in full (the
     text on its line, its fact owning its element, the assertion reading what the fact is)."""
-    if UNDECIDABLE.search(text):
+    rest = text
+    special = []
+    for k, rx in (("empty", CLAIM_WRONG_FILL), ("enter", CLAIM_ENTER)):
+        if rx.search(rest):
+            special.append(k)
+            rest = rx.sub(" ", rest)  # what is left must still be decidable
+    if UNDECIDABLE.search(rest):
         return None
-    kinds = {k for k, rx in (("text", CLAIM_TEXT), ("empty", CLAIM_EMPTY), ("setting", CLAIM_SETTING)) if rx.search(text)}
+    kinds = {k for k, rx in (("text", CLAIM_TEXT), ("empty", CLAIM_EMPTY), ("setting", CLAIM_SETTING)) if rx.search(rest)}
+    kinds |= set(special)
     if _SETTING_PATH.search(text):  # a claim naming a setting path is about that setting
         kinds.add("setting")
     if not kinds:
@@ -241,7 +279,7 @@ def check_claim(text: str, c: Any, ids: Sequence[str], cs: Any, m: Any, repo: Re
     why = []
     for k in sorted(kinds):
         r = (_text_refuted(c, ids, cs, m, repo) if k == "text" else _empty_refuted(c, ids, cs, m, repo) if k == "empty"
-             else _setting_refuted(c, text, m, cs))
+             else _enter_refuted(c, m) if k == "enter" else _setting_refuted(c, text, m, cs))
         if r is None:
             return None
         why.append(r)

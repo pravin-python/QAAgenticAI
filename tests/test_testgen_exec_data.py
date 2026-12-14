@@ -1,5 +1,5 @@
-"""Offline tests of `exec_data` (stage 5: test data, secrets, redaction, login setup test, execute settings). The TS render is
-also checked by Playwright's own parser (`playwright test --list`) when the pinned runner is installed. No network, no model."""
+"""Offline tests of `exec_data` (stage 5: test data, secrets, redaction, the login config, execute settings). The login script
+(`tools/testgen_runner/login.mjs`) is also run against a local page when the pinned runner is installed. No model."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ import pytest
 from src.qa_gen.agentic import exec_data as ed
 from src.qa_gen.agentic.design_checks import load_test_data
 from src.qa_gen.agentic.exec_data import (AuthProfile, ExecData, load_exec_data, load_exec_settings, missing_for_cases,
-                                          placeholders_in, redact, redact_file, redact_tree, render_auth_setup,
+                                          login_config, placeholders_in, redact, redact_file, redact_tree,
                                           runner_env, secret_env_name, storage_state_fresh)
 from src.qa_gen.agentic.models import Assertion, Step, TestCase
 
@@ -423,17 +423,19 @@ def test_settings_default_path_follows_env(tmp_path, monkeypatch):
 
 def test_repo_testgen_yaml_still_loads_with_commented_block():
     s = load_exec_settings("car", ROOT / "testgen.yaml")
-    assert s.destructive_actions == "deny" and s.allow_writes is False  # the example block is a comment
+    assert s.destructive_actions == "deny" and s.allow_writes is False  # the rest of the example block is a comment
     from src.qa_gen.agentic.themes import configured_theme
     import yaml
 
     doc = yaml.safe_load((ROOT / "testgen.yaml").read_text(encoding="utf-8"))
-    assert doc["projects"]["car"]["theme"] == "Mgs/unero" and "execute" not in doc["projects"]["car"]
+    car = doc["projects"]["car"]
+    assert car["theme"] == "Mgs/unero" and set(car["execute"]) == {"allowed_hosts"}  # only the owner-approved host is set
+    assert s.allowed_hosts == car["execute"]["allowed_hosts"]
     assert callable(configured_theme)
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# auth setup render
+# login config (what tools/testgen_runner/login.mjs runs from)
 # ----------------------------------------------------------------------------------------------------------------------
 def prof(**kw) -> AuthProfile:
     base = dict(name="customer", login_url="/customer/account/login", user="{{data.u}}", password="{{secret.shop pw}}"
@@ -445,42 +447,35 @@ def prof(**kw) -> AuthProfile:
 DATA = {"u": "buyer@example.test"}
 
 
-def test_render_basic_contract():
-    ts = render_auth_setup(prof(), base_url=BASE, storage_state="auth/state.json", data=DATA)
-    assert 'const LOGIN_URL = "https://shop.example.test/customer/account/login";' in ts
-    assert "process.env[envName]" in ts and '"TESTGEN_SECRET_SHOP_PW"' in ts
-    assert '"buyer@example.test"' in ts  # data literal is fine
-    assert 'await page.context().storageState({ path: "auth/state.json" });' in ts
-    assert "'[testgen:login] ' + scrub(reason)" in ts
-    assert "passwordField.press('Enter')" in ts  # no submit locator: Enter
-    assert "const SUCCESS_URL_CONTAINS: string | null = null;" in ts
-    assert "false && " not in ts and "if (true && (await visible(passwordField)))" in ts  # nothing explicit: form gone
-    assert "input[type=password]" in ts and "input[type=email]" in ts and "name*=user i" in ts
+def test_login_config_basic_contract():
+    cfg = login_config(prof(), base_url=BASE, storage_state="auth/state.json", data=DATA)
+    assert cfg["login_url"] == "https://shop.example.test/customer/account/login" and cfg["host"] == "shop.example.test"
+    assert cfg["user"] == {"value": "buyer@example.test"}  # a data value is a literal
+    assert cfg["password"] == {"env": "TESTGEN_SECRET_SHOP_PW"}  # a secret is only the NAME of its variable
+    assert cfg["storage_state"] == "auth/state.json" and cfg["submit"] is None and cfg["success_url_contains"] is None
+    assert cfg["check_form_gone"] is True  # nothing explicit: the login form must be gone
+    assert "page.locator('input[type=password]')" in cfg["password_candidates"]
+    assert "page.locator('input[type=email]')" in cfg["user_candidates"] and cfg["timeout_ms"] == ed.DEFAULT_TIMEOUTS_MS["login_ms"]
 
 
-def test_render_explicit_success_and_fields():
+def test_login_config_explicit_success_and_fields():
     p = prof(user_field="page.getByLabel('E-mail')", password_field="#pw", submit="page.getByRole('button', { name: 'Sign in' })",
              success_url_contains="/account", success_visible=".welcome", failure_visible="page.locator('.error')")
-    ts = render_auth_setup(p, base_url=BASE, storage_state="s.json", data=DATA)
-    assert "page.getByLabel('E-mail')," not in ts or True
-    assert "    page.getByLabel('E-mail')\n" in ts and '    page.locator("#pw")\n' in ts
-    assert "const submitButton: Locator | null = page.getByRole('button', { name: 'Sign in' });" in ts
-    assert 'const successLocator: Locator | null = page.locator(".welcome");' in ts
-    assert "const failureLocator: Locator | null = page.locator('.error');" in ts
-    assert 'SUCCESS_URL_CONTAINS: string | null = "/account"' in ts
-    assert "if (false && (await visible(passwordField)))" in ts
-    assert "input[type=email]" not in ts  # an explicit field replaces the guesses
+    cfg = login_config(p, base_url=BASE, storage_state="s.json", data=DATA)
+    assert cfg["user_candidates"] == ["page.getByLabel('E-mail')"] and cfg["password_candidates"] == ['page.locator("#pw")']
+    assert cfg["submit"] == "page.getByRole('button', { name: 'Sign in' })"
+    assert cfg["success_visible"] == 'page.locator(".welcome")' and cfg["failure_visible"] == "page.locator('.error')"
+    assert cfg["success_url_contains"] == "/account" and cfg["check_form_gone"] is False  # explicit proof of the login: no guess
 
 
-def test_render_secret_user_and_login_url_forms():
-    p = prof(user="{{secret.login-name}}", login_url="https://shop.example.test/in?next=/a")
-    ts = render_auth_setup(p, base_url=BASE, storage_state="s.json")
-    assert 'readSecret("TESTGEN_SECRET_LOGIN_NAME", "secret.login-name")' in ts
-    assert 'const LOGIN_URL = "https://shop.example.test/in?next=/a";' in ts
-    assert render_auth_setup(prof(login_url="login", user="{{secret.u}}"), base_url=BASE + "/", storage_state="s.json") \
-        .count('"https://shop.example.test/store/login"') == 1
-    ts_port = render_auth_setup(prof(login_url="/l", user="{{secret.u}}"), base_url="http://localhost:8080/app", storage_state="s.json")
-    assert '"http://localhost:8080/l"' in ts_port and 'EXPECTED_HOST = "localhost:8080"' in ts_port
+def test_login_config_secret_user_and_login_url_forms():
+    cfg = login_config(prof(user="{{secret.login-name}}", login_url="https://shop.example.test/in?next=/a"), base_url=BASE,
+                       storage_state="s.json")
+    assert cfg["user"] == {"env": "TESTGEN_SECRET_LOGIN_NAME"} and cfg["login_url"] == "https://shop.example.test/in?next=/a"
+    assert login_config(prof(login_url="login", user="{{secret.u}}"), base_url=BASE + "/", storage_state="s.json")["login_url"] \
+        == "https://shop.example.test/store/login"
+    port = login_config(prof(login_url="/l", user="{{secret.u}}"), base_url="http://localhost:8080/app", storage_state="s.json")
+    assert port["login_url"] == "http://localhost:8080/l" and port["host"] == "localhost:8080"
 
 
 @pytest.mark.parametrize("url", ["https://evil.example.test/login", "//evil.example.test/login", "http://shop.example.test/login",
@@ -489,14 +484,13 @@ def test_render_secret_user_and_login_url_forms():
                                  "/x\nhttps://evil.test"])
 def test_login_url_must_be_same_host(url):
     with pytest.raises(ValueError):
-        render_auth_setup(prof(login_url=url, user="{{secret.u}}"), base_url=BASE, storage_state="s.json")
+        login_config(prof(login_url=url, user="{{secret.u}}"), base_url=BASE, storage_state="s.json")
 
 
 def test_login_url_userinfo_trick_stays_on_host():
     # `shop.example.test@evil.test` has the host evil.test: refused; the host check uses the parsed host
     with pytest.raises(ValueError):
-        render_auth_setup(prof(login_url="https://shop.example.test@evil.test/", user="{{secret.u}}"), base_url=BASE,
-                          storage_state="s.json")
+        login_config(prof(login_url="https://shop.example.test@evil.test/", user="{{secret.u}}"), base_url=BASE, storage_state="s.json")
 
 
 @pytest.mark.parametrize("path", ["/etc/state.json", "../state.json", "a/../../state.json", "a/..", "~/s.json", "C:/s.json",
@@ -504,12 +498,12 @@ def test_login_url_userinfo_trick_stays_on_host():
                                   "a$(x).json", "a\nb.json"])
 def test_storage_state_path_traversal_refused(path):
     with pytest.raises(ValueError):
-        render_auth_setup(prof(user="{{secret.u}}"), base_url=BASE, storage_state=path)
+        login_config(prof(user="{{secret.u}}"), base_url=BASE, storage_state=path)
 
 
 def test_storage_state_plain_paths_accepted():
     for ok in ("state.json", "auth/state.json", "auth/customer.state-1.json", "_x/y.json"):
-        assert f'storageState({{ path: "{ok}" }})' in render_auth_setup(prof(user="{{secret.u}}"), base_url=BASE, storage_state=ok)
+        assert login_config(prof(user="{{secret.u}}"), base_url=BASE, storage_state=ok)["storage_state"] == ok
 
 
 @pytest.mark.parametrize("field,value", [
@@ -522,99 +516,62 @@ def test_storage_state_plain_paths_accepted():
 ])
 def test_bad_locator_code_refused(field, value):
     with pytest.raises(ValueError):
-        render_auth_setup(prof(user="{{secret.u}}", **{field: value}), base_url=BASE, storage_state="s.json")
+        login_config(prof(user="{{secret.u}}", **{field: value}), base_url=BASE, storage_state="s.json")
 
 
 def test_semicolon_inside_a_string_is_fine():
-    ts = render_auth_setup(prof(user="{{secret.u}}", success_visible="page.getByText('Hi; welcome')"), base_url=BASE,
-                           storage_state="s.json")
-    assert "page.getByText('Hi; welcome')" in ts
+    cfg = login_config(prof(user="{{secret.u}}", success_visible="page.getByText('Hi; welcome')"), base_url=BASE, storage_state="s.json")
+    assert cfg["success_visible"] == "page.getByText('Hi; welcome')"
 
 
 def test_data_placeholder_without_value_and_bad_placeholders():
     with pytest.raises(ValueError, match="data.u"):
-        render_auth_setup(prof(), base_url=BASE, storage_state="s.json")
+        login_config(prof(), base_url=BASE, storage_state="s.json")
     with pytest.raises(ValueError, match="placeholder"):
-        render_auth_setup(prof(password="literal"), base_url=BASE, storage_state="s.json", data=DATA)
+        login_config(prof(password="literal"), base_url=BASE, storage_state="s.json", data=DATA)
 
 
-def test_ts_string_escaping_has_no_template_injection():
+def test_hostile_values_stay_plain_json_strings():
     nasty = 'x"; process.exit(1); //`${process.env.HOME}`\\ \u2028x'
-    ts = render_auth_setup(prof(user="{{data.u}}", login_url="/p?a=q",
-                                success_url_contains=nasty, success_visible=nasty),
-                           base_url=BASE, storage_state="s.json", data={"u": nasty})
-    assert "\u2028" not in ts  # the raw line separator is escaped
-    assert ts.count(json.dumps(nasty)) == 3  # user value, success_url_contains and the CSS success_visible, each as one JSON literal
-    rest = ts.replace(json.dumps(nasty), "").replace(json.dumps(nasty)[1:-1], "")
-    assert "process.exit" not in rest and "${process" not in rest  # nothing of it outside the string literals
-    assert "`" not in ts.replace(json.dumps(nasty), "")  # no template literal anywhere
+    cfg = login_config(prof(user="{{data.u}}", success_url_contains=nasty), base_url=BASE, storage_state="s.json", data={"u": nasty})
+    assert cfg["user"] == {"value": nasty} and cfg["success_url_contains"] == nasty
+    assert json.loads(json.dumps(cfg)) == cfg  # the file is data: nothing in it is ever run except the checked locator code
 
 
-def test_marker_like_values_are_not_expanded_twice():
-    ts = render_auth_setup(prof(user="{{data.u}}"), base_url=BASE, storage_state="s.json", data={"u": "__STORAGE_STATE__"})
-    assert 'const userValue = "__STORAGE_STATE__";' in ts
-
-
-def test_rendering_never_contains_a_secret_value(tmp_path):
+def test_login_config_never_contains_a_secret_value(tmp_path):
     e = load_exec_data(write(tmp_path, PROFILE_YAML), env={"SHOP_PW": PW})
-    ts = render_auth_setup(e.auth_profiles["customer"], base_url=BASE, storage_state="auth/state.json", data=e.data)
+    text = json.dumps(login_config(e.auth_profiles["customer"], base_url=BASE, storage_state="auth/state.json", data=e.data))
     for value in e.secrets.values():
-        assert value not in ts
-        for text in forms_of(value).values():
-            assert text not in ts
-    assert redact(ts, e) == ts  # redaction has nothing to remove either
-    assert "TESTGEN_SECRET_SHOP_PASSWORD" in ts
+        assert value not in text
+        for form in forms_of(value).values():
+            assert form not in text
+    assert redact(text, e) == text  # redaction has nothing to remove either
+    assert "TESTGEN_SECRET_SHOP_PASSWORD" in text
 
 
-def test_render_is_deterministic():
-    a = render_auth_setup(prof(user="{{secret.u}}"), base_url=BASE, storage_state="s.json")
-    assert a == render_auth_setup(prof(user="{{secret.u}}"), base_url=BASE, storage_state="s.json")
+def test_login_config_is_deterministic():
+    assert login_config(prof(user="{{secret.u}}"), base_url=BASE, storage_state="s.json") \
+        == login_config(prof(user="{{secret.u}}"), base_url=BASE, storage_state="s.json")
+
+
+def test_no_spec_or_test_file_is_rendered_any_more():
+    assert not hasattr(ed, "render_auth_setup") and not hasattr(ed, "_AUTH_TEMPLATE")
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# the TS is valid for Playwright's own parser, and the login runs against a local page
+# the login script against a local page
 # ----------------------------------------------------------------------------------------------------------------------
-needs_runner = pytest.mark.skipif(not (RUNNER_MODULES / "@playwright" / "test").exists() or not shutil.which("npx"),
-                                  reason="tools/testgen_runner is not installed (node_modules/@playwright/test)")
+def _runner_ok() -> bool:
+    from src.qa_gen.agentic.node_runner import runner_ready
 
-CONFIG = """import { defineConfig } from '@playwright/test';
-export default defineConfig({ testDir: '.', testMatch: '*.setup.ts', reporter: 'list' });
-"""
+    return runner_ready()[0]
 
 
-def _list_tests(folder: Path, ts: str, name: str = "auth.setup.ts") -> subprocess.CompletedProcess:
-    (folder / name).write_text(ts, encoding="utf-8")
-    (folder / "playwright.config.ts").write_text(CONFIG, encoding="utf-8")
-    nm = folder / "node_modules"
-    if not nm.exists():
-        nm.symlink_to(RUNNER_MODULES)
-    return subprocess.run(["npx", "--no-install", "playwright", "test", "--list"], cwd=folder, capture_output=True, text=True,
-                          timeout=120, env={**os.environ, "CI": "1"})
+needs_runner = pytest.mark.skipif(not _runner_ok(), reason="tools/testgen_runner is not installed (npm install + Chromium)")
 
 
 @needs_runner
-@pytest.mark.parametrize("profile", [
-    prof(),
-    prof(user="{{secret.user}}", user_field="page.getByLabel('E-mail')", password_field="#pw",
-         submit="page.getByRole('button', { name: 'Sign in' })", success_url_contains="/account", success_visible=".welcome",
-         failure_visible="page.locator('.error')"),
-    prof(name="odd \"name\" it's", user="{{data.u}}", success_url_contains='a"b`c${d}\\e'),
-], ids=["defaults", "explicit", "odd"])
-def test_rendered_setup_is_listed_by_playwright(tmp_path, profile):
-    ts = render_auth_setup(profile, base_url=BASE, storage_state="auth/state.json", data={"u": "a'b\"c`d${e}"})
-    res = _list_tests(tmp_path, ts)
-    assert res.returncode == 0, res.stdout + res.stderr
-    assert "testgen login" in res.stdout and "Total: 1 test" in res.stdout
-
-
-@needs_runner
-def test_invalid_ts_is_detected_by_the_same_check(tmp_path):
-    res = _list_tests(tmp_path, "import { test } from '@playwright/test';\ntest('x', async ({ page }) => { const = ; });\n")
-    assert res.returncode != 0  # guards the guard: a broken file does fail the --list check
-
-
-@needs_runner
-def test_login_against_a_local_page_saves_state_and_never_prints_the_password(tmp_path):
+def test_login_script_saves_the_session_and_never_prints_the_password(tmp_path):
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from urllib.parse import parse_qs
@@ -644,34 +601,38 @@ def test_login_against_a_local_page_saves_state_and_never_prints_the_password(tm
             self.send_header("Location", "/account" if good else "/login?bad=1")
             self.end_headers()
 
+    from src.qa_gen.agentic.node_runner import runner_dir
+
     srv = HTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{srv.server_port}"
     try:
         profile = AuthProfile("c", "/login", "{{data.u}}", "{{secret.pw}}", success_url_contains="/account")
-        ts = render_auth_setup(profile, base_url=base, storage_state="auth/state.json", data={"u": "bob@example.test"}, timeout_ms=4000)
-        (tmp_path / "playwright.config.ts").write_text(CONFIG, encoding="utf-8")
-        (tmp_path / "auth.setup.ts").write_text(ts, encoding="utf-8")
-        (tmp_path / "node_modules").symlink_to(RUNNER_MODULES)
+        cfg = login_config(profile, base_url=base, storage_state="auth/state.json", data={"u": "bob@example.test"}, timeout_ms=4000)
+        state = tmp_path / "state.json"
+        cfg["storage_state"] = str(state)
+        cfg_path, out_path = tmp_path / "in.json", tmp_path / "out.json"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
 
-        def run(pw: str) -> subprocess.CompletedProcess:
-            return subprocess.run(["npx", "--no-install", "playwright", "test"], cwd=tmp_path, capture_output=True, text=True,
-                                  timeout=180, env={**os.environ, "CI": "1", "TESTGEN_SECRET_PW": pw})
+        def run(env_extra: dict) -> tuple:
+            out_path.unlink(missing_ok=True)
+            env = {k: v for k, v in os.environ.items() if k != "TESTGEN_SECRET_PW"}
+            env.update(env_extra)
+            r = subprocess.run(["node", "login.mjs", str(cfg_path), str(out_path)], cwd=runner_dir(), capture_output=True, text=True,
+                               timeout=180, env=env)
+            return r, json.loads(out_path.read_text())
 
-        bad = run("wrong-pass-9x")
-        assert bad.returncode != 0
-        out = bad.stdout + bad.stderr
-        assert "[testgen:login] " in out and "wrong-pass-9x" not in out
-        assert not (tmp_path / "auth" / "state.json").exists()
+        r, res = run({"TESTGEN_SECRET_PW": "wrong-pass-9x"})
+        assert res["ok"] is False and "wrong-pass-9x" not in json.dumps(res) + r.stdout + r.stderr
+        assert ("not confirmed" in res["reason"] or "rejected" in res["reason"]) and not state.exists()
 
-        good = run(PW)
-        assert good.returncode == 0, good.stdout + good.stderr
-        assert PW not in good.stdout + good.stderr
-        state = json.loads((tmp_path / "auth" / "state.json").read_text())
-        assert any(c["name"] == "sid" for c in state["cookies"]) and storage_state_fresh(tmp_path / "auth" / "state.json")
+        r, res = run({"TESTGEN_SECRET_PW": PW})
+        assert res == {"ok": True}, res
+        assert PW not in r.stdout + r.stderr
+        saved = json.loads(state.read_text())
+        assert any(c["name"] == "sid" for c in saved["cookies"]) and storage_state_fresh(state)
 
-        missing = subprocess.run(["npx", "--no-install", "playwright", "test"], cwd=tmp_path, capture_output=True, text=True,
-                                 timeout=180, env={k: v for k, v in os.environ.items() if k != "TESTGEN_SECRET_PW"})
-        assert missing.returncode != 0 and "TESTGEN_SECRET_PW is not set" in missing.stdout + missing.stderr
+        r, res = run({})
+        assert res["ok"] is False and "TESTGEN_SECRET_PW is not set" in res["reason"]
     finally:
         srv.shutdown()

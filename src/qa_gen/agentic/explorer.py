@@ -25,6 +25,7 @@ from pydantic import ValidationError
 
 from src.qa_gen.agentic.models import ContextBrief, ExplorerOutput
 from src.qa_gen.agentic.researcher import (CallLog, Deadline, _env_float, _env_int, _run, bound_model, extract_json,
+                                           json_repair_prompt,
                                            force_final, grant_calls, guarded_callbacks, run_budget, timeout_limit, wait_bounded)
 
 AGENT_NAME = "testgen_explorer"
@@ -439,9 +440,8 @@ def _repair_prompt(error: str) -> str:
     """Tell the model exactly what was wrong (the field, the bad value, what is allowed), not just "retry" - a generic
     retry prompt often gets the identical bad reply back (seen live: `kind: "fieldset"` twice in a row), because the
     model does not know what to change. Mirrors designer.py's `repair_prompt`."""
-    return ("Your reply was not the JSON object described. The parser said:\n" + error[:600] +
-            "\n\nReply with ONLY the corrected JSON object now (fix the field(s) named above; keep everything else "
-            "the same), no tool calls.")
+    return json_repair_prompt(error).replace("corrected JSON object now", "corrected JSON object now (fix what is "
+                                             "named above; keep everything else the same)")
 
 
 def _parse_or_none(reply: str, info: Dict[str, Any]) -> Optional[ExplorerOutput]:

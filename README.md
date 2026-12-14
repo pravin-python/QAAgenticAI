@@ -310,7 +310,7 @@ Select `qa_agent` in the ADK Web UI dropdown and start chatting!
 ### 7. Agentic Test Generation (`testgen`)
 
 The `testgen` command runs all 6 pipeline stages in one go:
-**Context → Explorer → Designer → Judge → Executor → Specs + Report**
+**Context → Explorer → Designer → Judge → Executor (AI agent on Playwright MCP) → Report**
 
 ```bash
 # All 6 stages: context, explore, design, judge, execute, report (default)
@@ -329,9 +329,6 @@ python qa_kb.py testgen \
 # Run stages 5-6 separately on an existing run folder
 python qa_kb.py testgen-execute --run testgen_output/<run-folder>
 
-# Write specs only (no browser run)
-python qa_kb.py testgen-specs --run testgen_output/<run-folder>
-
 # Re-run the judge on an edited cases.json
 python qa_kb.py testgen-judge --run testgen_output/<run-folder>
 
@@ -347,7 +344,7 @@ python qa_kb.py testgen-report --run testgen_output/<run-folder>
 | `ui_map.json` | 2 | Observed elements and interactions |
 | `cases.json` | 3-4 | Approved test cases (source of truth) |
 | `cases.md` | 3-4 | Human-readable cases |
-| `specs/*.spec.ts` | 5 | Runnable Playwright specs |
+| `artifacts/<case>/` | 5 | Evidence per case: steps, checks, console, network, screenshot, every browser call (`calls/`) and the executor's claims (`executor.json`) |
 | `execution.json` | 5 | Per-case verdict: pass / fail_app_bug / fail_test_defect / blocked |
 | `report.md` | 6 | Summary for people |
 

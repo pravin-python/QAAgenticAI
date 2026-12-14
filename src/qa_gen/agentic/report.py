@@ -17,10 +17,11 @@ Everything is in the order of the cases file, so the same execution always gives
 `execution.json` is already redacted, and the case steps only hold placeholders (`{{secret.x}}`).
 """
 
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Sequence, Set
 
 VERDICT_ORDER = ("pass", "fail_app_bug", "fail_test_defect", "fail_needs_review", "blocked", "skipped")
 FAILING = ("fail_app_bug", "fail_test_defect", "fail_needs_review")
+SIDE_TYPES = ("a11y", "ui")  # case types whose failure does not make a functional requirement FAILING
 VERDICT_LABEL = {
     "pass": "PASS",
     "fail_app_bug": "FAIL (app bug)",
@@ -143,15 +144,36 @@ def stale_cases(case_set: Any, execution: Dict[str, Any]) -> Dict[str, str]:
     return out
 
 
-def _requirement_rows(case_set: Any, rows: List[Dict[str, Any]], stale: Dict[str, str]) -> List[Dict[str, Any]]:
-    """Per requirement: the verdicts of its cases and one status, verified / failing / not verified / not tested."""
+def _requirement_rows(case_set: Any, rows: List[Dict[str, Any]], stale: Dict[str, str],
+                      absent_live: Sequence[str] = ()) -> List[Dict[str, Any]]:
+    """Per requirement: the verdicts of its cases and one status, verified / partly verified / FAILING / open question /
+    not verified / not tested. `partly verified` also when its cases passed but the design checks found something the
+    requirement names that no assertion checks (`validation.requirement_gaps`); `open question` when only a question for a
+    person stands for it; `absent_live`: requirements none of whose elements the live probe found, said in the reason."""
     reqs = list(getattr(case_set, "requirements", None) or [])
+    questions: Dict[str, str] = {}
+    for c in getattr(case_set, "cases", None) or []:
+        if _g(c, "needs_clarification"):
+            for rid in _g(c, "requirement_ids") or []:
+                questions.setdefault(rid, str(_g(c, "needs_clarification")))
+    gaps: Dict[str, List[Any]] = {}
+    for g in ((getattr(case_set, "validation", None) or {}).get("requirement_gaps") or []):
+        gaps.setdefault(g.get("requirement_id"), []).append(g.get("value"))
     by_req: Dict[str, List[Dict[str, Any]]] = {}
+    case_type = {c.id: str(_g(c, "type") or "") for c in getattr(case_set, "cases", None) or []}
     for r in rows:
         if r["id"] in stale:
             continue
+        narrowed = r.get("requirements_failed")
         for rid in r.get("requirement_ids") or []:
-            by_req.setdefault(rid, []).append(r)
+            if r.get("verdict") in FAILING and narrowed and rid not in narrowed and not r.get("failed_step"):
+                # every check of the case ran, and the failed ones belong to another requirement: this one's held
+                by_req.setdefault(rid, []).append({**r, "verdict": "pass", "reason": f"its checks held ({r['id']} failed on "
+                                                   f"{', '.join(narrowed)})"})
+                continue
+            if r.get("verdict") in FAILING and narrowed and rid not in narrowed:
+                continue  # a step failed before the checks: nothing of this requirement was checked
+            by_req.setdefault(rid, []).append({**r, "kind": case_type.get(r["id"], "")})
     explained = {}
     for nc in getattr(case_set, "not_covered", None) or []:
         rid = _g(nc, "requirement_id")
@@ -161,7 +183,11 @@ def _requirement_rows(case_set: Any, rows: List[Dict[str, Any]], stale: Dict[str
     for q in reqs:
         rid = _g(q, "id")
         got = by_req.get(rid, [])
-        v = [r["verdict"] for r in got]
+        # an accessibility or look-and-feel case that fails is a finding about the requirement's element, not proof that
+        # the behaviour the requirement names is broken: it never makes the requirement FAILING on its own
+        side = [r for r in got if r.get("kind") in SIDE_TYPES and r["verdict"] in FAILING]
+        core = [r for r in got if r not in side]
+        v = [r["verdict"] for r in core]
         if "fail_app_bug" in v:
             status = "FAILING"
         elif "pass" in v and not any(x in FAILING or x == "blocked" for x in v):
@@ -178,6 +204,19 @@ def _requirement_rows(case_set: Any, rows: List[Dict[str, Any]], stale: Dict[str
             why = "; ".join(f"{r['id']} {VERDICT_LABEL.get(r['verdict'], r['verdict'])}" for r in left[:4])
             if not got:
                 why = explained.get(rid) or "no approved case covers it"
+        if side:
+            note = "; ".join(f"{r['id']} {VERDICT_LABEL.get(r['verdict'], r['verdict'])} ({r.get('kind')})" for r in side[:3])
+            why = "; ".join(x for x in (why, f"{_g(side[0], 'kind') or 'a11y'} finding, not the behaviour: {note}") if x)
+            if status == "not tested":
+                status = "not verified"
+        if status in ("verified", "partly verified") and gaps.get(rid):
+            status = "partly verified"
+            why = "; ".join(x for x in (why, "not checked by any case: " + ", ".join(repr(v) for v in gaps[rid][:4])) if x)
+        if status in ("not verified", "not tested") and rid in questions:
+            status = "open question"
+            why = f"a person must answer: {questions[rid]}"
+        if rid in set(absent_live) and status not in ("verified", "FAILING"):
+            why = "not on the live site (the live probe found none of its elements)" + (f"; {why}" if why else "")
         out.append({"id": rid, "text": _g(q, "text") or "", "status": status,
                     "cases": ", ".join(f"{r['id']} {VERDICT_LABEL.get(r['verdict'], r['verdict'])}" for r in got) or "-",
                     "why": why})
@@ -219,8 +258,14 @@ def _review_reason(case: Any) -> str:
     return ""
 
 
+def sure_bug(row: Dict[str, Any], execution: Dict[str, Any]) -> bool:
+    """An app-bug verdict a reader may report: high confidence, which the executor's evidence check only gives to a mismatch
+    code confirmed from the saved page (or the page itself answering 4xx / 5xx)."""
+    return row.get("verdict") == "fail_app_bug" and row.get("confidence") == "high"
+
+
 def next_steps(execution: Dict[str, Any], *, stale: Optional[Dict[str, str]] = None,
-               untested: Optional[List[str]] = None) -> List[str]:
+               untested: Optional[List[str]] = None, questions: Optional[List[str]] = None) -> List[str]:
     """What the person should do next, from what happened (deterministic, no model)."""
     cases = execution.get("cases") or []
     stale = stale or {}
@@ -230,8 +275,8 @@ def next_steps(execution: Dict[str, Any], *, stale: Optional[Dict[str, str]] = N
         out.append(f"Run `testgen-execute` again: {', '.join(sorted(stale))} changed in cases.json after this run, so their "
                    "verdicts below describe the old cases.")
     bugs = by["fail_app_bug"]
-    sure = [c["id"] for c in bugs if c.get("confidence") == "high"]
-    likely = [c["id"] for c in bugs if c.get("confidence") != "high"]
+    sure = [c["id"] for c in bugs if sure_bug(c, execution)]
+    likely = [c["id"] for c in bugs if c["id"] not in sure]
     if sure:
         out.append(f"Report to the developers: {', '.join(sure)} read the element and it differs from the value the task or "
                    "the cited code gives. Check the expected value against its source first.")
@@ -243,7 +288,7 @@ def next_steps(execution: Dict[str, Any], *, stale: Optional[Dict[str, str]] = N
                    "evidence cannot tell a site bug from a test problem. Running `testgen-probe` before the next run helps.")
     if by["fail_test_defect"]:
         ids = ", ".join(c["id"] for c in by["fail_test_defect"])
-        out.append(f"Fix the tests, not the site: {ids}. Each case's cause says what is wrong. The specs use the case's own "
+        out.append(f"Fix the tests, not the site: {ids}. Each case's cause says what is wrong. The executor uses the case's own "
                    "locators and expected values: correct them in `cases.json` (or fix `ui_map.json` and run `testgen-design` "
                    "again), then run `testgen-execute` again.")
     missing = execution.get("missing_data") or {}
@@ -266,6 +311,10 @@ def next_steps(execution: Dict[str, Any], *, stale: Optional[Dict[str, str]] = N
                        f"site, not a bug): rerun them with `--only {','.join(env)}`.")
         else:
             out.append("The site could not be reached: check the URL, the network and `--allow-host`, then rerun.")
+    if "slow_page" in kinds:
+        slow = [c["id"] for c in by["blocked"] if c.get("blocked_kind") == "slow_page"]
+        out.append(f"The site answered but was too slow for {', '.join(slow)} (not a bug verdict): rerun them with "
+                   f"`--only {','.join(slow)}`, or raise the action timeout.")
     if "runner" in kinds:
         out.append("The runner gave no result for some cases (time limit, crash): see `logs/` and rerun them with `--only`.")
     if "destructive" in kinds or "refused" in kinds:
@@ -274,15 +323,22 @@ def next_steps(execution: Dict[str, Any], *, stale: Optional[Dict[str, str]] = N
     if "writes" in kinds:
         out.append("Cases that write data were blocked: use a test environment and pass `--allow-writes` to run them.")
     if "clarification" in kinds:
-        out.append("Answer the open questions of the blocked cases (`needs_clarification`) and design them again.")
-    if "spec" in kinds:
-        out.append("Some cases could not be turned into a spec (unsupported step or assertion): see the reasons below.")
+        asked = [c["id"] for c in by["blocked"] if c.get("blocked_kind") == "clarification"]
+        out.append(f"Answer the open question(s) of {', '.join(asked)}"
+                   + (f" ({', '.join(questions)})" if questions else "") + " and run `testgen-design` again.")
     review = [c["id"] for c in by["skipped"] if "review status" in (c.get("reason") or "") and not _duplicate(c)]
     if review:
         out.append(f"{', '.join(review)} {'was' if len(review) == 1 else 'were'} not approved by the design review and did not run: see their reasons under "
                    "Blocked and skipped, then run `testgen-design` again.")
+    if questions and "clarification" not in kinds:  # otherwise said above, with the blocked cases
+        out.append(f"Answer the open question(s) of {', '.join(questions)} (see Requirement coverage), then run "
+                   "`testgen-design` again.")
     if untested:
         out.append(f"No case verified {', '.join(untested)}: see Requirement coverage.")
+    slow_pages = sorted({h for c in cases for h in c.get("hints") or [] if str(h).startswith("slow page load:")})
+    if slow_pages:
+        out.append(f"Site speed (a finding, not a test failure): {slow_pages[0]}"
+                   + (f" (+{len(slow_pages) - 1} more)" if len(slow_pages) > 1 else ""))
     flaky = [c["id"] for c in cases if c.get("flaky")]
     if flaky:
         out.append(f"Flaky (passed only on the retry): {', '.join(flaky)}. Check waits and test data before trusting them.")
@@ -293,8 +349,6 @@ def next_steps(execution: Dict[str, Any], *, stale: Optional[Dict[str, str]] = N
             out.append("Nothing to fix: every case that ran passed.")
         else:
             out.append("No case was run.")
-    out.append("The generated specs are in `specs/` and run on their own: `npx playwright test --config playwright.config.ts` "
-               "from this folder.")
     return out
 
 
@@ -312,8 +366,9 @@ def render_report(case_set: Any, execution: Dict[str, Any]) -> str:
     stale = stale_cases(case_set, execution)
     rows = [_with_duplicate(r, cases_by_id.get(r["id"]), stale) for r in rows]
     execution = {**execution, "cases": rows}
-    req_rows = _requirement_rows(case_set, rows, stale)
+    req_rows = _requirement_rows(case_set, rows, stale, inputs.get("requirements_absent_live") or ())
     untested = [r["id"] for r in req_rows if r["status"] in ("not verified", "not tested")]
+    questions = [r["id"] for r in req_rows if r["status"] == "open question"]
     L: List[str] = []
     L.append(f"# Test execution report: {execution.get('run_id') or getattr(case_set, 'run_id', '')}")
     L.append("")
@@ -321,11 +376,10 @@ def render_report(case_set: Any, execution: Dict[str, Any]) -> str:
     L.append(f"- Site under test: {execution.get('base_url') or '(not set)'}")
     if getattr(case_set, "task", None):
         L.append(f"- Task: {_cell(case_set.task, 300)}")
-    if execution.get("mode") == "specs_only":
-        L.append("- Mode: specs written, nothing was run")
-    if rt.get("playwright") or rt.get("node"):
-        L.append(f"- Runner: Playwright {rt.get('playwright') or '?'}, Node {rt.get('node') or '?'}"
-                 + (f", {rt['duration_s']} s" if rt.get("duration_s") is not None else ""))
+    if rt.get("server") or rt.get("engine") == "mcp":
+        L.append(f"- Runner: AI executor on Playwright MCP ({rt.get('server') or '?'}), model {rt.get('model') or '?'}, "
+                 f"{rt.get('tool_calls', 0)} browser calls in {rt.get('duration_s', 0)} s. The executor reports what it saw; "
+                 "every claim was re-checked by code against its saved evidence, and an unbacked claim is never a pass or a bug.")
     login = execution.get("login") or {}
     if login.get("profile"):
         L.append(f"- Login: profile `{login['profile']}`, {login.get('status')}"
@@ -352,8 +406,8 @@ def render_report(case_set: Any, execution: Dict[str, Any]) -> str:
     # the bottom line: what a reader should act on
     live_rows = [r for r in rows if r["id"] not in stale]
     bugs = [r for r in live_rows if r.get("verdict") == "fail_app_bug"]
-    sure = [r["id"] for r in bugs if r.get("confidence") == "high"]
-    likely = [r["id"] for r in bugs if r.get("confidence") != "high"]
+    sure = [r["id"] for r in bugs if sure_bug(r, execution)]
+    likely = [r["id"] for r in bugs if r["id"] not in sure]
     tdef = [r["id"] for r in live_rows if r.get("verdict") == "fail_test_defect"]
     rev = [r["id"] for r in live_rows if r.get("verdict") == "fail_needs_review"]
     L.append("## Bottom line")
@@ -367,7 +421,10 @@ def render_report(case_set: Any, execution: Dict[str, Any]) -> str:
              + (f"; {total - len(ran)} did not run (blocked or skipped)" if total - len(ran) else ""))
     if req_rows:
         done = sum(1 for r in req_rows if r["status"] == "verified")
+        partly = [r["id"] for r in req_rows if r["status"] == "partly verified"]
         L.append(f"- Requirements verified: {done} of {len(req_rows)}"
+                 + (f"; partly: {', '.join(partly)}" if partly else "")
+                 + (f"; open questions: {', '.join(questions)}" if questions else "")
                  + (f"; not verified: {', '.join(untested)}" if untested else ""))
     L.append("")
 
@@ -464,10 +521,14 @@ def render_report(case_set: Any, execution: Dict[str, Any]) -> str:
         ev = c.get("evidence") or {}
         links = [x for x in (_link(ev.get("screenshot"), "screenshot"), _link(ev.get("steps"), "steps"),
                              _link(ev.get("asserts"), "assertions"), _link(ev.get("network"), "network"),
-                             _link(ev.get("console"), "console"), _link(ev.get("trace"), "trace"),
-                             _link(c.get("spec"), "spec")) if x]
+                             _link(ev.get("console"), "console"),
+                             _link(ev.get("executor"), "executor claims and calls")) if x]
         if links:
             L.append("- Evidence: " + ", ".join(links))
+        for o in (c.get("observations") or [])[:8]:
+            L.append(f"- Observation ({o.get('kind') or 'other'}, {o.get('by') or 'executor'}): {_cell(o.get('text'), 240)}")
+        if c.get("stop_reason") and c.get("verdict") in ("blocked", "fail_needs_review"):
+            L.append(f"- The executor stopped: {_cell(c['stop_reason'], 240)}")
         for h in c.get("hints") or []:
             L.append(f"- Hint: {h}")
         L.append("")
@@ -506,7 +567,7 @@ def render_report(case_set: Any, execution: Dict[str, Any]) -> str:
 
     L.append("## What to do next")
     L.append("")
-    for s in next_steps(execution, stale=stale, untested=untested):
+    for s in next_steps(execution, stale=stale, untested=untested, questions=questions):
         L.append(f"- {s}")
     L.append("")
     return "\n".join(L)

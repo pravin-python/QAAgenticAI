@@ -47,12 +47,6 @@ def test_probe_refuses_a_production_host_that_is_not_listed(tmp_path):
         live_probe.run_probe(run, "https://www.some-real-shop.com", [], runner=lambda c, o: None)
 
 
-def test_executor_says_hidden_when_the_element_matched_but_never_showed():
-    from src.qa_gen.agentic import execute_stage as ex
-    src = Path(ex.__file__).read_text()
-    assert "hidden_until_interaction" in src
-
-
 def test_probe_works_with_a_relative_run_folder(tmp_path, monkeypatch):
     (tmp_path / "out").mkdir()
     run = _run(tmp_path / "out")
@@ -77,6 +71,66 @@ def test_extract_json_repairs_the_usual_slips_of_a_long_reply():
     import pytest
     with pytest.raises(ValueError):
         extract_json('{"a": "x" 5}')
+
+
+def test_extract_json_escapes_quotes_a_model_copied_from_quoted_ui_text():
+    """A task that quotes a message ("Your search returned no results") gets copied into task_quote / page_should with its
+    quotes unescaped. Seen live: the researcher's reply failed twice at the same character and the whole stage stopped."""
+    from src.qa_gen.agentic.researcher import extract_json
+    reply = '''Here it is:
+```json
+{
+  "requirements": [
+    {"id": "R5",
+     "task_quote": "submitting a non-matching keyword shows "Your search returned no results"",
+     "page_should": {"contain": [""Your search returned no results""], "do": ["shows "X", then stops"]},
+     "note": "Click "OK", then wait", "status": "cited"}
+  ]
+}
+```'''
+    r = extract_json(reply)["requirements"][0]
+    assert r["task_quote"] == 'submitting a non-matching keyword shows "Your search returned no results"'
+    assert r["page_should"] == {"contain": ['"Your search returned no results"'], "do": ['shows "X", then stops']}
+    assert r["note"] == 'Click "OK", then wait' and r["status"] == "cited"
+    # a quote the task left open, copied as written: the text keeps it, the next key is intact
+    r = extract_json('{"q": "shows "No results", "status": "cited"}')
+    assert r == {"q": 'shows "No results', "status": "cited"}
+    # in arrays, and already-escaped quotes beside unescaped ones
+    assert extract_json('{"a": ["Click "OK", then wait", "b"], "c": "x \\"y\\" and "z""}') == {
+        "a": ['Click "OK", then wait', "b"], "c": 'x "y" and "z"'}
+
+
+def test_valid_json_is_not_changed_by_the_quote_repair():
+    import json
+    from src.qa_gen.agentic.researcher import _escape_inner_quotes, repair_json
+    v = json.dumps({"a": ['x"y', "\\", {"k": 'v,"w":'}], "b": None, "c": [True, -1.5, ""], "d": {"": "}"}})
+    assert _escape_inner_quotes(v) == v
+    # a cut-off reply with an escaped quote in it: the escape does not end the string
+    assert repair_json('{"cases": [{"id": "C1", "t": "a \\"q\\" b"}, {"id": "C2", "steps": [{"a": 1},') == {
+        "cases": [{"id": "C1", "t": 'a "q" b'}, {"id": "C2", "steps": [{"a": 1}]}]}
+
+
+def test_an_unparseable_reply_says_where_and_the_repair_turn_says_how():
+    import pytest
+    from src.qa_gen.agentic.researcher import extract_json, json_repair_prompt
+    with pytest.raises(ValueError) as e:
+        extract_json('{"a": "x" 5}')
+    assert '⟪HERE⟫5}' in str(e.value) and "line 1 column 11" in str(e.value)
+    p = json_repair_prompt(str(e.value))
+    assert "⟪HERE⟫" in p and '\\"' in p and "no tool calls" in p and "Reply with ONLY" in p
+    assert "double quote" not in json_repair_prompt("1 validation error for X: kind: bad value")
+
+
+def test_every_stage_repair_turn_passes_the_parser_error_on():
+    """The researcher and the judge sent a bare "reply with the JSON only", and got the same broken reply back."""
+    from pathlib import Path
+    from src.qa_gen.agentic import designer, explorer, judge, researcher
+    for mod in (researcher, judge):
+        src = Path(mod.__file__).read_text()
+        assert "Reply with ONLY that JSON object now" not in src and "json_repair_prompt(" in src
+    err = "JSONDecodeError: Expecting ',' delimiter near a⟪HERE⟫b"
+    assert "⟪HERE⟫" in designer.repair_prompt(err) and "double quote" in designer.repair_prompt(err)
+    assert "⟪HERE⟫" in explorer._repair_prompt(err) and "double quote" in explorer._repair_prompt(err)
 
 
 def test_standalone_stage_runners_use_the_models_of_providers_yaml(monkeypatch):

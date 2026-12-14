@@ -145,7 +145,7 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
     from src.execution.browser_session import validate_target_url
     from src.qa_gen.agentic.design_stage import load_map
     from src.qa_gen.agentic.explore_stage import write_map
-    from src.qa_gen.agentic.spec_gen import runner_dir
+    from src.qa_gen.agentic.node_runner import runner_dir
 
     run_dir = Path(run_dir).resolve()  # node runs in the runner folder: its paths must not be relative
     m = load_map(run_dir)

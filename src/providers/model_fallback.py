@@ -38,6 +38,7 @@ an attempt is answered the model stays without thinking for the rest of the proc
 """
 
 import asyncio
+import contextlib
 import contextvars
 import email.utils
 import logging
@@ -47,7 +48,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -398,6 +399,31 @@ def stage_thinking(stage: str) -> Optional[bool]:
     return v if isinstance(v, bool) else None
 
 
+def stage_max_output_tokens(stage: Optional[str]) -> int:
+    """Most tokens one answer of *stage* may generate (thinking included): providers.yaml testgen_stages.<stage>.
+    max_output_tokens > QA_LLM_MAX_OUTPUT_TOKENS > 65536; 0 = the provider's own limit. Without a cap a reasoning model
+    caught in a loop generates until the provider's ceiling (seen live: the designer's answer and its repair turn each ran
+    to 131,072 tokens, 34 minutes, and neither was JSON); a good designer answer is 20-30k."""
+    v = _load_stage_yaml().get(stage, {}).get("max_output_tokens") if stage else None
+    if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+        return v
+    return int(_env_float("QA_LLM_MAX_OUTPUT_TOKENS", 65536, 0))
+
+
+_NO_THINKING: "contextvars.ContextVar[bool]" = contextvars.ContextVar("qa_no_thinking", default=False)
+
+
+@contextlib.contextmanager
+def no_thinking() -> Iterator[None]:
+    """Requests made inside go without thinking when the stage's model allows switching it off (testgen_stages.<stage>.
+    thinking: true): for a turn that only reformats (a JSON repair), where thinking adds time and the risk of a loop."""
+    token = _NO_THINKING.set(True)
+    try:
+        yield
+    finally:
+        _NO_THINKING.reset(token)
+
+
 def backoff_delay(attempt: int, retry_after: Optional[float] = None, rate_limited: bool = False,
                   rng: Optional[random.Random] = None) -> float:
     """Seconds to sleep before retry number `attempt` (0-based).
@@ -645,7 +671,7 @@ def fallback_lite_llm(fallback_models: List[str], **kwargs: Any) -> Any:
                 if is_gone(model) and i < len(candidates) - 1:
                     continue
                 llm_request.model = model
-                if is_degraded(model):
+                if is_degraded(model) or _NO_THINKING.get():
                     self._qa_thinking_off(llm_request)
                 try:
                     last_resp: Optional[Any] = None

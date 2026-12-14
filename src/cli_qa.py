@@ -558,16 +558,6 @@ def _exec_call(fn, *args, _broad: bool = True, **kwargs):
         raise typer.Exit(2)
 
 
-def _print_specs(res: dict) -> None:
-    console.print(Panel(JSON.from_data({
-        "run": res["run_dir"], "base_url": res["base_url"], "specs": res["specs"], "files": res["files"],
-        "blocked": res["blocked"], "skipped": res["skipped"], "missing_data": res["missing_data"],
-        "next": "npx --no-install playwright test --list --config playwright.config.ts (from the run folder), or testgen-execute",
-    }), title="Specs written (nothing was run)"))
-    if res.get("warning"):
-        console.print(f"[yellow]{res['warning']}[/yellow]")
-
-
 def _print_execution(res: dict) -> None:
     c = res["counts"]
     console.print(Panel(JSON.from_data({
@@ -579,25 +569,6 @@ def _print_execution(res: dict) -> None:
     console.print(f"Execution (next agent): {res['execution_path']}", soft_wrap=True)
     if res["failing"]:
         console.print(f"[yellow]Failing: {', '.join(res['failing'])}[/yellow]")
-
-
-@app.command("testgen-specs")
-def cmd_testgen_specs(
-    run: Path = typer.Option(..., "--run", help="Run folder holding cases.json"),
-    url: str = typer.Option("", "--url", help="Site under test (default: testgen.yaml `execute.base_url`, else the host of cases.json)"),
-    test_data: Optional[Path] = typer.Option(None, "--test-data", help="YAML with `data:` / `secrets:` / `auth_profiles:`"),
-    only: str = typer.Option("", "--only", help="Comma-separated case ids (default: all approved cases)"),
-    allow_host: Optional[list[str]] = typer.Option(None, "--allow-host", help="Another host the specs may reach (repeatable)"),
-    allow_writes: bool = typer.Option(False, "--allow-writes", help="Also write specs of cases that write data"),
-    auth: str = typer.Option("", "--auth", help="Name of a login profile of the test data"),
-) -> None:
-    """Test generation, stage 6 only: write the Playwright specs (specs/, playwright.config.ts) of the approved cases into the run folder. No browser starts, nothing is run, no execution.json is written."""
-    from src.qa_gen.agentic.execute_stage import run_execute
-
-    d = _run_dir_arg(run)
-    _print_specs(_exec_call(run_execute, d, base_url=url or None, test_data=test_data, auth=auth or None,
-                            allow_hosts=tuple(allow_host or ()), allow_writes=allow_writes,
-                            only=[o.strip() for o in only.split(",") if o.strip()] or None, specs_only=True))
 
 
 @app.command("testgen-execute")
@@ -613,7 +584,7 @@ def cmd_testgen_execute(
     fresh_login: bool = typer.Option(False, "--fresh-login", help="Log in again even when a recent saved session exists"),
     project: str = typer.Option("", "--project", "-p", help="Project slug for testgen.yaml settings (default: the one in cases.json)"),
 ) -> None:
-    """Test generation, stages 5-6: write the specs, run them with the pinned Playwright runner and give every case a verdict (pass, fail_app_bug, fail_test_defect, fail_needs_review, blocked, skipped) -> execution.json (for the next agent) and report.md (for people). Failing tests do not make the command fail; usage errors do."""
+    """Test generation, stages 5-6: run the approved cases on the site and give every case a verdict (pass, fail_app_bug, fail_test_defect, fail_needs_review, blocked, skipped) -> execution.json (for the next agent) and report.md (for people). An AI executor drives the site through Playwright MCP, one fresh browser per case; code re-checks each of its claims against the saved evidence. No Playwright spec is generated. Failing tests do not make the command fail; usage errors do."""
     from src.qa_gen.agentic.execute_stage import run_execute
 
     d = _run_dir_arg(run)
@@ -680,13 +651,13 @@ def cmd_testgen(
     judge_model: Optional[str] = typer.Option(None, "--judge-model", help="Judge model"),
     no_judge: bool = typer.Option(False, "--no-judge", help="Code gates only, no AI judge"),
     theme: str = typer.Option("", "--theme", help="Live storefront theme, e.g. Vendor/theme (default: testgen.yaml)"),
-    execute: bool = typer.Option(True, "--execute/--no-execute", help="Run the approved cases on the site after design (stage 5: specs, browser, verdicts, execution.json, report.md). Default: yes. Pass --no-execute to stop after cases.json."),
+    execute: bool = typer.Option(True, "--execute/--no-execute", help="Run the approved cases on the site after design (stage 5: the browser run, verdicts, execution.json, report.md). Default: yes. Pass --no-execute to stop after cases.json."),
     allow_host: Optional[list[str]] = typer.Option(None, "--allow-host", help="A host other than localhost the run may use (repeatable; production hosts are refused unless listed)"),
     auth: str = typer.Option("", "--auth", help="Name of a login profile in the test-data file"),
     probe: bool = typer.Option(True, "--probe/--no-probe", help="Check the UI map on the live site before design (read-only page visits; also with --no-execute). Default: yes."),
 ) -> None:
     """Test generation from a task, all 6 stages in one go: asks for the URL, the task and the expected behaviour, then
-    Context -> Explorer -> Designer + Judge -> Executor + Specs -> cases.md, execution.json and report.md.
+    Context -> Explorer -> Designer + Judge -> Executor -> cases.md, execution.json and report.md.
     Pass --no-execute to stop after stage 4 (cases.json only; the site is only read by the live probe, --no-probe skips it)."""
     from src.qa_gen.agentic.pipeline import check_url, run_task_pipeline, stage_stop_reason
     from src.qa_gen.agentic.themes import project_for_url

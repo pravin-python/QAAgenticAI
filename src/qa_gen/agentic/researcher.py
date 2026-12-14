@@ -87,6 +87,11 @@ def bound_model(model: Any, stage: Optional[str] = None) -> Any:
             extra["num_retries"] = 0
         elif llm_retries():
             extra.setdefault("num_retries", llm_retries())
+        from src.providers.model_fallback import stage_max_output_tokens
+
+        cap = stage_max_output_tokens(stage)
+        if cap and extra.get("max_tokens") is None:  # a looping answer ends at the cap, not at the provider's ceiling
+            extra["max_tokens"] = cap
         if stage:
             from src.providers.model_fallback import stage_thinking
 
@@ -141,11 +146,39 @@ def extract_json(text: str) -> Dict[str, Any]:
     except json.JSONDecodeError as first:
         fixed = repair_json(t)  # a long reply often has one missing comma or an unescaped quote: fix that, not the whole answer
         if fixed is None:
-            raise first
+            # say where and show the text there: the error alone ("Expecting ',' delimiter: line 83 column 17") tells
+            # neither the model (in the repair turn) nor a person (in parse_errors) what to change
+            raise json.JSONDecodeError(f"{first.msg} near {error_excerpt(t, first.pos)}", t, first.pos) from None
         data = fixed
     if not isinstance(data, dict):
         raise ValueError("the reply is not a JSON object")
     return data
+
+
+def error_excerpt(text: str, pos: int, before: int = 70, after: int = 30) -> str:
+    """The text around a parse error, the error position marked with ⟪HERE⟫, on one line."""
+    head, tail = text[max(0, pos - before):pos], text[pos:pos + after]
+    return repr(head)[1:-1] + "⟪HERE⟫" + repr(tail)[1:-1]
+
+
+CUT_OFF_CHARS = 120_000  # about 30k tokens of JSON: longer than any good answer of a stage seen so far
+
+
+def json_repair_prompt(error: str, tools: bool = False, reply_chars: Optional[int] = None) -> str:
+    """The repair turn after an unparseable reply: the parser's message (with the text at the error) and, for the usual cause
+    of a delimiter error, how to write it. A bare "reply with the JSON only" got the identical broken reply back (seen live:
+    the same error at the same character twice), because the model does not know what was wrong."""
+    hint = ""
+    if any(k in error for k in ("delimiter", "Unterminated string", "Invalid control character", "Expecting property name")):
+        hint = ("\nThe usual cause: a double quote inside a text value. Inside a JSON string write it as \\\" "
+                "(for example \"shows \\\"No results\\\"\") or use single quotes ('No results'); write a line break "
+                "as \\n. Put a comma between items.")
+    if reply_chars and reply_chars >= CUT_OFF_CHARS:
+        # a reply this long most likely hit the output cap: a repair of the same size would be cut off again
+        hint += ("\nYour reply was very long (" + f"{reply_chars:,}" + " characters) and was probably cut off at the "
+                 "output limit. Write it shorter: no repeated text, short titles and reasons, each item once.")
+    return ("Your reply was not the JSON object described. The parser said:\n" + error[:600] + hint +
+            "\n\nReply with ONLY the complete corrected JSON object now" + ("" if tools else ", no tool calls") + ".")
 
 
 _REPEAT = re.compile(r'''((?:"(?:[^"\\\n]|\\.)*"\s*\+\s*)*)"((?:[^"\\\n]|\\.)*)"\.repeat\(\s*(\d{1,4})\s*\)((?:\s*\+\s*"(?:[^"\\\n]|\\.)*")*)''')
@@ -170,8 +203,22 @@ def _expand_repeats(text: str) -> str:
 def repair_json(text: str, max_fixes: int = 60) -> Any:
     """Parse `text` after fixing the usual slips of a model writing long JSON: a missing comma between values, an unescaped
     quote inside a string, a trailing comma, a reply cut off before its closing brackets. Returns the parsed value, or None when
-    it cannot be repaired. Only these mechanical fixes: no value is invented."""
+    it cannot be repaired. Only these mechanical fixes: no value is invented.
+
+    Inner quotes are escaped first by reading the JSON structure around each quote (`_escape_inner_quotes`): the error-driven
+    loop alone cannot repair a quote that ends right where its string ends (`"shows "No results""`), a value wrapped in
+    quotes (`""No results""`) or a quoted phrase followed by a comma (`"shows "X", then"`). The loop on the text as written
+    is the fallback."""
     t = _expand_repeats(text)
+    escaped = _escape_inner_quotes(t)
+    if escaped != t:
+        fixed = _repair_loop(escaped, max_fixes)
+        if fixed is not None:
+            return fixed
+    return _repair_loop(t, max_fixes)
+
+
+def _repair_loop(t: str, max_fixes: int) -> Any:
     for _ in range(max_fixes):
         try:
             return _loads(t)
@@ -205,9 +252,12 @@ def repair_json(text: str, max_fixes: int = 60) -> Any:
     in_str = esc = False
     end = 0
     for i, ch in enumerate(t):
-        if in_str:
-            esc = (ch == "\\" and not esc)
-            if ch == '"' and not esc:
+        if in_str:  # an escaped quote (\\") does not end the string
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
                 in_str = False
             continue
         if ch == '"':
@@ -224,6 +274,103 @@ def repair_json(text: str, max_fixes: int = 60) -> Any:
         return _loads(head + "".join(reversed(stack)))
     except json.JSONDecodeError:
         return None
+
+
+_LITERALS = ("true", "false", "null")
+
+
+def _skip_ws(t: str, i: int) -> int:
+    while i < len(t) and t[i] in " \t\r\n":
+        i += 1
+    return i
+
+
+def _string_end(t: str, i: int) -> int:
+    """Index of the quote that closes the string opening at t[i] (escapes honoured, a line break ends the search), or -1."""
+    j = i + 1
+    while j < len(t) and t[j] != "\n":
+        if t[j] == "\\":
+            j += 2
+            continue
+        if t[j] == '"':
+            return j
+        j += 1
+    return -1
+
+
+def _value_starts(t: str, i: int) -> bool:
+    if i >= len(t):
+        return False
+    c = t[i]
+    if c in '"{[-' or c.isdigit():
+        return True
+    return any(t.startswith(w, i) and not t[i + len(w):i + len(w) + 1].isalnum() for w in _LITERALS)
+
+
+def _quote_closes(t: str, j: int, is_key: bool, container: Optional[str]) -> bool:
+    """Whether the quote just before t[j], inside a string, ends that string: what follows it must be what JSON allows after
+    a string there. Otherwise the quote is part of the text (`"shows "No results" now"`)."""
+    k = _skip_ws(t, j)
+    if k >= len(t):
+        return True
+    c = t[k]
+    if is_key:
+        return c == ":"
+    if c in "}]":
+        return True
+    if c == ",":
+        m = _skip_ws(t, k + 1)
+        if m >= len(t) or t[m] in "}]":
+            return True  # a trailing comma; the loop removes it
+        if container == "{":  # the next member: a key string followed by a colon
+            e = _string_end(t, m) if t[m] == '"' else -1
+            return e > 0 and _skip_ws(t, e + 1) < len(t) and t[_skip_ws(t, e + 1)] == ":"
+        return _value_starts(t, m)
+    if c == '"':
+        return k > j  # `"a" "b"`: a missing comma (the loop adds it); `"No results""`: adjacent, part of the text
+    return False
+
+
+def _escape_inner_quotes(t: str) -> str:
+    """Escape the double quotes a model wrote inside a JSON string without a backslash, deciding for each quote from the
+    structure around it (`_quote_closes`). Valid JSON comes back unchanged."""
+    out: List[str] = []
+    stack: List[str] = []
+    in_str = is_key = False
+    prev = ""  # the last structural character outside strings ('"' after a string)
+    i, n = 0, len(t)
+    while i < n:
+        ch = t[i]
+        if in_str:
+            if ch == "\\":
+                out.append(t[i:i + 2])
+                i += 2
+                continue
+            if ch == '"':
+                if _quote_closes(t, i + 1, is_key, stack[-1] if stack else None):
+                    in_str, prev = False, '"'
+                    out.append(ch)
+                else:
+                    out.append('\\"')
+                i += 1
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            # a key in an object, also after a value whose comma is missing (`"a": "x" "b": 1`)
+            is_key = bool(stack) and stack[-1] == "{" and prev != ":"
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch in "}]":
+            if stack:
+                stack.pop()
+        if not ch.isspace() and ch != '"':
+            prev = ch
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def parse_output(text: str) -> ResearcherOutput:
@@ -1255,7 +1402,11 @@ def research_task(project_id: str, task: str, url: Optional[str], kb: Dict[str, 
         out = _parse_or_none(reply, info)
         if out is None:  # one repair turn for unparseable output, with the tools really removed (not only asked)
             force_final(log, "the reply must be the JSON object")
-            reply = await turn("Your reply was not the JSON object described. Reply with ONLY that JSON object now, no tool calls.")
+            from src.providers.model_fallback import no_thinking
+
+            last_err = info["errors"][-1] if info["errors"] else {}
+            with no_thinking():  # a repair only rewrites; thinking there adds time and the risk of a loop
+                reply = await turn(json_repair_prompt(last_err.get("error", ""), reply_chars=last_err.get("reply_chars")))
             out = _parse_or_none(reply, info)
         if out is None:
             return None
@@ -1308,5 +1459,6 @@ def _parse_or_none(reply: str, info: Dict[str, Any]) -> Optional[ResearcherOutpu
     try:
         return parse_output(reply)
     except (ValueError, ValidationError, json.JSONDecodeError) as exc:
-        info["errors"].append({"error": f"{type(exc).__name__}: {str(exc)[:300]}", "reply_head": (reply or "")[:400]})
+        info["errors"].append({"error": f"{type(exc).__name__}: {str(exc)[:300]}", "reply_chars": len(reply or ""),
+                               "reply_head": (reply or "")[:400], "reply_tail": (reply or "")[-300:]})
         return None

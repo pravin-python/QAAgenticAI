@@ -172,6 +172,43 @@ def test_bound_model_gives_a_thinking_stage_the_switch_and_leaves_other_stages_a
     assert judge._additional_args["extra_body"]["chat_template_kwargs"]["enable_thinking"] is False
 
 
+def test_every_stage_answer_has_an_output_cap(monkeypatch):
+    """Seen live: with no cap the designer's answer and its repair turn each ran to the provider's 131,072 tokens."""
+    monkeypatch.delenv("QA_LLM_MAX_OUTPUT_TOKENS", raising=False)
+    monkeypatch.setattr(mf, "_STAGE_YAML_CACHE", {"designer": {"max_output_tokens": 40000}, "judge": {"max_output_tokens": 0}})
+    mk = lambda st: rs.bound_model(mf.fallback_lite_llm([], model="openai/m", api_key="x"), stage=st)  # noqa: E731
+    assert mk("designer")._additional_args["max_tokens"] == 40000
+    assert mk("explorer")._additional_args["max_tokens"] == 65536  # the default
+    assert "max_tokens" not in mk("judge")._additional_args  # 0 = the provider's own limit
+    monkeypatch.setenv("QA_LLM_MAX_OUTPUT_TOKENS", "30000")
+    assert mk("explorer")._additional_args["max_tokens"] == 30000
+    capped = rs.bound_model(mf.fallback_lite_llm([], model="openai/m", api_key="x", max_tokens=1000), stage="designer")
+    assert capped._additional_args["max_tokens"] == 1000  # a caller's own limit is kept
+
+
+def test_a_turn_inside_no_thinking_goes_without_thinking_and_the_next_one_with(monkeypatch):
+    flags: List[Any] = []
+
+    async def parent(self, req, stream=False):
+        flags.append(thinking_flag(req))
+        yield text("ok")
+
+    monkeypatch.setattr(LiteLlm, "generate_content_async", parent)
+    model = mf.fallback_lite_llm([], model="openai/m", api_key="x")
+    model._qa_thinking_switch = True
+    with mf.no_thinking():
+        collect(model, request())
+    collect(model, request())
+    assert flags == [False, None]
+    assert mf.fallback_report()["degraded"] == {}  # only that turn: the model is not degraded
+
+
+def test_a_repair_after_a_very_long_reply_asks_for_a_shorter_one():
+    from src.qa_gen.agentic.researcher import CUT_OFF_CHARS, json_repair_prompt
+    assert "cut off" in json_repair_prompt("Unterminated string", reply_chars=CUT_OFF_CHARS + 1)
+    assert "cut off" not in json_repair_prompt("Unterminated string", reply_chars=2000)
+
+
 def test_every_testgen_stage_streams_its_requests_and_gets_its_own_stage_settings(monkeypatch):
     """Each LLM stage (context, explorer, designer, judge) builds its agent on the streaming wrapper with its stage's
     providers.yaml settings; the context stage once built its model without its stage name."""

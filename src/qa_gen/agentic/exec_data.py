@@ -1,11 +1,11 @@
 """Stage 5 data side: test data, secrets, login profiles, redaction and the execute settings of `testgen.yaml`.
 
 Secrets are the one thing that must never leak. The rules this module enforces:
-- the test-data file holds `data:` (plain values, written into specs as literals), `secrets:` (a literal, or `${ENV_NAME}`
+- the test-data file holds `data:` (plain values, given to the executor as the case's literals), `secrets:` (a literal, or `${ENV_NAME}`
   read from the environment and the project's `.env`; the value is never printed or logged) and `auth_profiles:`;
 - the designer reads only the NAMES of the secrets (`design_checks.load_test_data`); an `auth_profiles:` key is ignored there;
-- a spec reads a secret only as `process.env.TESTGEN_SECRET_<NAME>` (see `secret_env_name`); the executor passes it in the
-  child process environment (`runner_env`); no generated file holds a value;
+- the model only ever sees a secret by NAME: the browser tool types it (`--secrets`, see `mcp_exec`) and the login script reads
+  `process.env.TESTGEN_SECRET_<NAME>` (see `secret_env_name`); no generated file holds a value;
 - everything that comes back from a run (stdout, reports, evidence) goes through `redact` / `redact_file`.
 
 Short secrets: a secret value of at least 4 characters is replaced wherever it appears (also in its encoded forms). A shorter
@@ -30,10 +30,11 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import quote, quote_plus, urljoin, urlsplit
 
 # The click-text denylist (case-insensitive, matched on the accessible name or text of the click target at run time).
-# One constant: spec_gen (fixture guard) and execute_stage import it.
+# One constant: the executor (mcp_exec) and execute_stage import it.
 DEFAULT_DENY_CLICK_TEXT: Tuple[str, ...] = (
     "place order", "pay now", "pay", "delete", "remove account", "cancel order", "confirm purchase", "submit order",
 )
+# the executor reads action_ms and login_ms; expect_ms and test_ms are accepted so older testgen.yaml files load
 DEFAULT_TIMEOUTS_MS: Dict[str, int] = {"action_ms": 10000, "expect_ms": 5000, "test_ms": 60000, "login_ms": 15000}
 SECRET_ENV_PREFIX = "TESTGEN_SECRET_"
 MIN_SECRET_LEN = 4  # shorter values are redacted as whole words only
@@ -51,9 +52,9 @@ _NAME = re.compile(r"^[\w.\-]+$")
 # ======================================================================================================================
 @dataclass(frozen=True)
 class AuthProfile:
-    """A login the executor performs once (a Playwright setup test) and reuses as `storageState`. `user` and `password` are
+    """A login the executor performs once (`tools/testgen_runner/login.mjs`) and reuses as a storage state. `user` and `password` are
     placeholders (`{{secret.x}}` or `{{data.x}}`), never literals. A field given as Playwright locator code
-    (`page.getByLabel('Email')`) is pasted as it is; any other text is a CSS selector."""
+    (`page.getByLabel('Email')`) is evaluated as it is by the login script; any other text is a CSS selector."""
 
     name: str
     login_url: str
@@ -89,6 +90,9 @@ class ExecSettings:
     deny_click_text: List[str] = field(default_factory=lambda: list(DEFAULT_DENY_CLICK_TEXT))
     allow_writes: bool = False
     auth: Optional[str] = None  # name of an auth profile of the test data
+    # URL path prefixes a run without --allow-writes may still send a write request (POST ...) to: a login or a search form
+    # that posts and changes no store data. The login URLs of the test data's auth profiles are always added.
+    write_paths: List[str] = field(default_factory=list)
     timeouts: Dict[str, int] = field(default_factory=lambda: dict(DEFAULT_TIMEOUTS_MS))  # keys of DEFAULT_TIMEOUTS_MS
 
 
@@ -96,7 +100,7 @@ class ExecSettings:
 # env names
 # ======================================================================================================================
 def secret_env_name(name: str) -> str:
-    """`pw-1` -> `TESTGEN_SECRET_PW_1`: the environment variable a spec reads a secret from."""
+    """`pw-1` -> `TESTGEN_SECRET_PW_1`: the environment variable a secret is read from."""
     if not isinstance(name, str) or not name.strip():
         raise ValueError("a secret needs a non-empty name")
     return SECRET_ENV_PREFIX + re.sub(r"[^A-Za-z0-9_]", "_", name.strip()).upper()
@@ -309,7 +313,8 @@ def load_exec_settings(project_id: str, path: Optional[Path] = None) -> ExecSett
         return s
     if not isinstance(block, dict):
         raise ValueError(f"testgen.yaml projects.{project_id}.execute must be a map")
-    known = {"base_url", "allowed_hosts", "destructive_actions", "deny_click_text", "allow_writes", "auth", "timeouts"}
+    known = {"base_url", "allowed_hosts", "destructive_actions", "deny_click_text", "allow_writes", "auth", "timeouts",
+             "write_paths"}
     unknown = sorted(str(k) for k in block if k not in known)
     if unknown:
         raise ValueError(f"testgen.yaml execute: unknown key(s) {', '.join(unknown)} (allowed: {', '.join(sorted(known))})")
@@ -327,6 +332,10 @@ def load_exec_settings(project_id: str, path: Optional[Path] = None) -> ExecSett
     s.deny_click_text = list(DEFAULT_DENY_CLICK_TEXT) + [x for x in extra if not (x.lower() in seen or seen.add(x.lower()))]
     if "allow_writes" in block:
         s.allow_writes = _strict_bool(block["allow_writes"], "allow_writes")
+    for x in _text_list(block.get("write_paths"), "write_paths"):
+        if not x.startswith("/"):
+            raise ValueError("testgen.yaml execute.write_paths: each entry is a URL path starting with '/'")
+        s.write_paths.append(x.rstrip("/") or "/")
     if block.get("auth") is not None:
         if not isinstance(block["auth"], str) or not block["auth"].strip():
             raise ValueError("testgen.yaml execute.auth must be the name of an auth profile")
@@ -597,7 +606,7 @@ def redact_dir(root: Path, exec_data: ExecData) -> List[str]:
 
 
 # ======================================================================================================================
-# login (Playwright setup test)
+# login (tools/testgen_runner/login.mjs)
 # ======================================================================================================================
 def storage_state_fresh(path: Path, *, max_age_s: int = 6 * 3600) -> bool:
     """True when the saved session exists, is valid storage-state JSON and is younger than `max_age_s`."""
@@ -658,7 +667,7 @@ def resolve_login_url(login_url: str, base_url: str) -> str:
 
 
 def _check_locator_code(code: str, what: str) -> None:
-    """Locator code is pasted into the spec, so it must be one expression: no newline, backtick, `;` or comment outside a
+    """Locator code is evaluated by the login script, so it must be one expression: no newline, backtick, `;` or comment outside a
     string, balanced brackets."""
     if "\n" in code or "\r" in code or "`" in code:
         raise ValueError(f"{what}: locator code must be a single line without backticks")
@@ -713,179 +722,47 @@ _USER_CANDIDATES = (
 _PASSWORD_CANDIDATES = ("page.locator('input[type=password]')", "page.getByLabel(/pass(word)?/i)")
 
 
-def _value_expr(placeholder: str, who: str, data: Optional[Mapping[str, str]]) -> str:
+def _value_spec(placeholder: str, who: str, data: Optional[Mapping[str, str]]) -> Dict[str, str]:
+    """Where `login.mjs` takes a value from: `{"env": NAME}` for a secret (read from the environment, never written down),
+    `{"value": text}` for `{{data.x}}`."""
     m = _WHOLE_PLACEHOLDER.match(placeholder.strip())
     if not m:
         raise ValueError(f"auth profile {who} must be a placeholder like {{{{secret.x}}}} or {{{{data.x}}}}")
     kind, name = m.group(1), m.group(2)
     if kind == "secret":
-        return f"readSecret({_ts(secret_env_name(name))}, {_ts('secret.' + name)})"
+        return {"env": secret_env_name(name)}
     if data is None or name not in data:
         raise ValueError(f"auth profile {who} uses {{{{data.{name}}}}} but no value for it was given (pass data=...)")
-    return _ts(str(data[name]))
+    return {"value": str(data[name])}
 
 
-_AUTH_TEMPLATE = r"""// Generated by testgen (qa_gen.agentic.exec_data.render_auth_setup): rewritten on every run, do not edit.
-// Secrets are read from the environment only: this file never holds a secret value.
-import { test } from '@playwright/test';
-import type { Locator, Page } from '@playwright/test';
-
-const LOGIN_URL = __LOGIN_URL__;
-const EXPECTED_HOST = __HOST__;
-const LOGIN_TIMEOUT_MS = __TIMEOUT__;
-const SUCCESS_URL_CONTAINS: string | null = __SUCCESS_URL__;
-const sensitive: string[] = [];
-
-function scrub(text: string): string {
-  let out = text;
-  for (const value of sensitive) {
-    if (value) out = out.split(value).join('***');
-  }
-  return out;
-}
-
-function fail(reason: string): never {
-  throw new Error('[testgen:login] ' + scrub(reason));
-}
-
-function firstLine(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return scrub(message.split('\n')[0]);
-}
-
-function readSecret(envName: string, label: string): string {
-  const value = process.env[envName];
-  if (!value) {
-    return fail(label + ' is not available: environment variable ' + envName + ' is not set');
-  }
-  sensitive.push(value);
-  return value;
-}
-
-async function attempt<T>(what: string, action: () => Promise<T>): Promise<T> {
-  try {
-    return await action();
-  } catch (error) {
-    if (error instanceof Error && error.message.startsWith('[testgen:login]')) throw error;
-    return fail(what + ' failed: ' + firstLine(error));
-  }
-}
-
-function pathOf(url: string): string {
-  try {
-    return new URL(url).pathname;
-  } catch (error) {
-    return '(unknown)';
-  }
-}
-
-async function visible(locator: Locator): Promise<boolean> {
-  return locator.first().isVisible().catch(() => false);
-}
-
-async function firstVisible(page: Page, what: string, candidates: Locator[]): Promise<Locator> {
-  const deadline = Date.now() + LOGIN_TIMEOUT_MS;
-  for (;;) {
-    for (const candidate of candidates) {
-      if (await visible(candidate)) return candidate.first();
-    }
-    if (Date.now() >= deadline) break;
-    await page.waitForTimeout(250);
-  }
-  return fail(what + ' not found on the login page (' + pathOf(page.url()) + ')');
-}
-
-test('testgen login: __PROFILE_NAME__', async ({ page }) => {
-  test.setTimeout(LOGIN_TIMEOUT_MS * 3 + 30000);
-  const userValue = __USER_VALUE__;
-  const passwordValue = __PASSWORD_VALUE__;
-  sensitive.push(passwordValue);
-
-  let status = 0;
-  await attempt('opening the login page', async () => {
-    const response = await page.goto(LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: LOGIN_TIMEOUT_MS });
-    status = response ? response.status() : 0;
-  });
-  if (status >= 400) fail('the login page answered HTTP ' + status);
-  if (new URL(page.url()).host !== EXPECTED_HOST) fail('the login page redirected to another host');
-
-  const userField = await firstVisible(page, 'user field', [
-__USER_CANDIDATES__
-  ]);
-  const passwordField = await firstVisible(page, 'password field', [
-__PASSWORD_CANDIDATES__
-  ]);
-  const submitButton: Locator | null = __SUBMIT__;
-  const successLocator: Locator | null = __SUCCESS_VISIBLE__;
-  const failureLocator: Locator | null = __FAILURE_VISIBLE__;
-
-  await attempt('typing the user', () => userField.fill(userValue));
-  await attempt('typing the password', () => passwordField.fill(passwordValue));
-  if (submitButton) {
-    await attempt('clicking the submit control', () => submitButton.first().click({ timeout: LOGIN_TIMEOUT_MS }));
-  } else {
-    await attempt('pressing Enter in the password field', () => passwordField.press('Enter'));
-  }
-
-  const deadline = Date.now() + LOGIN_TIMEOUT_MS;
-  for (;;) {
-    if (failureLocator && (await visible(failureLocator))) fail('the site rejected the login (the failure message is shown)');
-    const unmet: string[] = [];
-    if (SUCCESS_URL_CONTAINS !== null && !page.url().includes(SUCCESS_URL_CONTAINS)) {
-      unmet.push('the URL does not contain ' + JSON.stringify(SUCCESS_URL_CONTAINS) + ' (now ' + pathOf(page.url()) + ')');
-    }
-    if (successLocator && !(await visible(successLocator))) unmet.push('the success element is not visible');
-    if (__CHECK_FORM_GONE__ && (await visible(passwordField))) unmet.push('the login form is still shown');
-    if (unmet.length === 0) break;
-    if (Date.now() >= deadline) fail('login not confirmed within ' + LOGIN_TIMEOUT_MS + ' ms: ' + unmet.join('; '));
-    await page.waitForTimeout(250);
-  }
-
-  await attempt('saving the session', async () => {
-    await page.context().storageState({ path: __STORAGE_STATE__ });
-  });
-});
-"""
-
-
-def render_auth_setup(profile: AuthProfile, *, base_url: str, storage_state: str,
-                      data: Optional[Mapping[str, str]] = None, timeout_ms: int = DEFAULT_TIMEOUTS_MS["login_ms"]) -> str:
-    """The `auth.setup.ts` Playwright setup test for `profile`: opens the login page, types user and password (secrets from
-    `process.env.TESTGEN_SECRET_*`, `{{data.x}}` as a literal taken from `data`), submits, checks the login worked, saves the
-    session to `storage_state` (a relative path inside the run folder). A failure throws `[testgen:login] <reason>`; the
-    reason never holds the password. ValueError for a login URL on another host, a bad path or bad locator code."""
+def login_config(profile: AuthProfile, *, base_url: str, storage_state: str,
+                 data: Optional[Mapping[str, str]] = None, timeout_ms: int = DEFAULT_TIMEOUTS_MS["login_ms"]) -> Dict[str, Any]:
+    """The config `tools/testgen_runner/login.mjs` runs from: opens the login page of `profile`, types user and password
+    (a secret is only the NAME of its `TESTGEN_SECRET_*` environment variable, `{{data.x}}` a literal taken from `data`),
+    submits, checks the login worked and saves the session to `storage_state` (a relative path inside the run folder; the
+    caller makes it absolute). Nothing in it is a secret value. ValueError for a login URL on another host, a bad path or
+    bad locator code."""
     state = _safe_relative(storage_state)
     url = resolve_login_url(profile.login_url, base_url)
     if not isinstance(timeout_ms, int) or isinstance(timeout_ms, bool) or timeout_ms <= 0:
         raise ValueError("timeout_ms must be a positive integer")
-    user_value = _value_expr(profile.user, "user", data)
-    password_value = _value_expr(profile.password, "password", data)
 
-    def candidates(given: Optional[str], default: Sequence[str], what: str) -> str:
-        items = [_locator_expr(given, what)] if given else list(default)
-        return ",\n".join("    " + c for c in items)
+    def candidates(given: Optional[str], default: Sequence[str], what: str) -> List[str]:
+        return [_locator_expr(given, what)] if given else list(default)
 
-    def optional(spec: Optional[str], what: str) -> str:
-        return _locator_expr(spec, what) if spec else "null"
+    def optional(spec: Optional[str], what: str) -> Optional[str]:
+        return _locator_expr(spec, what) if spec else None
 
-    explicit = bool(profile.success_url_contains or profile.success_visible)
-    repl = {
-        "__LOGIN_URL__": _ts(url),
-        "__HOST__": _ts(urlsplit(url).netloc.lower()),
-        "__TIMEOUT__": str(timeout_ms),
-        "__SUCCESS_URL__": _ts(profile.success_url_contains) if profile.success_url_contains else "null",
-        "__PROFILE_NAME__": re.sub(r"[^\w .\-]", "_", profile.name),
-        "__USER_VALUE__": user_value,
-        "__PASSWORD_VALUE__": password_value,
-        "__USER_CANDIDATES__": candidates(profile.user_field, _USER_CANDIDATES, "auth profile user_field"),
-        "__PASSWORD_CANDIDATES__": candidates(profile.password_field, _PASSWORD_CANDIDATES, "auth profile password_field"),
-        "__SUBMIT__": optional(profile.submit, "auth profile submit"),
-        "__SUCCESS_VISIBLE__": optional(profile.success_visible, "auth profile success_visible"),
-        "__FAILURE_VISIBLE__": optional(profile.failure_visible, "auth profile failure_visible"),
-        "__CHECK_FORM_GONE__": "false" if explicit else "true",
-        "__STORAGE_STATE__": _ts(state),
+    return {
+        "login_url": url, "host": urlsplit(url).netloc.lower(), "timeout_ms": timeout_ms,
+        "success_url_contains": profile.success_url_contains or None,
+        "user": _value_spec(profile.user, "user", data), "password": _value_spec(profile.password, "password", data),
+        "user_candidates": candidates(profile.user_field, _USER_CANDIDATES, "auth profile user_field"),
+        "password_candidates": candidates(profile.password_field, _PASSWORD_CANDIDATES, "auth profile password_field"),
+        "submit": optional(profile.submit, "auth profile submit"),
+        "success_visible": optional(profile.success_visible, "auth profile success_visible"),
+        "failure_visible": optional(profile.failure_visible, "auth profile failure_visible"),
+        "check_form_gone": not bool(profile.success_url_contains or profile.success_visible),
+        "storage_state": state,
     }
-    out = _AUTH_TEMPLATE
-    # one pass so a value that looks like a marker is never expanded again
-    out = re.sub("|".join(re.escape(k) for k in sorted(repl, key=len, reverse=True)), lambda m: repl[m.group(0)], out)
-    return out

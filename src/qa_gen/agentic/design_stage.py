@@ -757,6 +757,10 @@ def run_design(run_path: Path, test_data_path: Optional[Path] = None, provider_n
         res = (cs_last, judged_last)
         stage["kept_round"] = rnd
     errors = [e["error"] for e in (info.get("errors") or []) if e.get("error", "").startswith("designer ")]
+    # the unreadable replies (error, size, start and end): without them a failed stage said only "never returned valid JSON"
+    parse_errors = [e for e in (info.get("errors") or []) if not e.get("error", "").startswith("designer ")]
+    if parse_errors:
+        stage["parse_errors"] = parse_errors[-4:]
     if res is None:
         cs, judged = CaseSet(run_id=brief.run_id, project=brief.project, kb=brief.kb or {}, stage=stage, cases=[]), None
         stage["failed"] = errors[-1] if errors else "the designer never returned valid JSON"

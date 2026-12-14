@@ -257,3 +257,73 @@ def test_a_computed_label_is_shown_as_an_existing_name_not_a_missing_one():
     assert "a name exists" in facts_for_prompt([f])[0]["text"]
     g = Fact(id="Fm", kind="label", text="", value="missing", cite="x.phtml:1-1@abc", target_ids=["T2"])
     assert facts_for_prompt([g])[0]["text"] == "(no accessible name in code)"
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# claims about the platform the judge got wrong live (contact form): wrong field, Enter does not submit
+# ----------------------------------------------------------------------------------------------------------------------
+def _contact_map() -> UiMap:
+    t = lambda **k: {"page": "/contact/", "requirement_ids": ["R1"], "code": [], **k}  # noqa: E731
+    return UiMap(run_id="t", project="p", kb={"commit": C}, stage={}, targets=[
+        t(id="T1", kind="field", name="Name field", locator="page.locator('#name')", constraints={"type": "text"}),
+        t(id="T2", kind="message", name="Name message", locator="page.locator('#name-error')", for_target="T1", runtime=True),
+        t(id="T4", kind="field", name="Email field", locator="page.locator('#email')", constraints={"type": "email"}),
+        t(id="T6", kind="field", name="Content field", locator="page.locator('#comment')", constraints={"type": "textarea"}),
+        t(id="T7", kind="message", name="Content message", locator="page.locator('#comment-error')", for_target="T6",
+          runtime=True),
+        t(id="T3", kind="button", name="Send", locator="page.getByRole('button', { name: 'Send' })")])
+
+
+def _contact_set(case: TestCase) -> CaseSet:
+    return CaseSet(run_id="t", project="p", kb={"commit": C}, stage={}, cases=[case], facts=[_fact(["T1", "T4", "T6"])])
+
+
+def test_filling_the_other_fields_of_an_empty_field_test_is_not_the_wrong_field(tmp_path):
+    repo, m = _repo(tmp_path), _contact_map()
+    case = TestCase(id="C1", title="Empty Content shows the required message", requirement_ids=["R1"], steps=[
+        Step(action="goto", url="/contact/"), Step(action="fill", target="T1", data="Jo"),
+        Step(action="fill", target="T4", data="a@b.co"), Step(action="click", target="T3")],
+        assertions=[Assertion(id="A1", kind="text_contains", target="T7", expected=MSG, source="kb", ref=CITE, fact="Freq")])
+    claim = ("C1 expects 'This is a required field.' in T7 but filled T1 (Name) and T4 (Email) instead of T6 (Content). "
+             "The case filled the wrong fields, so the assertion does not follow the source for this case's target.")
+    v = verify_claims(_verdict(bad=[{"id": "A1", "reason": claim}]), _contact_set(case), m, repo)["cases"][0]
+    assert v["verdict"] == "approve" and v["overruled_by_code"]
+    # it stands when the case really filled the field whose empty message it checks
+    case.steps.insert(3, Step(action="fill", target="T6", data="hello"))
+    v = verify_claims(_verdict(bad=[{"id": "A1", "reason": claim}]), _contact_set(case), m, repo)["cases"][0]
+    assert v["verdict"] == "revise"
+
+
+def test_enter_in_a_single_line_field_submits_but_not_in_a_textarea(tmp_path):
+    repo, m = _repo(tmp_path), _contact_map()
+
+    def case(field: str) -> TestCase:
+        return TestCase(id="C1", title="Enter submits like Send", requirement_ids=["R1"], steps=[
+            Step(action="goto", url="/contact/"), Step(action="press", target=field, data="Enter")],
+            assertions=[Assertion(id="A1", kind="text_contains", target="T2", expected=MSG, source="kb", ref=CITE, fact="Freq")])
+
+    claim = "pressing Enter in the Email field does not submit the form in standard HTML"
+    v = verify_claims(_verdict(problems=[claim]), _contact_set(case("T4")), m, repo)["cases"][0]
+    assert v["verdict"] == "approve" and "implicit submission" in v["overruled_by_code"][0]["why"]
+    v = verify_claims(_verdict(problems=[claim]), _contact_set(case("T6")), m, repo)["cases"][0]
+    assert v["verdict"] == "revise" and v["problems"] == [claim]  # true for a textarea: it stands
+
+
+def test_the_second_opinion_drops_only_the_claims_the_verifier_cannot_ground():
+    from src.qa_gen.agentic.judge import apply_second_opinion, held_claims
+
+    judged = {"cases": [
+        {"case_id": "C1", "verdict": "revise", "priority_ok": True, "problems": ["a score below 3 (code rule)", "p1"],
+         "bad_assertions": [{"id": "A1", "reason": "b1"}]},
+        {"case_id": "C2", "verdict": "revise", "priority_ok": True, "problems": ["p2"], "bad_assertions": []},
+        {"case_id": "C3", "verdict": "approve", "problems": [], "bad_assertions": []}]}
+    claims = held_claims(judged)
+    assert [(c["case_id"], c["claim"]) for c in claims] == [("C1", "assertion A1: b1"), ("C1", "p1"), ("C2", "p2")]
+    # C1: both claims ungrounded -> approved; C2: the verifier did not answer -> the claim stands
+    out = apply_second_opinion(judged, claims, {1: {"holds": False, "evidence": "line 3 says X"}, 2: {"holds": False}})
+    c1, c2 = out["cases"][0], out["cases"][1]
+    assert c1["verdict"] == "approve" and c1["judge_verdict"] == "revise" and len(c1["second_opinion_dropped"]) == 2
+    assert c2["verdict"] == "revise" and c2["problems"] == ["p2"]
+    judged2 = {"cases": [{"case_id": "C1", "verdict": "revise", "priority_ok": True, "problems": ["p1", "p2"], "bad_assertions": []}]}
+    out = apply_second_opinion(judged2, held_claims(judged2), {1: {"holds": False}, 2: {"holds": True}})
+    assert out["cases"][0]["verdict"] == "revise" and out["cases"][0]["problems"] == ["p2"]

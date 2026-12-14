@@ -1,7 +1,7 @@
 {
   "name": "testgen-runner",
   "private": true,
-  "description": "Pinned Playwright runner for the generated specs of qa_kb.py testgen (stage 5 and 6)",
+  "description": "Pinned Playwright runtime of qa_kb.py testgen: probe.mjs (live check of the UI map) and login.mjs (the one login of the executor)",
   "devDependencies": {
     "@playwright/test": "1.65.2"
   }

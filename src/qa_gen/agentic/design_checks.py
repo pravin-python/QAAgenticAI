@@ -1466,6 +1466,66 @@ def _check_obligations(cs: CaseSet, cx: _Ctx, out: Dict[str, List[Any]], judge: 
             "inferred": res["inferred"], "not_covered_must": must, "not_covered_should": should}
 
 
+_TOKEN = re.compile(r"[\w?&#=:./-]{2,40}")
+
+
+def _gap_norm(v: Any) -> str:
+    return str(v or "").strip().lower().lstrip("?&#")
+
+
+def requirement_gaps(cs: CaseSet, cx: "_Ctx") -> List[Dict[str, Any]]:
+    """What a requirement's cases leave unchecked, found by code (the judge missed both in live runs, also with thinking on):
+
+    * `page_should_unchecked`: a `page_should.contain` value that the requirement's own words name (one token, such as
+      `active` or `?char=`) and that no assertion of its cases holds in its expected value, attribute or locator (a check
+      that only *says* it does not count);
+    * `filter_results_unchecked`: a case covers an obligation whose fact is a list filter (`url_param`/`filter`), and no
+      case of it checks the listed items (`each_text_matches`, or an assertion naming that fact): the URL alone proves only
+      that the link was followed, not that the list was narrowed.
+
+    A gap does not block a case (the case is still right, only incomplete): it is a revision instruction for the designer,
+    shown to the judge, and the report marks the requirement only partly verified. A `not_covered` entry of the requirement
+    whose reason names the value explains a page_should gap."""
+    gaps: List[Dict[str, Any]] = []
+    facts = {f.id: f for f in cx.facts}
+    for r in cx.brief.requirements:
+        if r.status == "unclear":
+            continue
+        cases = [c for c in cs.cases if r.id in c.requirement_ids and not c.needs_clarification]
+        if not cases:
+            continue  # requirement coverage reports it
+        reasons = " ".join(_gap_norm(n.reason) for n in cs.not_covered if n.requirement_id == r.id)
+        hay = " ".join(_gap_norm(x) for c in cases for a in c.assertions
+                       for x in (_expected_str(a.expected) if a.expected is not None else "", a.attribute, a.locator))
+        words = _gap_norm(f"{r.text} {r.task_quote or ''}")
+        for v in r.page_should.contain:
+            nv = _gap_norm(v)
+            if not nv or not _TOKEN.fullmatch(nv) or nv not in words or nv in hay or nv in reasons:
+                continue
+            gaps.append({"requirement_id": r.id, "code": "page_should_unchecked", "value": v,
+                         "detail": f"{r.id} says the page should show {v!r} ({r.text!r}), but no assertion of "
+                                   f"{', '.join(c.id for c in cases)} checks it: add one (its text, an attribute such as "
+                                   f"class, or a locator holding it), or say in `not_covered` why {v!r} cannot be checked"})
+        covers = {oid for c in cases for oid in c.covers}
+        for o in cx.obligations:
+            if o.requirement_id != r.id or o.id not in covers:
+                continue
+            for fid in o.fact_ids:
+                f = facts.get(fid)
+                if f is None or f.kind != "url_param" or f.subtype != "filter":
+                    continue
+                mine = [c for c in cases if o.id in c.covers]
+                if any((a.kind == "each_text_matches" and not a.negate) or a.fact == fid for c in mine for a in c.assertions):
+                    continue
+                how = f"{f.match.replace('_', ' ')} " if f.match else "matches "
+                gaps.append({"requirement_id": r.id, "code": "filter_results_unchecked", "value": f.param or f.text,
+                             "detail": f"{', '.join(c.id for c in mine)} cover{'s' if len(mine) == 1 else ''} {o.id}, a list filtered on `{f.param}` (each "
+                                       f"item {how}the `{f.param}` value, {f.cite}), but no assertion checks the listed "
+                                       "items: add `each_text_matches` on the repeated item (with the store-data "
+                                       "precondition it needs), or explain in `not_covered` why the list cannot be read"})
+    return gaps
+
+
 def recheck_obligations(cs: CaseSet, judge: Optional[Dict[str, Any]]) -> None:
     """Redo the obligation coverage of an already validated `cs` with the judge's answer (`judge`): a `not_covered` entry it
     rejected explains nothing, so its obligation is a set-level problem again. Only the obligation part of
@@ -1558,6 +1618,7 @@ def validate_cases(cs: CaseSet, brief: ContextBrief, m: UiMap, repo: RepoAtCommi
         cs.validation["auto_fixed"] = fixes
     if obligation_report is not None:
         cs.validation["obligations"] = obligation_report
+    cs.validation["requirement_gaps"] = requirement_gaps(cs, cx)
     cs.validation["ok"] = not out["problems"] and not not_covered and not need_question and not unknown_nc
     return cs
 
@@ -1591,6 +1652,8 @@ def set_issues(cs: CaseSet, judge: Optional[Dict[str, Any]] = None) -> List[str]
                    "cannot be tested on the site.")
     for r in v.get("unknown_not_covered_ids", []):
         out.append(f"not_covered names {r}, which is not a requirement of the brief.")
+    for g in v.get("requirement_gaps", []):
+        out.append(f"{g['requirement_id']} (code, coverage gap): {g['detail']}")
     if judge:
         for g in judge.get("coverage_gaps", []):
             out.append(f"{g['requirement_id']} (judge, coverage gap): {g['missing']}")

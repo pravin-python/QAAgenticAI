@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 """Task mode end to end: URL + task + the behaviour the user expects -> stage 1 (Context) -> stage 2 (Explorer) ->
-stages 3-4 (Designer + Judge), in one run folder; with `execute=True` also stage 5 (the executor: specs, the browser run, verdicts,
+stages 3-4 (Designer + Judge), in one run folder; with `execute=True` also stage 5 (the executor: the browser run, verdicts,
 `execution.json` and `report.md`, see `execute_stage`). Each stage is the same runner its own command uses; this only chains them.
 
 The expected behaviour is part of the task the stages see (`compose_task`), so it can be quoted like the task: a

@@ -1,0 +1,420 @@
+from __future__ import annotations
+
+"""Stage 5/6 (MCP executor): turn what an AI executor CLAIMED into a verdict that the saved evidence backs. Pure code, no model.
+
+The executor drives a browser through Playwright MCP and reports through local tools (`record_step`, `record_check`,
+`record_observation`). Every MCP call it made is saved by the harness as a call record, in order, with the page URL, the page
+snapshot after the call and the tool output (`CallRecord`). A claim names the call that shows what it says (`call`). This module
+re-checks each claim against that call and decides:
+
+    verified     the evidence backs a held check (text checks are decided by code from the snapshot, never by the model)
+    mismatch     the evidence backs a failed check (the expected text is absent, the URL lacks the part ...)
+    unverified   the claim is not backed by its own evidence: no call cited, the quote is not in the snapshot, or the evidence
+                 says the opposite. A person checks it; it is never counted as pass or as a bug
+    not_observable / blocked   the executor says it could not see the thing, or could not get there
+
+The model never decides "bug": `fail_app_bug` needs a mismatch that code confirmed from the page text, or a page that answered
+4xx/5xx. Everything else that failed goes to `fail_needs_review`. Expected results come from the case (task or code), never from
+what the executor saw.
+"""
+
+import re
+from dataclasses import dataclass, field
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from urllib.parse import unquote
+
+CHECK_STATUSES = ("verified", "mismatch", "not_observable", "blocked")
+STEP_STATUSES = ("done", "not_found", "blocked", "failed")
+OBSERVATION_KINDS = ("discrepancy", "console", "network", "content", "other")
+# kinds the code decides from the page text alone; every other kind needs a verbatim quote of the page in the claim
+TEXT_KINDS = ("text_contains", "text_equals", "url_contains")
+# a quote shorter than this is too easy to find by chance
+MIN_QUOTE = 3
+_WS = re.compile(r"\s+")
+_URL = re.compile(r"^- Page URL:\s*(?P<v>\S.*)$", re.M)
+_TITLE = re.compile(r"^- Page Title:\s*(?P<v>.*)$", re.M)
+_LINK = re.compile(r"\[Snapshot\]\((?P<p>[^)]+)\)")
+_FENCE = re.compile(r"```yaml\n(?P<y>.*?)\n```", re.S)
+_ERROR_BLOCK = re.compile(r"^### Error\s*\n(?P<e>.*?)(?:\n###|\Z)", re.S | re.M)
+_STATUS = re.compile(r"\[(?P<m>[A-Z]+)\]\s+(?P<u>\S+)\s+=>\s+\[(?P<s>\d{3})\]")
+_PLACEHOLDER_PCT = re.compile(r"%\d\b")
+
+
+def norm(text: Any) -> str:
+    """Whitespace collapsed, snapshot escapes (`\\"`) undone: the form texts are compared in."""
+    return _WS.sub(" ", str(text if text is not None else "").replace('\\"', '"')).strip()
+
+
+@dataclass
+class CallRecord:
+    n: int  # 1-based order of the call in the case
+    tool: str
+    args: Dict[str, Any] = field(default_factory=dict)
+    ok: bool = True
+    text: str = ""  # the tool's output text (redacted)
+    url: Optional[str] = None  # the page URL the output reports
+    title: Optional[str] = None
+    snapshot: Optional[str] = None  # the page snapshot after the call (inline or from the linked file)
+    error: Optional[str] = None
+    elapsed_ms: int = 0
+    file: Optional[str] = None  # relative path of the saved call record
+    network: Optional[str] = None  # the page's requests right after an action (`browser_network_requests` output), taken by code
+
+    def to_json(self, snapshot_chars: int = 200_000) -> Dict[str, Any]:
+        return {"n": self.n, "tool": self.tool, "args": self.args, "ok": self.ok, "url": self.url, "title": self.title,
+                "error": self.error, "elapsed_ms": self.elapsed_ms, "text": self.text[:20_000],
+                "snapshot": (self.snapshot or "")[:snapshot_chars] or None, "network": (self.network or "")[:20_000] or None}
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# reading a Playwright MCP result
+# ----------------------------------------------------------------------------------------------------------------------
+def result_text(result: Any) -> str:
+    """The text parts of an MCP tool result (ADK gives a dict `{content: [{type, text}], isError}`)."""
+    if isinstance(result, str):
+        return result
+    content = result.get("content") if isinstance(result, dict) else getattr(result, "content", None)
+    parts: List[str] = []
+    for c in content or []:
+        t = c.get("text") if isinstance(c, dict) else getattr(c, "text", None)
+        if t:
+            parts.append(str(t))
+    if not parts and isinstance(result, dict) and result.get("error"):
+        parts.append(str(result["error"]))
+    return "\n".join(parts)
+
+
+def result_is_error(result: Any) -> bool:
+    if isinstance(result, dict):
+        return bool(result.get("isError") or result.get("is_error") or (result.get("error") and "content" not in result))
+    return bool(getattr(result, "is_error", False) or getattr(result, "isError", False))
+
+
+def parse_page(text: str) -> Dict[str, Optional[str]]:
+    """`{url, title, error, inline, link}` from the text of a Playwright MCP result."""
+    url = _URL.search(text or "")
+    title = _TITLE.search(text or "")
+    err = _ERROR_BLOCK.search(text or "")
+    fence = _FENCE.search(text or "")
+    link = _LINK.search(text or "")
+    return {"url": url.group("v").strip() if url else None, "title": title.group("v").strip() if title else None,
+            "error": err.group("e").strip() if err else None, "inline": fence.group("y") if fence else None,
+            "link": link.group("p").strip() if link else None}
+
+
+def snapshot_texts(snapshot: Optional[str]) -> List[str]:
+    """Every text a page snapshot shows: names in quotes (`link "Brands"`) and text after a colon (`paragraph: Have no brands.`),
+    plus attribute-like values (`/url:`) left out. Used for `text_equals` and for the quote check."""
+    out: List[str] = []
+    for line in (snapshot or "").splitlines():
+        s = line.strip()
+        if not s.startswith("- "):
+            continue
+        s = s[2:]
+        m = re.match(r'^[\w-]+(?:\s+"((?:[^"\\]|\\.)*)")?(?:\s+\[[^\]]*\])*\s*(?::\s*(.*))?$', s)
+        if not m:
+            continue
+        if m.group(1):
+            out.append(norm(m.group(1)))
+        if m.group(2) and not s.startswith("/"):
+            out.append(norm(m.group(2).strip('"')))
+    return [t for t in out if t]
+
+
+def page_text(snapshot: Optional[str]) -> str:
+    """The snapshot as one normalised string to search in."""
+    return norm(snapshot or "")
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# checking one claim against its evidence call
+# ----------------------------------------------------------------------------------------------------------------------
+def resolve_call(calls: Sequence[CallRecord], n: Any, *, need_snapshot: bool = True) -> Optional[CallRecord]:
+    """The call a claim cites. A call that left no snapshot (an error, a screenshot) borrows the last earlier one that did:
+    the page state it would show is the one before it."""
+    try:
+        k = int(n)
+    except (TypeError, ValueError):
+        return None
+    hit = next((c for c in calls if c.n == k), None)
+    if hit is None:
+        return None
+    if not need_snapshot or hit.snapshot:
+        return hit
+    for c in reversed([c for c in calls if c.n < k]):
+        if c.snapshot:
+            return c
+    return hit
+
+
+def expected_text(a: Any) -> Optional[str]:
+    """The literal an assertion expects as text, or None (a computed value, a kind without a text)."""
+    v = a.get("expected") if isinstance(a, dict) else getattr(a, "expected", None)
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (list, dict)):
+        return None
+    return norm(v) or None
+
+
+def quote_in(snapshot: Optional[str], quote: Any) -> bool:
+    q = norm(quote)
+    return len(q) >= MIN_QUOTE and q.lower() in page_text(snapshot).lower()
+
+
+def _g(o: Any, k: str, default: Any = None) -> Any:
+    return o.get(k, default) if isinstance(o, dict) else getattr(o, k, default)
+
+
+def evaluate_check(assertion: Any, claim: Dict[str, Any], calls: Sequence[CallRecord]) -> Dict[str, Any]:
+    """One assertion + the executor's claim -> the row of `asserts.json`:
+    `{id, kind, ok, status, basis, expected, actual, call, found, error, url}`.
+
+    `status`: verified | mismatch | unverified | not_observable | blocked | missing (no claim at all).
+    `basis`: code (decided from the page text) | quote (the claim's quote is in the page) | claim (nothing to check but the call) |
+    none. `ok` is True / False / None (None: nothing is established)."""
+    kind = str(_g(assertion, "kind") or "")
+    negate = bool(_g(assertion, "negate"))
+    aid = str(_g(assertion, "id") or claim.get("assertion") or "")
+    expected = expected_text(assertion)
+    row: Dict[str, Any] = {"id": aid, "kind": kind, "ok": None, "status": "missing", "basis": "none", "expected": expected,
+                           "actual": (norm(claim.get("observed")) or None) if claim else None, "call": None, "found": None,
+                           "error": None, "url": None, "says": _g(assertion, "says") or None}
+    if not claim:
+        row["error"] = "the executor recorded no result for this check"
+        return row
+    said = str(claim.get("status") or "").strip().lower()
+    row["call"] = claim.get("call")
+    if said in ("not_observable", "blocked"):
+        row.update(status=said, error=norm(claim.get("observed")) or "the executor could not observe it")
+        return row
+    if said not in ("verified", "mismatch"):
+        row.update(status="unverified", error=f"unknown status {said!r}")
+        return row
+    call = resolve_call(calls, claim.get("call"))
+    if call is None:
+        row.update(status="unverified", basis="none", error="no call is cited as the evidence, or the cited call does not exist")
+        return row
+    row["url"] = call.url
+    snap = call.snapshot
+    if kind in ("url_contains",) and expected is not None:
+        held = expected.lower() in unquote((call.url or "")).lower() or expected.lower() in (call.url or "").lower()
+        if negate:
+            held = not held
+        return _decide(row, said, held, "code", call, f"URL {call.url}")
+    if kind in ("text_contains", "text_equals") and expected is not None and snap:
+        text = page_text(snap)
+        if kind == "text_contains":
+            has = expected.lower() in text.lower() or expected in text
+            held = (not has) if negate else has
+        else:
+            has = any(t.lower() == expected.lower() for t in snapshot_texts(snap))
+            held = (not has) if negate else has
+        row["found"] = 1 if has else 0
+        return _decide(row, said, held, "code", call, "the page text")
+    if kind == "response_status" and expected is not None:
+        call = resolve_call(calls, claim.get("call"), need_snapshot=False) or call
+        blob = "\n".join(x for x in (call.text if call.tool == "browser_network_requests" else "", call.network or "") if x)
+        row["url"] = call.url
+        statuses = [m.group("s") for m in _STATUS.finditer(blob)]
+        quote = claim.get("quote")
+        if quote and norm(quote) and norm(quote) in norm(blob):
+            held = any(s == expected for s in re.findall(r"\b\d{3}\b", norm(quote)))
+            if negate:
+                held = not held
+            return _decide(row, said, held, "quote", call, "the network output")
+        if statuses:
+            held = (expected in statuses) != negate
+            return _decide(row, said, held, "code", call, "the network output")
+        row.update(status="unverified", basis="none", error="the cited call shows no response status")
+        return row
+    # everything else: the claim must quote the page, verbatim, from the call it cites
+    quote = claim.get("quote")
+    if not snap:
+        row.update(status="unverified", basis="none", error="the cited call has no page snapshot to check the claim against")
+        return row
+    if kind == "hidden" or (negate and kind in ("visible", "text_contains", "text_equals")):
+        # an absence claim: nothing to quote. The page must have been read (a snapshot exists); a mismatch must quote what is there.
+        if said == "mismatch" and not quote_in(snap, quote):
+            row.update(status="unverified", basis="none", error="a mismatch for an absence check must quote what the page shows")
+            return row
+        row.update(status=said, ok=(said == "verified"), basis="claim" if said == "verified" else "quote")
+        return row
+    if not quote_in(snap, quote):
+        row.update(status="unverified", basis="none",
+                   error="the quote is not in the page snapshot of the cited call" if quote else "no quote of the page is given")
+        return row
+    row.update(status=said, ok=(said == "verified"), basis="quote")
+    return row
+
+
+def _decide(row: Dict[str, Any], said: str, held: bool, basis: str, call: CallRecord, where: str) -> Dict[str, Any]:
+    """The code knows whether the check held. The claim agrees (status as said) or contradicts it (unverified)."""
+    if (said == "verified") == held:
+        row.update(status=said, ok=held, basis=basis)
+        if not held:
+            row["error"] = f"expected {row.get('expected')!r} not found in {where}" if row["kind"] != "url_contains" else \
+                f"{where} does not contain {row.get('expected')!r}"
+        return row
+    row.update(status="unverified", ok=None, basis="none",
+               error=f"the executor said {said}, but {where} of call #{call.n} says the opposite")
+    row["code_says"] = "verified" if held else "mismatch"
+    return row
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# steps
+# ----------------------------------------------------------------------------------------------------------------------
+def evaluate_step(index: int, step: Any, claim: Optional[Dict[str, Any]], calls: Sequence[CallRecord]) -> Dict[str, Any]:
+    """One case step + the executor's claim -> a row of `steps.json`: `{i, action, target, ok, status, call, error}`."""
+    row: Dict[str, Any] = {"i": index, "action": _g(step, "action"), "target": _g(step, "locator") or _g(step, "target"),
+                           "ok": None, "status": "missing", "call": None, "error": None}
+    if not claim:
+        row["error"] = "the executor recorded no result for this step"
+        return row
+    status = str(claim.get("status") or "").strip().lower()
+    row["call"] = claim.get("call")
+    row["error"] = norm(claim.get("note")) or None
+    if status not in STEP_STATUSES:
+        row.update(status="failed", ok=False, error=f"unknown status {status!r}")
+        return row
+    row["status"] = status
+    if status == "done":
+        call = next((c for c in calls if str(c.n) == str(claim.get("call"))), None)
+        if call is not None and not call.ok:
+            row.update(status="failed", ok=False, error=call.error or "the call the executor cites as done failed")
+            return row
+        row["ok"] = True
+        return row
+    row["ok"] = False
+    return row
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# the verdict
+# ----------------------------------------------------------------------------------------------------------------------
+_ENV = re.compile(r"net::ERR_(NAME_NOT_RESOLVED|CONNECTION|INTERNET_DISCONNECTED|TIMED_OUT|ADDRESS_UNREACHABLE|SSL|CERT|PROXY|"
+                  r"EMPTY_RESPONSE)|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|getaddrinfo", re.I)
+_BLOCKED_BY_GUARD = re.compile(r"ERR_BLOCKED_BY_CLIENT", re.I)
+
+
+def _verdict(verdict: str, reason: str, confidence: str = "high", *, blocked_kind: Optional[str] = None,
+             failed_step: Optional[Dict[str, Any]] = None, failed_asserts: Optional[List[Dict[str, Any]]] = None,
+             hints: Optional[List[str]] = None) -> Dict[str, Any]:
+    return {"verdict": verdict, "reason": reason, "confidence": confidence, "blocked_kind": blocked_kind, "flaky": False,
+            "failed_step": failed_step, "failed_asserts": failed_asserts or [], "hints": hints or []}
+
+
+def _same_page(a: Optional[str], b: Optional[str]) -> bool:
+    return bool(a and b) and a.split("#", 1)[0].rstrip("/") == b.split("#", 1)[0].rstrip("/")
+
+
+def answered_status(calls: Sequence[CallRecord]) -> Optional[Tuple[str, int]]:
+    """(url, status) of the page itself when the site answered it with 4xx/5xx, from the request lists code took after the
+    executor's actions (or the executor's own network reads). Static files and background requests are not the page."""
+    for c in calls:
+        for blob in (c.network, c.text if c.tool == "browser_network_requests" else None):
+            for m in _STATUS.finditer(blob or ""):
+                if m.group("m") == "GET" and m.group("s")[0] in "45" and _same_page(m.group("u"), c.url):
+                    return m.group("u"), int(m.group("s"))
+    return None
+
+
+def classify(case: Any, steps: Sequence[Dict[str, Any]], checks: Sequence[Dict[str, Any]], calls: Sequence[CallRecord], *,
+             finished: bool, guard_blocks: Sequence[Dict[str, Any]] = (), stop_reason: Optional[str] = None,
+             case_steps: Optional[Sequence[Any]] = None) -> Dict[str, Any]:
+    """The verdict of a case that was run (pure). The verdict names are the ones `execution.json` and the report use:
+
+    pass | fail_app_bug | fail_test_defect | fail_needs_review | blocked."""
+    case_steps = list(case_steps if case_steps is not None else _g(case, "steps") or [])
+    bad_steps = [s for s in steps if s.get("ok") is False]
+    missing_steps = [s for s in steps if s.get("status") == "missing"]
+    env_calls = [c for c in calls if not c.ok and c.error and _ENV.search(c.error)]
+    first_nav = next((c for c in calls if c.tool == "browser_navigate"), None)
+    if first_nav is not None and not first_nav.ok and first_nav.error and _ENV.search(first_nav.error):
+        return _verdict("blocked", f"the site was not reachable: {first_nav.error[:200]}", "high", blocked_kind="environment",
+                        failed_step=bad_steps[0] if bad_steps else None)
+    unclean = bool(bad_steps) or any(c.get("ok") is False or c.get("status") in ("unverified", "missing") for c in checks)
+    host_blocks = [b for b in guard_blocks if b.get("reason") in ("host_not_allowed", "provider_blocked") and b.get("navigation")]
+    if host_blocks and unclean:
+        b = host_blocks[0]
+        return _verdict("blocked", f"the case opens a page the run does not allow ({b.get('url')}: {b.get('reason')}); "
+                                   "list the host with --allow-host if it is part of the site under test", "high",
+                        blocked_kind="host", failed_step=bad_steps[0] if bad_steps else None)
+    write_blocks = [b for b in guard_blocks if b.get("reason") == "write_blocked"]
+    if write_blocks and unclean:
+        b = write_blocks[0]
+        return _verdict("blocked", f"the case sends a write request ({b.get('method')} {b.get('url')}) and the run does not allow "
+                                   "writes: run with --allow-writes on a test environment", "high", blocked_kind="writes")
+    if not calls:
+        return _verdict("blocked", stop_reason or "the executor made no browser call", "high", blocked_kind="executor")
+    if not finished and (missing_steps or any(c.get("status") == "missing" for c in checks)):
+        return _verdict("blocked", f"the executor stopped before it finished ({stop_reason or 'no final report'}): "
+                                   "some steps or checks have no result", "medium", blocked_kind="executor",
+                        failed_step=(missing_steps[0] if missing_steps else None))
+    blocked_steps = [s for s in steps if s.get("status") == "blocked"]
+    if blocked_steps:
+        s = blocked_steps[0]
+        return _verdict("blocked", f"step {s['i']} could not be done: {s.get('error') or 'blocked'}", "medium",
+                        blocked_kind="step", failed_step=s)
+    not_found = [s for s in steps if s.get("status") == "not_found"]
+    if not_found:
+        s = not_found[0]
+        return _verdict("fail_needs_review",
+                        f"step {s['i']} ({s.get('action')}) found no element on the live page: {s.get('error') or 'not found'}. "
+                        "The KB and the site disagree, or the test is wrong: a person decides", "medium", failed_step=s,
+                        hints=["the element the KB describes was not seen on the live page"])
+    failed_steps = [s for s in steps if s.get("status") == "failed"]
+    if failed_steps:
+        s = failed_steps[0]
+        return _verdict("fail_needs_review", f"step {s['i']} ({s.get('action')}) failed: {s.get('error') or 'the action failed'}",
+                        "medium", failed_step=s)
+    mismatches = [c for c in checks if c.get("status") == "mismatch"]
+    unverified = [c for c in checks if c.get("status") in ("unverified", "missing")]
+    unseen = [c for c in checks if c.get("status") == "not_observable"]
+    blocked_checks = [c for c in checks if c.get("status") == "blocked"]
+    answered = answered_status(calls)
+    if mismatches:
+        sure = [c for c in mismatches if c.get("basis") == "code"]
+        rows = [_failed_row(c) for c in mismatches]
+        first = mismatches[0]
+        if sure or answered:
+            what = (f"expected {first.get('expected')!r}" if first.get("expected") is not None
+                    else f"the {first.get('kind') or 'check'} check did not hold")
+            why = f"{first['id']}: {first.get('error') or what + ', the evidence shows something else'}"
+            if not first.get("error") and first.get("actual"):
+                why += f" (the executor saw: {first['actual'][:120]})"
+            if answered and not sure:
+                why += f" (the site answered {answered[1]} for {answered[0]})"
+            return _verdict("fail_app_bug", why, "high" if sure else "medium", failed_asserts=rows)
+        return _verdict("fail_needs_review", f"{first['id']} failed on a quote the executor gave; code could not decide it from the "
+                                              "page text, so a person checks it", "medium", failed_asserts=rows)
+    if unverified:
+        c = unverified[0]
+        return _verdict("fail_needs_review",
+                        f"{c['id']}: the executor's claim is not backed by its evidence ({c.get('error') or 'no evidence'})",
+                        "medium", failed_asserts=[_failed_row(x) for x in unverified])
+    if blocked_checks:
+        c = blocked_checks[0]
+        return _verdict("blocked", f"{c['id']} could not be checked: {c.get('error') or 'blocked'}", "medium", blocked_kind="check")
+    if unseen:
+        c = unseen[0]
+        return _verdict("fail_needs_review", f"{c['id']} could not be observed on the live page: {c.get('error') or 'not observable'}",
+                        "medium", failed_asserts=[_failed_row(x) for x in unseen])
+    if not checks:
+        return _verdict("fail_needs_review", "the case has no checks to decide on", "medium")
+    notes = []
+    if env_calls:
+        notes.append(f"{len(env_calls)} call(s) hit a network error")
+    return _verdict("pass", "every step was done and every check is backed by evidence", "high", hints=notes)
+
+
+def _failed_row(c: Dict[str, Any]) -> Dict[str, Any]:
+    return {"id": c.get("id"), "kind": c.get("kind"), "expected": c.get("expected"), "actual": c.get("actual"), "found": c.get("found"),
+            "says": c.get("says"), "target": None, "error": c.get("error"), "url": c.get("url"), "elsewhere": None,
+            "basis": c.get("basis"), "call": c.get("call")}
+
+
+def check_placeholders(text: str) -> List[str]:
+    """`%1` style placeholders in an expected text: such a check can never hold on a rendered page."""
+    return _PLACEHOLDER_PCT.findall(text or "")

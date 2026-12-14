@@ -69,7 +69,7 @@ logs/
 Thumbs.db
 desktop.ini
 diagnosis
-# Node (pinned Playwright runner for generated specs)
+# Node (pinned Playwright runtime: tools/testgen_runner probe.mjs and login.mjs)
 node_modules/
 
 # Generated test run output (stages 1-5)

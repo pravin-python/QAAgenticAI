@@ -235,7 +235,7 @@ class Step(BaseModel):
 
 
 class DerivedValue(BaseModel):
-    """An expected value the spec computes at run time: `formula` over `inputs`, following the rule at `rule_ref`."""
+    """An expected value the executor computes from the page at run time: `formula` over `inputs`, following the rule at `rule_ref`."""
 
     model_config = ConfigDict(extra="ignore")
 

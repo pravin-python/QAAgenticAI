@@ -30,6 +30,7 @@ from pydantic import ValidationError
 
 from src.qa_gen.agentic.models import ContextBrief, DesignerOutput, UiMap
 from src.qa_gen.agentic.researcher import (CallLog, Deadline, _env_float, _env_int, _run, bound_model, extract_json,
+                                           json_repair_prompt,
                                            force_final, grant_calls, guarded_callbacks, run_budget,
                                            wait_bounded)
 
@@ -278,9 +279,8 @@ def targeted_revision_prompt(revision: Dict[str, Any], notes: Optional[Sequence[
     return "\n\n".join(out)
 
 
-def repair_prompt(error: str) -> str:
-    return ("Your reply was not the JSON object described. The parser said:\n" + error[:600] +
-            "\nReply with ONLY that JSON object now, corrected, no tool calls.")
+def repair_prompt(error: str, reply_chars: Optional[int] = None) -> str:
+    return json_repair_prompt(error, reply_chars=reply_chars)
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -435,7 +435,10 @@ def design(project_id: str, brief: ContextBrief, m: UiMap, test_data: Dict[str, 
             out = _parse_or_none(reply, info, parse)
             if out is None:  # one repair turn, telling the model what was wrong (tools removed)
                 force_final(log, "the reply must be the JSON object")
-                reply = await turn(repair_prompt(info["errors"][-1]["error"]))
+                from src.providers.model_fallback import no_thinking
+
+                with no_thinking():  # a repair only rewrites: thinking there added time and, seen live, looped again
+                    reply = await turn(repair_prompt(info["errors"][-1]["error"], info["errors"][-1].get("reply_chars")))
                 out = _parse_or_none(reply, info, parse)
             return out
 
@@ -510,7 +513,9 @@ def _parse_or_none(reply: str, info: Dict[str, Any], parse: Callable[[str], Any]
     try:
         return parse(reply)
     except (ValueError, ValidationError, json.JSONDecodeError) as exc:
-        err = {"error": f"{type(exc).__name__}: {str(exc)[:300]}", "reply_head": (reply or "")[:400]}
+        # the size and the end of the reply show a reply cut off at the output cap, or one repeating itself
+        err = {"error": f"{type(exc).__name__}: {str(exc)[:300]}", "reply_chars": len(reply or ""),
+               "reply_head": (reply or "")[:400], "reply_tail": (reply or "")[-300:]}
         pos = getattr(exc, "pos", None)
         if isinstance(pos, int):  # where the JSON broke (the position is in the extracted object, close to the reply's own)
             t = reply or ""

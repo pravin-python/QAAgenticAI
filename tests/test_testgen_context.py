@@ -308,7 +308,9 @@ def test_researcher_repairs_bad_json_once_and_revises_once(monkeypatch):
 
     out, info = rs.research_task("p", "needs a name", None, {"snapshot": 1, "commit": C}, validate)
     assert out.requirements[0].task_quote == "needs a name"
-    assert len(prompts) == 3 and "ONLY that JSON" in prompts[1] and "code checker found" in prompts[2]
+    assert len(prompts) == 3 and "code checker found" in prompts[2]
+    # the repair turn passes on what the parser said, not only "reply with the JSON"
+    assert "Reply with ONLY the complete corrected JSON" in prompts[1] and "no JSON object in the reply" in prompts[1]
     assert [r["round"] for r in info["rounds"]] == [1, 2] and info["rounds"][1]["issues"] == []
     assert len(info["errors"]) == 1
 

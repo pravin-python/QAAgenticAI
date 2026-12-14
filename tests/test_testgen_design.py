@@ -632,3 +632,83 @@ def test_behaviour_and_structural_assertions_need_no_literal_task_quote_even_wit
                                  "ref": "the brand list has at least one item"}]),
     ])
     assert _codes(cs) == []
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# what a requirement's cases leave unchecked (code, not the judge: live, the judge approved a case that skipped "marks it
+# active" in 4 of 6 tries, with thinking on or off)
+# ----------------------------------------------------------------------------------------------------------------------
+def _gap_brief() -> ContextBrief:
+    b = _brief()
+    r1 = b.requirements[0]
+    r1.text = "Searching adds ?keyword= to the URL and marks the search box active."
+    r1.task_quote = "searching adds ?keyword= to the URL and marks the search box active"
+    r1.page_should.contain = ["?keyword=", "active", "the search box", "Brand results"]
+    return b
+
+
+def _gap_gate(repo, cases, not_covered=(), facts=None, obligations=None):
+    brief, m = _gap_brief(), _map()
+    out = DesignerOutput.model_validate({"cases": cases, "not_covered": list(not_covered)})
+    cs = set_from_output(out, brief, m, {}, None)
+    return validate_cases(cs, brief, m, repo, _ledger(brief, m), None, facts=facts, obligations=obligations)
+
+
+_SEARCH = [{"action": "goto", "url": "/brands"}, {"action": "fill", "target": "T1", "data": "Audi"}, {"action": "click", "target": "T2"}]
+_URL_ONLY = {"kind": "url_contains", "expected": "keyword=Audi", "source": "task",
+             "ref": "searching adds ?keyword= to the URL and marks the search box active"}
+
+
+def test_a_value_the_requirement_names_and_no_assertion_checks_is_a_coverage_gap(repo):
+    cs = _gap_gate(repo, [_case("C1", reqs=("R1",), type="functional", steps=_SEARCH, assertions=[_URL_ONLY])])
+    gaps = cs.validation["requirement_gaps"]
+    # '?keyword=' is checked (keyword=Audi); 'active' is not; a phrase and a value the requirement does not name are not asked
+    assert [(g["requirement_id"], g["code"], g["value"]) for g in gaps] == [("R1", "page_should_unchecked", "active")]
+    assert any("R1 (code, coverage gap)" in x and "'active'" in x for x in issues_for_revision(cs))
+    assert cs.cases[0].review["gate_problems"] == []  # the case is right, only incomplete: it is not blocked
+
+
+def test_an_assertion_holding_the_value_or_a_reason_naming_it_closes_the_gap(repo):
+    active = {"kind": "attribute", "target": "T1", "attribute": "class", "expected": "active", "source": "task",
+              "ref": "searching adds ?keyword= to the URL and marks the search box active"}
+    cs = _gap_gate(repo, [_case("C1", reqs=("R1",), type="functional", steps=_SEARCH, assertions=[_URL_ONLY, active])])
+    assert cs.validation["requirement_gaps"] == []
+    cs = _gap_gate(repo, [_case("C1", reqs=("R1",), type="functional", steps=_SEARCH, assertions=[_URL_ONLY])],
+                   not_covered=[{"requirement_id": "R1", "reason": "R1.x.1: the 'active' state is set by JS the test cannot read"}])
+    assert cs.validation["requirement_gaps"] == []
+
+
+def test_a_case_covering_a_list_filter_without_reading_the_items_is_a_coverage_gap(repo):
+    from src.qa_gen.agentic.expected_facts import Fact
+    from src.qa_gen.agentic.obligations import Obligation
+
+    f = Fact(id="Ff1", requirement_ids=["R1"], kind="url_param", text="keyword=", subtype="filter", param="keyword",
+             match="starts_with", cite=f"{T}:2-2@{C}")
+    o = Obligation(id="R1.positive_flow.1", requirement_id="R1", type="functional", kind="positive_flow", fact_ids=["Ff1"])
+    url_only = _case("C1", reqs=("R1",), type="functional", steps=_SEARCH, covers=["R1.positive_flow.1"], assertions=[_URL_ONLY])
+    cs = _gap_gate(repo, [url_only], facts=[f], obligations=[o])
+    codes = {g["code"]: g for g in cs.validation["requirement_gaps"]}
+    assert "filter_results_unchecked" in codes and "starts with" in codes["filter_results_unchecked"]["detail"]
+    items = {"kind": "each_text_matches", "target": "T6", "expected": "Audi", "match": "starts_with", "source": "task",
+             "ref": "searching adds ?keyword= to the URL and marks the search box active"}
+    cs = _gap_gate(repo, [{**url_only, "assertions": [_URL_ONLY, items]}], facts=[f], obligations=[o])
+    assert "filter_results_unchecked" not in {g["code"] for g in cs.validation["requirement_gaps"]}
+
+
+def test_the_judge_reply_copying_its_prompt_example_or_asking_for_an_answered_requirement_is_not_kept(repo):
+    from src.qa_gen.agentic.models import CaseSet
+
+    ex = sorted(jz.prompt_examples())
+    assert ex and all(x.startswith(("the behaviour", "why it can")) for x in ex)  # placeholders, not copyable sentences
+    cs = _gate(repo, [_case("C1"), _case("C2", reqs=("R1",), needs_clarification="Which field filters the brands?",
+                                         steps=[{"action": "goto", "url": "/brands"}], assertions=[])],
+               not_covered=[{"requirement_id": "R1", "obligation_id": "R1.positive_flow.1", "reason": "R1.positive_flow.1: unclear"}])
+    copied = "<why it can or cannot be checked on the site, from the designer's reason, in your own words>"
+    out = JudgeOutput.model_validate({"cases": [], "coverage_gaps": [
+        {"requirement_id": "R1", "missing": "no case checks the brand filter"},
+        {"requirement_id": "R2", "missing": "<the behaviour no case checks, in your own words>"}],
+        "not_covered": [{"requirement_id": "R1", "obligation_id": "R1.positive_flow.1", "accept": True, "reason": copied}]})
+    res = jz.check_judge(out, cs)
+    assert res["coverage_gaps"] == []  # R1 is answered by a question; R2's gap was the placeholder
+    assert {d["requirement_id"] for d in res["coverage_gaps_dropped"]} == {"R1", "R2"}
+    assert res["not_covered"][0]["accept"] is True and "no reason of its own" in res["not_covered"][0]["reason"]

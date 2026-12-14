@@ -4,7 +4,7 @@
 #          Leave it out when stores use different themes: every theme in app/design/frontend is then checked.
 #   sites: the site URLs of the project (host only matters; www. ignored). `qa_kb.py testgen` uses them to pick the project.
 projects:
-  mycarspares:
+  car:
     theme: Mgs/unero   # seen on https://mycarspares.co.uk/ (59 asset paths under frontend/Mgs/unero/), 2026-12-09
     sites: [https://mycarspares.co.uk]   # URLs of this project's site; `qa_kb.py testgen` picks the project from them
     execute:
@@ -23,13 +23,14 @@ projects:
     #   allow_writes: false                      # false (default): cases that write data (writes_data) are blocked; true runs them
     #   auth: customer                           # name of a profile under `auth_profiles:` in the test-data file; it logs in once and
     #                                            # the session is reused by every case
-    #   timeouts: {action_ms: 10000, expect_ms: 5000, test_ms: 60000, login_ms: 15000}   # milliseconds (these are the defaults)
+    #   timeouts: {action_ms: 10000, login_ms: 15000}   # milliseconds (the defaults; the executor uses these two. expect_ms and test_ms are still
+    #                                                 # accepted so older files load, but nothing reads them: a case is bounded by QA_EXECUTOR_SECONDS)
     #
     # The test-data file (`--test-data`, the same file the designer reads names from) holds the values:
-    #   data:                                    # plain values, written into the specs
+    #   data:                                    # plain values, given to the executor as the cases' literals
     #     keyword: wheel
     #   secrets:                                 # a literal, or ${ENV_NAME} taken from the environment or the project's .env;
-    #     shop_user: ${SHOP_USER}                # never written into a spec, a log or a report (specs read TESTGEN_SECRET_SHOP_USER)
+    #     shop_user: ${SHOP_USER}                # the model only sees the NAME; never written into a file, a log or a report
     #     shop_password: ${SHOP_PASSWORD}
     #   auth_profiles:
     #     customer:
