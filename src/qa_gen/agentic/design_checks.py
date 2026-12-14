@@ -108,6 +108,9 @@ DATA_STATED = re.compile(
     r"\b(?:exists?|available)\b[^.;\n]{0,40}?\b" + _ENTITY + r"\b" + _UI_AFTER + r"|"
     r"catalog(?:ue)?\s+(?:has|holds|contains|includes|with)\s+(?:\w+\s+){0,2}(?:" + _ENTITY + r"|results?|matches)\b|"
     + _QUANT + r"\s+(?:\w+\s+){0,2}(?:results?|matches|" + _ENTITY + r")\b" + _UI_AFTER + r")", re.I)
+# the precondition code adds for data a case assumes (made-up values expected to match): an assumption, never data
+# the user stated
+ASSUMED_DATA_PREFIX = "Assumed store data (not verified):"
 # the admin-setting preconditions code adds (_setting_text, note_target): they never state store data
 _CODE_SETTING_PRECONDITION = re.compile(r"^Admin setting \S+ (?:= .*the live store may have changed it|is set so that .*"
                                         r"\(added by code\))$")
@@ -312,7 +315,21 @@ def task_span(quote: Optional[str], task: Optional[str]) -> Optional[str]:
     for i in range(len(words) - n + 1):
         if [w.group(0) for w in words[i:i + n]] == q:
             return (task or "")[words[i].start():words[i + n - 1].end()]
+    # the same words with an article dropped or added ("navigates to login page" for "navigates to the login page"):
+    # articles never change what the task says, and a designer that kept failing this check lost a correct case. The
+    # span returned is the task's own text, so values are still checked against it.
+    content = [w for w in q if w not in _ARTICLES]
+    k = len(content)
+    if not k or k < 3:
+        return None
+    kept = [w for w in words if w.group(0) not in _ARTICLES]
+    for i in range(len(kept) - k + 1):
+        if [w.group(0) for w in kept[i:i + k]] == content:
+            return (task or "")[kept[i].start():kept[i + k - 1].end()]
     return None
+
+
+_ARTICLES = {"the", "a", "an"}
 
 
 def case_values(case: TestCase, data: Optional[Dict[str, Any]] = None) -> List[str]:
@@ -968,18 +985,26 @@ def _check_data_dependency(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) 
     made_up = generated_inputs(case, cx.data)
     if not made_up:
         return
-    own = [p for p in case.preconditions if not _CODE_SETTING_PRECONDITION.match(p.strip())]
+    own = [p for p in case.preconditions if not _CODE_SETTING_PRECONDITION.match(p.strip())
+           and not p.strip().startswith(ASSUMED_DATA_PREFIX)]
     stated = _SETTING_PATH.sub(" ", " ".join([*own, *case.state_requirements, *case.setup])).lower()
     if DATA_STATED.search(stated) or any(v.lower() in stated for v in made_up):
         return
     for a in case.assertions:
         if a.kind in ASSERTION_KINDS and expects_items(a, cx):
-            # Auto-fix: add a precondition that the generated value will return results, then demote to
-            # a warning.  The case can still run; the executor will block it if the store has no data.
-            auto_pre = (f"At least one product matching the entered search term "
-                        f"({', '.join(made_up[:2])}) exists in the catalogue")
+            # The case is kept, and its assumption is said out loud: a precondition naming the made-up value(s) as
+            # ASSUMED store data (any kind of data: a search term, a filter value, a code ...), and
+            # `review.data_assumed` so the executor reports "needs test data" (blocked), never an app bug, when only
+            # those results are missing. The precondition starts with ASSUMED_DATA_PREFIX, which never counts as
+            # data the user stated: the judge still sees an assumption, and the user is asked for real test data.
+            vals = ", ".join(repr(v) for v in made_up[:3])
+            auto_pre = (f"{ASSUMED_DATA_PREFIX} the store holds at least one item that the entered value(s) {vals} "
+                        "match; give real test data (`data:` in the test data file) to make this case reliable")
             if auto_pre not in case.preconditions:
                 case.preconditions.append(auto_pre)
+            case.review["data_assumed"] = sorted(set(case.review.get("data_assumed") or []) | set(made_up))
+            case.review["data_assumed_asserts"] = [x.id for x in case.assertions
+                                                   if x.kind in ASSERTION_KINDS and expects_items(x, cx)]
             out["warnings"].append(_problem(case, "auto_fixed:data_dependency_precondition_added", a.id,
                                             f"{a.id} expects results for made-up value(s) {made_up}; "
                                             f"added precondition: '{auto_pre}'"))
@@ -1128,6 +1153,18 @@ def _add_setting_preconditions(case: TestCase, cx: _Ctx, fixed: Any) -> None:
         fixed("setting_precondition_added", "case", f"{what} depends on admin setting {d['setting']}")
 
 
+def _message_fact_of(a: Assertion, field_id: str, cx: "_Ctx") -> Any:
+    """The validation / message fact an assertion on a field expects: the fact it names, else a validation fact of that
+    field whose text is the expected value. None when the expected value is not a message."""
+    facts = list(cx.facts or [])
+    named = next((f for f in facts if a.fact and f.id == a.fact), None)
+    if named is not None:
+        return named if named.kind in ("validation", "message") else None
+    want = _expected_str(a.expected).strip().lower()
+    return next((f for f in facts if f.kind == "validation" and field_id in (f.target_ids or [])
+                 and (f.text or "").strip().lower() == want), None)
+
+
 def _autofix_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
     """Repairs of one case; each is recorded as a warning `auto_fixed:<code>` (problems only for an unusable fact)."""
     from src.qa_gen.agentic.obligations import infer_covers
@@ -1220,6 +1257,24 @@ def _autofix_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
                 else:
                     fixed("field_text_to_value", a.id, f"{a.kind} on input {t.id} reads no text: kind -> 'value'")
                     a.kind = "value"
+        elif t is not None and t.kind == "field" and a.kind in ("value", "attribute") and a.expected not in (None, ""):
+            # a validation message checked as the field's value (or an attribute of it): the validator writes the
+            # message in its own element next to the field, the value is what was typed (seen live, run after run: the
+            # empty-form case expected the input's value to be "This is a required field." and failed as an app bug)
+            msg_fact = _message_fact_of(a, t.id, cx)
+            if msg_fact is not None:
+                msg = next((x for x in cx.idx.targets.values() if x.kind == "message" and x.for_target == t.id), None)
+                if msg is not None:
+                    fixed("field_message_to_message_target", a.id,
+                          f"{a.kind} on input {t.id} expects the message {msg_fact.text!r} ({msg_fact.id}), which the "
+                          f"validator writes in {msg.id}: kind -> 'text_contains', target -> {msg.id}")
+                    a.kind, a.attribute, a.target, a.locator = "text_contains", None, msg.id, msg.locator
+                else:
+                    out["problems"].append(_problem(
+                        case, "message_read_as_value", a.id,
+                        f"{a.kind} on input {t.id} expects the message {msg_fact.text!r} ({msg_fact.id}), but a field's "
+                        "value is what was typed, never its validation message: check the message's own element "
+                        "(text_contains on the element the validator writes next to the field)"))
 
     if cx.obligations:
         known = {o.id for o in cx.obligations}

@@ -87,7 +87,9 @@ def test_step_strict_violation_is_a_test_defect():
 
 
 def test_assertion_failure_is_an_app_bug_with_expected_and_actual():
-    c = mk_case(preconditions=["Admin setting x/y is enabled (default 1)", "a brand exists"])
+    c = mk_case(preconditions=["Admin setting x/y is enabled (default 1)", "a brand exists"],
+                assertions=[Assertion(id="A1", kind="text_equals", target="T2", locator="page.locator('#out')", expected="3 results",
+                                      source="kb", ref="a.phtml:3-3@abc", says="the result is shown")])
     v = verdict_of(c, "unexpected", [result("failed", [ASSERT_ERR.format(id="A1", k="text_equals", n=1, m="boom")], atts=[
         att("asserts.json", [{"id": "A1", "kind": "text_equals", "ok": False, "found": 1, "expected": "3 results", "actual": "2 results"}]),
         att("network.json", [{"method": "GET", "url": "http://h/x", "status": 500}]),
@@ -99,13 +101,38 @@ def test_assertion_failure_is_an_app_bug_with_expected_and_actual():
     assert any(h.startswith("precondition not verified: Admin setting") for h in v["hints"])
     assert not any("a brand exists" in h for h in v["hints"])
     assert any("GET http://h/x -> 500" in h for h in v["hints"]) and any("console error" in h for h in v["hints"])
+    assert fa["cause"]["by"] == "app" and fa["cause"]["code"] == "differs_from_source"
+    # the same failure with an expected value that has no task quote or code citation is less certain
+    c.assertions[0].source, c.assertions[0].ref = "", ""
+    v = verdict_of(c, "unexpected", [result("failed", [ASSERT_ERR.format(id="A1", k="text_equals", n=1, m="boom")], atts=[
+        att("asserts.json", [{"id": "A1", "kind": "text_equals", "ok": False, "found": 1, "expected": "3 results", "actual": "2 results"}])])])
+    assert v["verdict"] == "fail_app_bug" and v["confidence"] == "medium"
 
 
-def test_assertion_on_absent_target_is_still_an_app_bug_but_medium_confidence():
+def test_assertion_on_absent_target_nobody_ever_saw_needs_review_not_an_app_bug():
+    # no UI map / probe evidence: a wrong locator and a missing element look the same
     c = mk_case()
     v = verdict_of(c, "unexpected", [result("failed", [ASSERT_ERR.format(id="A1", k="visible", n=0, m="not found")])])
-    assert v["verdict"] == "fail_app_bug" and v["confidence"] == "medium"
-    assert v["hints"][0].startswith("target absent") and v["failed_asserts"][0]["found"] == 0
+    assert v["verdict"] == "fail_needs_review" and v["confidence"] == "low"
+    assert v["failed_asserts"][0]["cause"]["code"] == "locator_never_seen" and "no element matched" in v["reason"]
+
+
+def test_missing_results_of_assumed_store_data_need_test_data_not_an_app_bug():
+    # the design stage kept a case that expects results for a value it made up, and said so; when only those results
+    # are missing, the store may simply hold no such data: blocked (needs test data), never an app bug
+    c = mk_case()
+    c.review = {"data_assumed": ["qwerty"], "data_assumed_asserts": ["A1"]}
+    v = verdict_of(c, "unexpected", [result("failed", [ASSERT_ERR.format(id="A1", k="count", n=0, m="expected >= 1")])])
+    assert v["verdict"] == "blocked" and v["blocked_kind"] == "data" and "'qwerty'" in v["reason"]
+    # another assertion failing is still evidence: an app bug
+    c.review = {"data_assumed": ["qwerty"], "data_assumed_asserts": ["A2"]}
+    v = verdict_of(c, "unexpected", [result("failed", [ASSERT_ERR.format(id="A1", k="count", n=0, m="expected >= 1")])])
+    assert v["verdict"] in ex.FAILING
+    # also without a failure marker (the runner's raw error): the same verdict
+    c.review = {"data_assumed": ["qwerty"], "data_assumed_asserts": ["A1"]}
+    v = verdict_of(c, "unexpected", [result("failed", ["Error: boom"], atts=[
+        att("asserts.json", [{"id": "A1", "kind": "count", "ok": False, "found": 0, "expected": "results"}])])])
+    assert v["verdict"] == "blocked" and v["blocked_kind"] == "data"
 
 
 def test_assertion_strict_violation_is_a_test_defect():
@@ -290,7 +317,7 @@ def test_run_execute_with_a_fake_runner_writes_both_outputs_and_the_command(tmp_
     runner = _fake_report(run, {"C1": ("expected", [result("passed")]),
                                 "C2": ("unexpected", [result("failed", [ASSERT_ERR.format(id="A1", k="visible", n=1, m="x")])] * 2)})
     res = ex.run_execute(run, base_url="http://127.0.0.1:9", runner=runner)
-    assert res["counts"] == {"pass": 1, "fail_app_bug": 1, "fail_test_defect": 0, "blocked": 0, "skipped": 1}
+    assert res["counts"] == {"pass": 1, "fail_app_bug": 1, "fail_test_defect": 0, "fail_needs_review": 0, "blocked": 0, "skipped": 1}
     call = runner.calls[0]
     assert call["cmd"] == ["npx", "--no-install", "playwright", "test", "--config", "playwright.config.ts"] and call["cwd"] == run
     assert call["env"]["TESTGEN_RUN_ID"] == "unit-run" and call["env"]["TESTGEN_UNIQUE"] and call["timeout"] == 1800
@@ -299,6 +326,26 @@ def test_run_execute_with_a_fake_runner_writes_both_outputs_and_the_command(tmp_
     assert doc["base_url"] == "http://127.0.0.1:9" and doc["run_id"] == "unit-run" and doc["runner"]["exit_code"] == 1
     assert (run / "report.md").is_file() and (run / "logs" / "playwright.stdout.log").read_text() == "stdout"
     assert not (run / "cases.csv").exists() and not (run / "judge.json").exists()
+
+
+def test_only_keeps_the_last_verdict_of_unchanged_cases_and_inputs_record_what_ran(tmp_path):
+    run = _write_cases(tmp_path / "r", [mk_case("C1"), mk_case("C2")])
+    first = _fake_report(run, {"C1": ("expected", [result("passed")]),
+                               "C2": ("unexpected", [result("failed", [ASSERT_ERR.format(id="A1", k="visible", n=0, m="x")])])})
+    ex.run_execute(run, base_url="http://127.0.0.1:9", runner=first)
+    doc = json.loads((run / "execution.json").read_text(encoding="utf-8"))
+    assert doc["inputs"]["case_hashes"]["C1"] and doc["cases"][0]["case_hash"] == doc["inputs"]["case_hashes"]["C1"]
+    assert doc["inputs"]["ui_map_probed"] is False
+    again = _fake_report(run, {"C2": ("expected", [result("passed")])})
+    res = ex.run_execute(run, base_url="http://127.0.0.1:9", runner=again, only=["C2"])
+    rows = {c["id"]: c for c in res["cases"]}
+    assert rows["C2"]["verdict"] == "pass" and rows["C1"]["verdict"] == "pass" and "not run again" in rows["C1"]["reason"]
+    # a case that changed since is not carried: its old verdict describes another case
+    cs = json.loads((run / "cases.json").read_text(encoding="utf-8"))
+    cs["cases"][0]["title"] = "changed"
+    (run / "cases.json").write_text(json.dumps(cs), encoding="utf-8")
+    res = ex.run_execute(run, base_url="http://127.0.0.1:9", runner=again, only=["C2"])
+    assert {c["id"]: c["verdict"] for c in res["cases"]}["C1"] == "skipped"
 
 
 def test_run_execute_cases_json_base_url_is_cut_to_its_origin_and_non_local_hosts_are_refused(tmp_path):
@@ -370,8 +417,10 @@ def _stub_stages(monkeypatch, tmp_path, approved: bool):
     import src.qa_gen.agentic.design_stage as ds
     import src.qa_gen.agentic.execute_stage as es_
     import src.qa_gen.agentic.explore_stage as ex_
+    import src.qa_gen.agentic.live_probe as lp
 
     calls = []
+    monkeypatch.setattr(lp, "run_probe", lambda d, url, hosts: calls.append(("probe", url, hosts)) or {"ok": True})
     monkeypatch.setattr(cs, "run_task_context", lambda *a: calls.append("context") or {"run_dir": str(tmp_path)})
     monkeypatch.setattr(ex_, "run_explore", lambda d, p, m: calls.append("explore") or {"run_dir": str(d)})
     monkeypatch.setattr(ds, "run_design", lambda *a, **k: calls.append("design") or {
@@ -384,14 +433,20 @@ def test_pipeline_runs_stage_5_only_when_asked_and_when_a_case_is_approved(tmp_p
     from src.qa_gen.agentic import pipeline as pl
 
     calls = _stub_stages(monkeypatch, tmp_path, approved=True)
-    pl.run_task_pipeline("car", "https://shop.example", "t")
-    assert calls == ["context", "explore", "design"]  # default: the site is not opened
+    pl.run_task_pipeline("car", "https://shop.example/a/page?x=1", "t")
+    # default: no execution, but the read-only probe checks the UI map before design (the designer needs what it finds)
+    assert calls == ["context", "explore", ("probe", "https://shop.example/a/page?x=1", ()), "design"]
+    calls.clear()
+    pl.run_task_pipeline("car", "https://shop.example", "t", probe=False)
+    assert calls == ["context", "explore", "design"]
     calls.clear()
     seen = []
-    res = pl.run_task_pipeline("car", "https://shop.example", "t", test_data=Path("td.yaml"), execute=True, auth="shop",
+    res = pl.run_task_pipeline("car", "https://shop.example/a/page", "t", test_data=Path("td.yaml"), execute=True, auth="shop",
                                allow_hosts=("a.example",), report=lambda st, r: seen.append(st))
-    assert calls[:3] == ["context", "explore", "design"] and calls[3][0] == "execute" and seen[-1] == "execute"
-    kw = calls[3][2]
+    assert calls[:2] == ["context", "explore"] and calls[2][0] == "probe" and calls[3] == "design"
+    assert calls[4][0] == "execute" and seen[-1] == "execute"
+    kw = calls[4][2]
+    # the cases' goto paths are relative to the site, as with a standalone testgen-execute
     assert kw["base_url"] == "https://shop.example" and kw["auth"] == "shop" and kw["allow_hosts"] == ("a.example",)
     assert kw["project"] == "car" and kw["test_data"] == Path("td.yaml") and "stopped_after" not in res
     calls.clear()
@@ -606,7 +661,7 @@ def test_e2e_every_case_gets_the_expected_verdict(e2e):
     got = {c["id"]: c["verdict"] for c in e2e.first["cases"]}
     assert got == EXPECTED, {k: (got.get(k), v, next(c["reason"] for c in e2e.first["cases"] if c["id"] == k)) for k, v in EXPECTED.items() if got.get(k) != v}
     assert e2e.flaky1 == ["C17"]
-    assert e2e.first["counts"] == {"pass": 7, "fail_app_bug": 2, "fail_test_defect": 2, "blocked": 5, "skipped": 2}
+    assert e2e.first["counts"] == {"pass": 7, "fail_app_bug": 2, "fail_test_defect": 2, "fail_needs_review": 0, "blocked": 5, "skipped": 2}
     assert sorted(e2e.first["failing"]) == ["C5", "C6", "C7", "C8"]
 
 

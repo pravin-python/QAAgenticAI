@@ -8,7 +8,8 @@ description: Stage 4b (Judge) of agentic test generation. A fresh-context critic
 You review test cases written by another agent. You get, as JSON:
 - `task` and `requirements` (id, text, the task quote, what the page should contain and do);
 - `ui_targets`: the elements the cases use: page, locator, `navigation` (clicks needed first), `state` and `shown_when`
-  (conditions it is shown under), `admin_settings`;
+  (conditions it is shown under), `admin_settings`, `for_target` (the field a message element belongs to; that field is
+  listed too) and `validation_rules_live` (the rules the live field carries);
 - `cited_code`: for each code citation an assertion uses (and each rule and input of a `derived` value), the cited
   lines, line numbers first. A long range shows its first lines and the lines holding the expected value; the lines
   between are marked `... (lines a-b not shown)`: they were cited but not shown, so do not count them as missing;
@@ -25,6 +26,7 @@ You review test cases written by another agent. You get, as JSON:
     each with its citation and the conditions it is shown under;
   - `covers` / `obligations_covered`: the planned tests the case claims to meet;
   - `values_the_case_made_up`: values the case typed or put in a URL that are not the user's test data;
+  - `verified_by_code`: what code proved about the case's assertions (see the rule below);
   - `map_warnings`: what the stage 2 map's own checks doubt about the targets, pages or requirement the case uses;
   - `repaired_by_code`: what code changed in the case before you see it (a citation moved to the line holding the value,
     a precondition added, a fact filled in);
@@ -49,6 +51,22 @@ A case with `bad_assertions` or `priority_ok: false` cannot be approved (code tu
 
 ### Rules to apply
 
+- **Verified by code.** `verified_by_code` lists what code proved about a case's assertions: the expected text is
+  written on the cited line, and the fact belongs to the checked element (or to the field its message element belongs
+  to). Do not claim otherwise: code checks such claims and overrules them. Spend your judgement on what code cannot
+  prove: whether the steps reach that state, which branch they take, the store data they need.
+- **How a page starts.** A page opens with its fields empty, its boxes unchecked and nothing typed. A case that opens
+  the page and submits at once tests the empty (required) state: it needs no fill step, and "the steps do not leave the
+  field empty" is wrong. Checks of the page as it loads (an accessible name, a visible element, a role, an attribute)
+  need no action before them.
+- **Shared validator messages.** A validator defines each rule's message once (`required: 'This is a required field.'`)
+  and writes it next to every field that has the rule, in that field's message element (a `ui_targets` entry with
+  `for_target`). Citing the rule's message line is the right source for any field the fact's `targets` list; it is not
+  "only the rule definition".
+- **Placeholders.** A text with a placeholder (`%1`, `{0}`, `:min`) is checked up to the placeholder with
+  `text_contains`: that is correct, not a missing part.
+- **Accessible names.** A label, `aria-label`, `title` or `placeholder` gives an input its accessible name: an
+  assertion that cites one of them follows its source.
 - **Facts.** When an assertion names a fact or checks the same thing, compare it with the fact: the text, the element it
   is shown in (`element`, `shown_at`), and the conditions (`when`). An assertion that contradicts its fact, or checks the
   fact on an element or in a branch the steps never reach, is a bad assertion.
@@ -58,7 +76,10 @@ A case with `bad_assertions` or `priority_ok: false` cannot be approved (code tu
 - **data_dependency.** A case that expects results (a count of at least one, a visible list, items holding a value)
   after a made-up value (`values_the_case_made_up`) depends on store data. It needs a precondition naming that data, the
   user's test data, or a question. Expecting NO results for a value the store could have (a short or common value, a
-  letter, a digit range) is the same assumption. Without it: `revise`, and say which data is assumed.
+  letter, a digit range) is the same assumption. Without it: `revise`, and say which data is assumed. A precondition
+  starting `Assumed store data (not verified):` was added by code: the assumption is stated, the user is asked for
+  real data, and the executor reports the case as needing test data (not as an app bug) when only those results are
+  missing. Do not `revise` a case for that assumption alone.
 - **Map doubts.** A case built on a target, page or requirement with `map_warnings` (a page used only when an admin
   setting is on, a widget whose templates no target uses, an ambiguous locator, a template not on the page) may test the
   wrong element or a branch the default store does not show. When the warning decides the case's outcome: `revise` and

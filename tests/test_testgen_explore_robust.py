@@ -416,6 +416,9 @@ def test_a_target_whose_name_means_another_element_moves_to_the_one_that_fits_it
     assert by["Last Name field"].eid == f"{NAMEF}:5#2" and "lastname" in by["Last Name field"].locator
     assert by["Email field"].eid == f"{REG}:5"  # a name that fits its element stays
     assert len(_fixes(m, "eid_follows_name")) == 2 and not m.validation["targets_name_mismatch"]
+    # the element it moved off is no longer cited (seen live: 'First Name' kept the email line and got the email rule)
+    assert not any(c.startswith(f"{REG}:5-") for c in by["First Name field"].code)
+    assert not any(c.startswith(f"{NAMEF}:7-") for c in by["Last Name field"].code)
 
 
 def test_a_name_no_element_fits_is_asked_and_a_hidden_input_is_never_a_field(repo):
@@ -460,3 +463,32 @@ def test_a_field_whose_template_computes_its_id_gets_its_message_target_from_the
     assert msg.for_target == "T1" and "T1-msg" in m.coverage["R1"] and "T2-msg" not in {t.id for t in m.targets}
     assert not live_message_targets(m, brief, repo, {"T1": {"id": "firstname"}})  # one message target per field
     assert live_probe._LIVE_VALIDATED.search("input-text required-entry") and not live_probe._LIVE_VALIDATED.search("input-text")
+
+
+# ---- a label whose text comes from data never becomes a literal expected name --------------------------------------
+class _Lines:
+    def __init__(self, text: str):
+        self._l = text.split("\n")
+
+    def lines(self, path: str):
+        return self._l
+
+
+def test_a_label_filled_from_data_is_a_computed_name_not_the_word_label():
+    from src.qa_gen.agentic.expected_facts import _accessible_name
+
+    el = {"id": "accept_gdpr", "tag": "input", "type": "checkbox"}
+
+    def name(label_html: str):
+        return _accessible_name(_Lines(f'<input id="accept_gdpr"/><label for="accept_gdpr" class="label">{label_html}</label>'),
+                                "x.phtml", el)
+    # the label text is an admin setting / a variable / a binding: no literal to expect, only that a name exists
+    assert name("<span><?php echo $label ?></span>") == (None, "computed")
+    assert name("<span>{{ consent_text }}</span>") == (None, "computed")
+    assert name("<span data-bind=\"text: consentLabel\"></span>") == (None, "computed")
+    assert name("<span></span>") == (None, "computed")  # empty in code: may be filled at run time
+    # translated or plain literals are still read, in any template language
+    assert name("<span><?= __('I agree') ?></span>") == ("I agree", "label")
+    assert name("<span>{{ 'I agree'|trans }}</span>") == ("I agree", "label")
+    assert name("<span data-bind=\"i18n: 'I agree'\"></span>") == ("I agree", "label")
+    assert name("<span>I   agree</span>") == ("I agree", "label")

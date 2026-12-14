@@ -115,6 +115,9 @@ _NAMESPACE = re.compile(r"""^\s*namespace\s+([\w\\]+)\s*;""", re.M)
 _CLASS = re.compile(r"""^\s*(?:abstract\s+|final\s+)*class\s+(\w+)""", re.M)
 _RETURN_CONST = re.compile(r"""return\s+(self|static|\\?[A-Za-z_][\w\\]*)::([A-Z_][A-Z0-9_]*)\s*;""")
 _RETURN_LIT = re.compile(r"""return\s+(['"])([\w-]{1,60})\1\s*;""")
+# template text written at run time (PHP, Blade/Twig/Jinja/Handlebars/Vue braces, ERB/EJS, JS template literals,
+# Knockout/Vue/Angular text bindings): the literal shown is not in the code
+_COMPUTED_TEXT = re.compile(r"""<\?|\{\{|\{%|<%|\$\{|@\{|\bdata-bind\s*=|\bv-(?:text|html)\s*=|\bng-bind\b|\[(?:textContent|innerHTML)\]""")
 _COMPUTED_ATTR = re.compile(r"""=\s*["']\s*<\?(?:php|=)?\s*(?:/\*.*?\*/\s*)?(?:echo\s+)?(?:\(int\)\s*)?\$(\w+)->(\w+)\(\s*\)""")
 _FIXED_TRANSLATED = re.compile(
     r"<\?(?:php|=)?\s*(?:/\*(?:(?!\*/|\?>).)*\*/\s*)?(?:echo\s+)?(?:\$(?:block|this|escaper)->escape\w*\(\s*)?"
@@ -2164,9 +2167,15 @@ def _accessible_name(rs: _Resolver, path: str, el: Dict[str, Any]) -> Tuple[Opti
         for line in rs.lines(path):
             m = re.search(rf"""<label\b[^>]*\bfor=["']{re.escape(el['id'])}["'][^>]*>(.*?)</label>""", line)
             if m:
-                txt = re.sub(r"<[^>]+>|<\?.*?\?>", " ", m.group(1)).strip()
-                tm = _TRANSL.search(m.group(1))
-                return (_norm_literal(tm.group(2)) if tm else txt or "label"), "label"
+                for rx in (_TRANSL, _KO_I18N, _GEN_TRANSL, _FILTER_TRANSL, _TAG_TRANSL):  # a translated literal
+                    tm = rx.search(m.group(1))
+                    if tm:
+                        return _norm_literal(tm.group(2)), "label"
+                if _COMPUTED_TEXT.search(m.group(1)):  # the label's text comes from data (an admin setting, a
+                    return None, "computed"            # variable): no literal to expect, only that a name exists
+                txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", m.group(1))).strip()
+                # an empty label in code may still be filled at run time: say nothing rather than claim a name
+                return (txt, "label") if txt else (None, "computed")
     if (el.get("aria") or {}).get("labelledby"):
         return str(el["aria"]["labelledby"]), "aria-labelledby"
     if el.get("text") and el.get("tag") in ("a", "button"):
@@ -2213,8 +2222,76 @@ def harvest(brief: Any, m: Any, repo: Any, themes: Optional[Sequence[str]] = Non
             else:
                 _merge(cur, c, rid)
     facts = _unique_ids([_to_fact(rs, c) for c in merged.values()], order)
+    facts = link_live_rules(rs, facts, all_targets, reqs)
     facts.sort(key=lambda f: (min(order.get(r, 999) for r in f.requirement_ids),
                               -max(f.scores.values() or [0]), f.cite, f.kind, f.text))
+    return facts
+
+
+# rules that all mean "a value is needed" (the same message in every validator table)
+_REQUIRED_RULES = {"required", "required-entry", "validate-required"}
+
+
+def _rule_fits(fact_rule: Any, rules: Sequence[str]) -> bool:
+    r = str(fact_rule or "")
+    return r in rules or (r in _REQUIRED_RULES and bool(_REQUIRED_RULES & set(rules)))
+
+
+def link_live_rules(rs: _Resolver, facts: List[Fact], targets: List[Any], reqs: Sequence[Any]) -> List[Fact]:
+    """Tie the validator's rule messages to every field that carries the rule, including fields whose template computes
+    their rules (`getAttributeValidationClass`), which code alone cannot see: the live probe read the rules on the page
+    (`target.live.validation_rules`). A field's message target (`for_target`) is tied too. A rule no code field carried
+    gets its fact from the rule table. A rule message shared by several fields gets a note naming them all (a note naming
+    one field made the judge read the message as that field's only). Facts are otherwise unchanged."""
+    from src.qa_gen.agentic.form_rules import lookup_rules
+
+    fields = [t for t in targets if _get(t, "kind") == "field"]
+    msgs: Dict[str, List[str]] = {}
+    for t in targets:
+        if _get(t, "for_target"):
+            msgs.setdefault(_get(t, "for_target"), []).append(_get(t, "id"))
+    live = {_get(t, "id"): list(((_get(t, "live") or {}).get("validation_rules")) or []) for t in fields}
+    live = {k: v for k, v in live.items() if v}
+    by_id = {_get(t, "id"): t for t in fields}
+    order = {_get(r, "id"): i for i, r in enumerate(reqs)}
+    missing: Dict[str, List[str]] = {}
+    for tid, rules in live.items():
+        hit = False
+        for f in facts:
+            if f.kind == "validation" and _rule_fits(f.value, rules):
+                add = [x for x in [tid, *msgs.get(tid, [])] if x not in f.target_ids]
+                if add:
+                    f.target_ids = sorted(set(f.target_ids) | set(add), key=_id_key)
+                    f.requirement_ids = sorted(set(f.requirement_ids) | set(_get(by_id[tid], "requirement_ids") or []),
+                                               key=lambda r: order.get(r, 999))
+                hit = True
+        if not hit:
+            for r in rules:
+                missing.setdefault(r, []).append(tid)
+    if missing and rs.repo.repo_dir is not None:
+        for e in lookup_rules(rs.repo, sorted(missing), rs.commit):
+            pc = parse_citation(e["message_citation"]) if e.get("message_citation") and e.get("message") else None
+            if pc is None:
+                continue
+            tids = missing[e["rule"]]
+            rids = sorted({r for t in tids for r in _get(by_id[t], "requirement_ids") or []}, key=lambda r: order.get(r, 999))
+            if not rids:
+                continue
+            c = _cand("validation", pc.key, pc.start, e["message"], value=e["rule"],
+                      also=[e["definition"]] if e.get("definition") else [])
+            c.update(rids=rids, scores={r: MIN_SCORE for r in rids}, target_ids=sorted(
+                {x for t in tids for x in [t, *msgs.get(t, [])]}, key=_id_key))
+            if not any(f.id == fact_id("validation", rs.cite(c["path"], c["line"]), c["text"]) for f in facts):
+                facts.append(_to_fact(rs, c))
+    for f in facts:  # a rule message several fields share: name them all, and say where it comes from
+        named = [t for t in f.target_ids if t in by_id]
+        if f.kind == "validation" and (len(named) > 1 or any(t in live for t in named)):
+            seen = [t for t in named if t in live and _rule_fits(f.value, live[t])]
+            who = ", ".join("%s (%s)" % (t, _get(by_id[t], "name")) for t in named)
+            f.note = (f"message of the validator's rule `{f.value}`, written next to each field that has the rule and "
+                      f"fails it: {who}"
+                      + (f"; the rule of {', '.join(seen)} was read on the live page (its template computes it)"
+                         if seen else ""))
     return facts
 
 
@@ -2368,7 +2445,12 @@ def facts_for_prompt(facts: Sequence[Any], max_items: int = 40) -> List[Dict[str
     for f in list(facts)[:max_items]:
         f = f if isinstance(f, Fact) else Fact.model_validate(f)
         d: Dict[str, Any] = {"id": f.id, "kind": f.kind, "reqs": f.requirement_ids}
-        d["text"] = f.text if f.text or f.kind != "label" else "(no accessible name in code)"
+        if f.text or f.kind != "label":
+            d["text"] = f.text
+        elif f.value == "computed":  # the label exists, its text comes from data: a name exists, no literal to expect
+            d["text"] = "(a name exists; its text is computed at run time, so no literal is in code)"
+        else:
+            d["text"] = "(no accessible name in code)"
         for k in ("value", "placeholders", "setting_path", "default", "param", "match", "shown_at", "element"):
             v = getattr(f, k)
             if v not in (None, "", {}, []):

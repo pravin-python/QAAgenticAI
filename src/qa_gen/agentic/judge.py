@@ -162,9 +162,14 @@ def judge_payload(cs: CaseSet, brief: ContextBrief, m: UiMap, repo: RepoAtCommit
     """What the judge sees. `only`: ids of the cases to judge (default all); the rest are listed as context."""
     from src.qa_gen.agentic.design_checks import generated_inputs, not_covered_entries
 
+    from src.qa_gen.agentic.judge_claims import evidence_lines
+
     judged = [c for c in cs.cases if only is None or c.id in set(only)]
     targets = {t.id: t for t in m.targets}
-    used = sorted({tid for c in judged for tid in c.trace.ui_target_ids})
+    used = {tid for c in judged for tid in c.trace.ui_target_ids}
+    # the field a message target belongs to: the judge needs it to see that the message is that field's
+    used = sorted(used | {targets[t].for_target for t in used if t in targets and targets[t].for_target
+                          and targets[t].for_target in targets})
     settings = {x["target"]: [d.get("setting") for d in x.get("defaults") or []]
                 for x in (m.validation or {}).get("config_dependent") or []}
     doubts = map_warnings(m)
@@ -202,6 +207,8 @@ def judge_payload(cs: CaseSet, brief: ContextBrief, m: UiMap, repo: RepoAtCommit
         })
         facts, obls = _case_facts_and_obligations(c, cs)
         extra = {"covers": c.covers, "obligations_covered": obls, "facts": facts,
+                 # established by code: the judge may not dispute these (judge_claims overrules claims against them)
+                 "verified_by_code": evidence_lines(c, cs, m, repo),
                  # values the case made up (not the user's test data): a result that needs matching store data must say so
                  "values_the_case_made_up": generated_inputs(c, (cs.test_data or {}).get("data") or {}),
                  "map_warnings": _case_map_warnings(c, m, doubts),
@@ -225,9 +232,12 @@ def judge_payload(cs: CaseSet, brief: ContextBrief, m: UiMap, repo: RepoAtCommit
         # each entry with its obligation_id (None: the whole requirement), so the judge answers per entry
         "not_covered_by_designer": not_covered_entries(cs.not_covered),
         "test_data_names": sorted((cs.test_data or {}).get("data") or {}),
-        "ui_targets": [{"id": t.id, "page": t.page, "kind": t.kind, "name": t.name, "locator": t.locator,
-                        "navigation": t.navigation, "state": t.state, "shown_when": t.shown_when,
-                        "admin_settings": settings.get(t.id, []), "note": t.note}
+        "ui_targets": [{k: v for k, v in {
+                            "id": t.id, "page": t.page, "kind": t.kind, "name": t.name, "locator": t.locator,
+                            "for_target": t.for_target, "navigation": t.navigation, "state": t.state,
+                            "shown_when": t.shown_when, "admin_settings": settings.get(t.id, []), "note": t.note,
+                            "validation_rules_live": (t.live or {}).get("validation_rules")}.items()
+                        if v not in (None, [], "") or k in ("navigation", "state")}
                        for tid in used if (t := targets.get(tid))],
         "cited_code": sources,
         "cases": cases,
@@ -341,6 +351,13 @@ async def judge_async(cs: CaseSet, brief: ContextBrief, m: UiMap, repo: RepoAtCo
         out = None
         errors.append({"error": f"judge failed: {type(exc).__name__}: {str(exc)[:300]}"})
     res: Dict[str, Any] = check_judge(out, cs, only) if out is not None else {"error": (errors[-1]["error"] if errors else "no answer")}
+    if out is not None:  # claims the code evidence refutes are overruled (kept in the verdict for audit)
+        from src.qa_gen.agentic.judge_claims import verify_claims
+
+        try:
+            res = verify_claims(res, cs, m, repo)
+        except Exception as exc:  # noqa: BLE001 - the judge's own verdicts stand when the check cannot run
+            errors.append({"error": f"claim check failed: {type(exc).__name__}: {str(exc)[:200]}"})
     res["errors"] = errors
     res["seconds"] = round(time.perf_counter() - t0, 1)
     return res

@@ -15,7 +15,9 @@ Written next to the specs (all deterministic, no timestamps):
 
 Evidence attachments (names and JSON bodies are a contract with the executor / report):
   steps.json   [{i, action, target, ok, ms, error?}]
-  asserts.json [{id, kind, ok, found, expected, actual?, error?}]       found = elements the locator matched (1 = page level)
+  asserts.json [{id, kind, ok, found, expected, actual?, error?, url?, elsewhere?}]   found = elements the locator matched
+               (1 = page level); on failure url = the page it was checked on, elsewhere = visible elements of the whole page
+               that hold the expected text (text checks)
   console.json [{type, text, url}]                                       console errors / warnings, page errors
   network.json [{method, url, status | failure}]                         status >= 400, failed and blocked requests
   page.json    {final_url, title, first_goto_status}
@@ -585,6 +587,7 @@ def _render_assertion(a: Assertion, ctx: SpecContext) -> List[str]:
         return value_expr(_expected_text(a.expected), ctx)
 
     actual = "null"
+    probe = "null"  # text a failed check looks for on the whole page (a wrong locator vs a message the site never showed)
     if kind in ("visible", "hidden"):
         shown = (kind == "visible") != neg
         fn = ("(el) => expect(el.first()).toBeVisible()" if shown else "(el) => expect(el.filter({ visible: true })).toHaveCount(0)")
@@ -596,6 +599,8 @@ def _render_assertion(a: Assertion, ctx: SpecContext) -> List[str]:
                   f".toBe({'false' if neg else 'true'})")
         else:
             fn = f"(el) => expect(el){nt}.{matcher}({sx()})"
+            if not neg:
+                probe = sx()
         actual = "(el) => el.first().textContent({ timeout: 1000 })"
     elif kind == "url_contains":
         fn = f"() => expect(page){nt}.toHaveURL((u) => tg.urlHas(u, {sx()}))"
@@ -652,18 +657,29 @@ def _render_assertion(a: Assertion, ctx: SpecContext) -> List[str]:
             raise SpecUnsupported(f"assertion {aid}: a derived value is not supported for accessible_name")
         arg = sx() if has_expected else "/\\S/"
         fn = f"(el) => expect(el){nt}.toHaveAccessibleName({arg})"
+        actual = ARIA_ACTUAL
     elif kind == "focused":
         fn = f"(el) => expect(el){nt}.toBeFocused()"
+        actual = FOCUSED_ACTUAL
     else:  # role
         if derived is not None:
             raise SpecUnsupported(f"assertion {aid}: a derived value is not supported for role")
         fn = f"(el) => expect(el){nt}.toHaveRole({sx()})"
+        actual = ARIA_ACTUAL
     if neg and kind in ABSENT_OK_KINDS:  # "does not contain / is not" holds when there is nothing to read it from
         fn = f"(el) => tg.whenPresent(el, () => {fn[len('(el) => '):]})"
     ref = f" ({_comment(a.ref, 160)})" if a.ref else ""
     src = f" [{_comment(a.source, 20)}]" if a.source else ""
     return [f"  // {_comment(aid, 30)}{src}: {_says(a)}{ref}",
-            f"  await tg.check({ts_str(aid)}, {ts_str(kind)}, {loc if loc else 'null'}, {fn}, {ts_str(_says(a))}, {actual});"]
+            f"  await tg.check({ts_str(aid)}, {ts_str(kind)}, {loc if loc else 'null'}, {fn}, {ts_str(_says(a))}, {actual}"
+            + (f", {probe});" if probe != "null" else ");")]
+
+
+# what a failed accessible_name / role / focused assertion actually met: the element's role and accessible name as
+# the browser computes them (`- checkbox "I agree"`), and the element that holds the focus
+ARIA_ACTUAL = "(el) => el.first().ariaSnapshot({ timeout: 1000 })"
+FOCUSED_ACTUAL = ("() => page.evaluate(() => { const a = document.activeElement; return a && a !== document.body ? "
+                  "a.outerHTML.slice(0, 200) : '(nothing focused)'; })")
 
 
 def _as_case(case: Any) -> TestCase:
@@ -736,7 +752,10 @@ const MAX_LIST = 200;
 const SECRET_PREFIX = 'TESTGEN_SECRET_';
 
 type StepRecord = { i: number; action: string; target: string | null; ok: boolean; ms: number; error?: string };
-type AssertRecord = { id: string; kind: string; ok: boolean; found: number; expected: string; actual?: string; error?: string };
+// on failure: `url` the page it was checked on; `elsewhere` how many visible elements of the whole page hold the expected
+// text (text checks only): > 0 means the text is shown but not where the locator points
+type AssertRecord = { id: string; kind: string; ok: boolean; found: number; expected: string; actual?: string; error?: string;
+  url?: string; elsewhere?: number };
 
 // Messages never carry a secret: any value of a TESTGEN_SECRET_* variable (4+ characters) is replaced by its name.
 function scrub(text: unknown): string {
@@ -869,7 +888,7 @@ export const test = base.extend<{ tg: TestGen }>({
         }
       },
 
-      async check(id, kind, target, fn, expected, actualFn) {
+      async check(id, kind, target, fn, expected, actualFn, probeText) {
         let ok = true;
         let error: string | undefined;
         try {
@@ -890,6 +909,18 @@ export const test = base.extend<{ tg: TestGen }>({
             }
           }
           rec.error = error;
+          try {
+            rec.url = scrub(page.url());
+          } catch {
+            // the page may be gone
+          }
+          if (probeText) {
+            try {
+              rec.elsewhere = await page.getByText(probeText).filter({ visible: true }).count();
+            } catch {
+              // diagnostic only
+            }
+          }
         }
         asserts.push(rec);
       },
@@ -1018,6 +1049,7 @@ export interface TestGen {
     fn: (el: Locator) => Promise<unknown> | unknown,
     expected: string,
     actualFn?: ((el: Locator) => Promise<unknown>) | null,
+    probeText?: string | null,
   ): Promise<void>;
   finish(): Promise<void>;
   whenPresent(el: Locator, fn: () => Promise<unknown> | unknown): Promise<void>;

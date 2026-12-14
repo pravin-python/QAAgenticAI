@@ -49,6 +49,21 @@ def _fixes(cs):
     return sorted({(w["case"], w["code"]) for w in cs.validation["warnings"] if w["code"].startswith("auto_fixed:")})
 
 
+def _assumed(cs):
+    """(case, assertion) pairs the data-dependency gate found: a case that expects results after values it made up.
+    The case is kept with an "Assumed store data (not verified)" precondition, and its data-dependent assertions are
+    recorded, so the executor reports "needs test data" instead of an app bug (design_checks._check_data_dependency)."""
+    out = sorted((w["case"], w["item"]) for w in cs.validation["warnings"]
+                 if w["code"] == "auto_fixed:data_dependency_precondition_added")
+    for c in cs.cases:
+        if any(c.id == x for x, _ in out):
+            from src.qa_gen.agentic.design_checks import ASSUMED_DATA_PREFIX
+
+            assert any(p.startswith(ASSUMED_DATA_PREFIX) for p in c.preconditions), c.preconditions
+            assert c.review.get("data_assumed") and c.review.get("data_assumed_asserts")
+    return out
+
+
 # ----------------------------------------------------------------------------------------------------------------------
 # evidence before the designer, and the prompt
 # ----------------------------------------------------------------------------------------------------------------------
@@ -193,7 +208,7 @@ def test_results_after_a_made_up_value_need_the_data_stated(repo):
         _case("C5", reqs=("R2",), type="negative", steps=steps,  # an empty-result message is not a result
               assertions=[{"kind": "visible", "target": "T3", "source": "kb", "ref": f"{T}:13-13@{C}"}]),
     ], m=m, test_data={"data": {"term": "Acme"}, "secrets": []})
-    dd = [(c, i) for c, i, code in _codes(cs) if code == "data_dependency_unstated"]
+    dd = _assumed(cs)
     assert dd == [("C1", "A1"), ("C4", "A1")]
     assert needs_items("if $collection->count()") and not needs_items("not (if $collection->count())")
     assert not needs_items("if !$collection->count()") and needs_items("foreach ($items as $i)")
@@ -677,7 +692,7 @@ def test_code_added_setting_preconditions_and_bare_exists_do_not_state_store_dat
         _case("C3", reqs=("R1",), type="functional", steps=steps, assertions=[count],
               preconditions=["A product whose name holds the term exists in the catalog"]),
     ], m=m)
-    dd = [(c, i) for c, i, code in _codes(cs) if code == "data_dependency_unstated"]
+    dd = _assumed(cs)
     assert dd == [("C1", "A1"), ("C2", "A1")]
     from src.qa_gen.agentic.design_checks import _Ctx
 
@@ -821,7 +836,7 @@ def test_a_precondition_about_the_page_is_not_a_statement_about_store_data(repo)
         _case("C4", reqs=("R1",), type="functional", steps=steps, assertions=[count],
               preconditions=["A product named qwerty exists"]),
     ], m=m)
-    assert [(c, i) for c, i, code in _codes(cs) if code == "data_dependency_unstated"] == [("C1", "A1"), ("C2", "A1")]
+    assert _assumed(cs) == [("C1", "A1"), ("C2", "A1")]
 
 
 def _run_with_judges(repo, tmp_path, monkeypatch, replies, judge):

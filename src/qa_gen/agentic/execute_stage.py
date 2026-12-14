@@ -7,14 +7,21 @@ No model is used. The cases of `cases.json` become Playwright specs (`spec_gen`,
 spec fixtures attached (`steps.json`, `asserts.json`, `console.json`, `network.json`, `page.json`, a screenshot) and decides:
 
     pass              every step and assertion held (`flaky: true` when it passed only on the retry)
-    fail_app_bug      the steps ran and an assertion did not hold, or the page the case expects answered 4xx / 5xx
-    fail_test_defect  a step could not act on its element: not found, ambiguous (strict mode), not usable
+    fail_app_bug      the steps ran and a check failed for a reason the evidence puts on the site (the element was read
+                      and differs from the task / code, a message never appeared anywhere, the page answered 4xx / 5xx)
+    fail_test_defect  the test is at fault: a step could not act on its element (not found, ambiguous, not usable), or a
+                      check could never hold (it reads back the typed value, looks at a page the test left, points at
+                      the wrong element while the expected text is elsewhere on the page, expects a `%1` placeholder)
+    fail_needs_review a check failed and the evidence cannot tell the site from the test (an element nobody ever saw on
+                      the live page matched nothing): a person must look
     blocked           could not be run: missing test data, writes data, destructive click refused, login failed, the
                       first page unreachable, no spec could be made, or a question for a person is open
     skipped           not automatable, not approved by the review, or not in `--only`
 
-`classify` is a pure function of (case, Playwright result, evidence): it reads the `[testgen:...]` markers the fixtures put in
-their errors, so no prose is parsed; a Playwright error without a marker falls back to a low-confidence guess.
+`classify` is a pure function of (case, Playwright result, evidence, run context): it reads the `[testgen:...]` markers the
+fixtures put in their errors, so no prose is parsed, and `failure_cause` decides who is at fault for each failed check from
+the UI map (what the live probe saw), the steps, the URL and the diagnostics the fixtures record. A Playwright error without a
+marker falls back to a low-confidence guess.
 
 Outputs in the run folder: `specs/`, `playwright.config.ts`, `artifacts/<case>/` (evidence), `execution.json` (for the next
 agent) and `report.md` (for people). Secrets (`exec_data`) never reach any of them: every text file the run wrote is redacted
@@ -22,6 +29,7 @@ at the end, also when the run failed. `cases.csv` and `judge.json` are never wri
 """
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -35,7 +43,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
-VERDICTS = ("pass", "fail_app_bug", "fail_test_defect", "blocked", "skipped")
+VERDICTS = ("pass", "fail_app_bug", "fail_test_defect", "fail_needs_review", "blocked", "skipped")
+FAILING = ("fail_app_bug", "fail_test_defect", "fail_needs_review")
 DEFAULT_TIMEOUT_S = 1800  # the whole `playwright test` run; env QA_EXEC_TIMEOUT overrides
 LOG_LIMIT = 400_000  # bytes of runner output kept in the logs
 STEP_INDEX_BASE = 1  # `i` of a `[testgen:step i=..]` marker counts from this number in the case's steps
@@ -46,6 +55,7 @@ _ENV_ERRORS = re.compile(r"net::ERR_(NAME_NOT_RESOLVED|CONNECTION|INTERNET_DISCO
                          r"ETIMEDOUT|ECONNRESET|getaddrinfo", re.I)
 _TIMEOUT_TEXT = re.compile(r"Timeout \d+ms exceeded|TimeoutError|timed out", re.I)
 _STATUS_TEXT = re.compile(r"(?:answered|status(?: code)?|HTTP|returned|response)\D{0,12}\b([45]\d\d)\b", re.I)
+_SELF_BLOCKED = re.compile(r"ERR_BLOCKED_BY_CLIENT|blocked: host not in the allowed hosts", re.I)
 _PRECONDITION_SETTING = re.compile(r"\b(admin|setting|settings|config|configuration|enabled|disabled|default|flag|system\.xml)\b", re.I)
 
 
@@ -280,12 +290,19 @@ def _hints(case: Any, ev: Dict[str, Any], verdict: str) -> List[str]:
                 hints.append(f"precondition not verified: {p.strip()[:240]}")
                 n += 1
     net = [x for x in (ev.get("network") or []) if isinstance(x, dict)]
-    bad = [x for x in net if (x.get("status") or 0) >= 400 or x.get("failure")]
+    # requests the run itself refused (hosts outside the allow-list) and the console noise they cause say nothing about the
+    # site: they are counted once, never listed as failures
+    ours = [x for x in net if str(x.get("failure") or "").startswith("blocked")]
+    bad = [x for x in net if x not in ours and ((x.get("status") or 0) >= 400 or x.get("failure"))]
     for x in bad[:3]:
         hints.append(f"request failed: {x.get('method', 'GET')} {x.get('url')} -> {x.get('status') or x.get('failure')}")
-    errs = [x for x in (ev.get("console") or []) if isinstance(x, dict) and x.get("type") == "error"]
+    errs = [x for x in (ev.get("console") or []) if isinstance(x, dict) and x.get("type") == "error"
+            and not _SELF_BLOCKED.search(str(x.get("text") or ""))]
     if errs:
         hints.append(f"{len(errs)} console error(s), first: {str(errs[0].get('text'))[:200]}")
+    if ours and verdict != "pass":
+        hints.append(f"{len(ours)} request(s) to hosts outside the allow-list were not loaded on purpose (fonts, analytics); "
+                     "not a site error")
     return hints
 
 
@@ -300,7 +317,8 @@ def _assert_rows(case: Any, ev: Dict[str, Any], marker: Optional[Dict[str, Any]]
             rows.append({"id": a.get("id"), "kind": a.get("kind") or (ca.kind if ca else None),
                          "expected": literal, "actual": a.get("actual"),
                          "found": a.get("found"), "says": (ca.says if ca else "") or (a.get("expected") if literal is not a.get("expected") else None) or None,
-                         "target": (ca.locator or ca.target) if ca else None, "error": _first_line(a.get("error") or "") or None})
+                         "target": (ca.locator or ca.target) if ca else None, "error": _first_line(a.get("error") or "") or None,
+                         "url": a.get("url"), "elsewhere": a.get("elsewhere")})
     if not rows and marker is not None:
         aid = marker["attrs"].get("id")
         ca = by_id.get(aid)
@@ -311,9 +329,46 @@ def _assert_rows(case: Any, ev: Dict[str, Any], marker: Optional[Dict[str, Any]]
     return rows
 
 
-def classify(case: Any, pw_result: Optional[Dict[str, Any]], evidence: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def _fc():
+    from src.qa_gen.agentic import failure_cause
+
+    return failure_cause
+
+
+def _assumed_data(case: Any, rows: List[Dict[str, Any]], why: str, hints: List[str]) -> Optional[Dict[str, Any]]:
+    """Only the results of made-up values are missing: the store may simply hold no matching data (the design stage said so
+    in an "Assumed store data" precondition), so it is not evidence of an app bug: blocked, needs test data."""
+    review = getattr(case, "review", None) or {}
+    assumed = set(review.get("data_assumed_asserts") or [])
+    if not assumed or not {r.get("id") for r in rows} <= assumed:
+        return None
+    vals = ", ".join(repr(v) for v in (review.get("data_assumed") or [])[:3])
+    return _verdict("blocked", f"needs test data: no results for the made-up value(s) {vals} the case assumed the store "
+                    f"holds ({why})", "medium", blocked_kind="data", failed_asserts=rows, hints=hints)
+
+
+def _from_causes(case: Any, rows: List[Dict[str, Any]], ev: Dict[str, Any], page: Dict[str, Any], ctx: Any,
+                 hints: List[str]) -> Dict[str, Any]:
+    """The verdict of failed checks: each row gets its `cause` ({by: app|test|unknown, code, why, confidence})."""
+    fc = _fc()
+    by_id = {a.id: a for a in getattr(case, "assertions", None) or []}
+    for r in rows:
+        r["cause"] = fc.assert_cause(r, by_id.get(r.get("id")), case, ctx, steps_ev=ev.get("steps") or [], page=page)
+    cc = fc.case_cause([r["cause"] for r in rows])
+    lead = next((r for r in rows if r["cause"]["code"] == cc["code"]), rows[0])
+    more = f" (+{len(rows) - 1} more failed check(s))" if len(rows) > 1 else ""
+    why = (f"assertion {lead.get('id')} ({lead.get('kind')}) did not hold: {lead['cause']['why']}; expected "
+           f"{_short(lead.get('expected'))}, actual "
+           f"{'(no element matched)' if lead.get('found') == 0 else _short(lead.get('actual')) if lead.get('actual') is not None else '(not recorded)'}"
+           f"{more}")
+    return _verdict(cc["verdict"], why, cc["confidence"], failed_asserts=rows, hints=hints)
+
+
+def classify(case: Any, pw_result: Optional[Dict[str, Any]], evidence: Optional[Dict[str, Any]] = None,
+             ctx: Any = None) -> Dict[str, Any]:
     """The verdict of a case that was run (pure). `pw_result` is one entry of `parse_playwright_report(...)["cases"]`;
-    `evidence` the parsed attachments of the attempt that counts (`extract_evidence`). Returns `{verdict, reason,
+    `evidence` the parsed attachments of the attempt that counts (`extract_evidence`); `ctx` a `failure_cause.RunContext`
+    (the UI map with what the live probe saw; without it the rules that need it stay silent). Returns `{verdict, reason,
     confidence (high|medium|low), blocked_kind, flaky, failed_step, failed_asserts, hints}`."""
     ev = evidence or {}
     if not pw_result or not (pw_result.get("attempts") or pw_result.get("status")):
@@ -377,6 +432,21 @@ def classify(case: Any, pw_result: Optional[Dict[str, Any]], evidence: Optional[
             if not goto_ok and (_ENV_ERRORS.search(msg) or _TIMEOUT_TEXT.search(msg)):
                 return _verdict("blocked", f"environment: the first page could not be loaded ({_first_line(msg, 160)})", "medium",
                                 blocked_kind="environment", failed_step=fstep)
+        if action == "wait_for" and cs is not None and getattr(cs, "url", None) and not (getattr(cs, "target", None)
+                                                                                     or getattr(cs, "locator", None)):
+            c = _fc().url_step_cause(case, i, ctx, steps_ev=ev.get("steps") or [], page=page, step_base=STEP_INDEX_BASE)
+            fstep["cause"] = c
+            return _verdict({"app": "fail_app_bug", "test": "fail_test_defect"}.get(c["by"], "fail_needs_review"),
+                            f"step {i} (wait for the URL): {c['why']}",
+                            c["confidence"], failed_step=fstep, hints=_hints(case, ev, "fail_app_bug"))
+        t = ctx.target_of(getattr(cs, "target", None), getattr(cs, "locator", None)) if ctx is not None and cs is not None else None
+        if found == 0 and action == "wait_for" and _fc().appears_on_action(t):
+            c = {"by": "unknown", "code": "runtime_element_absent", "confidence": "low",
+                 "why": f"{t.get('name') or t['id']} only appears after an action and never appeared: either the site did not "
+                        "show it or its locator is wrong (it was never seen on the live page)"}
+            fstep["cause"] = c
+            return _verdict("fail_needs_review", f"step {i} (wait_for) failed: {c['why']}", "low", failed_step=fstep,
+                            hints=_hints(case, ev, "fail_needs_review"))
         if found == 0:
             return _verdict("fail_test_defect", f"step {i} ({action}) failed: its locator matched 0 elements"
                             + (f" ({target})" if target else ""), "high", failed_step=fstep,
@@ -403,27 +473,28 @@ def classify(case: Any, pw_result: Optional[Dict[str, Any]], evidence: Optional[
             return _verdict("fail_test_defect", f"assertion {r.get('id')} ({r.get('kind')}): its locator is ambiguous "
                             "(strict mode violation)", "high", failed_asserts=rows, hints=_hints(case, ev, "fail_test_defect"))
         first = rows[0]
-        absent = all((r.get("found") == 0) for r in rows)
         hints = _hints(case, ev, "fail_app_bug")
-        if absent:
-            hints.insert(0, "target absent: the asserted element matched 0 elements")
         more = f" (+{len(rows) - 1} more)" if len(rows) > 1 else ""
         code = _int(page.get("first_goto_status"))
-        if code and code >= 400:
-            hints.insert(0, f"the first page answered HTTP {code}")
         why = (f"assertion {first.get('id')} ({first.get('kind')}) did not hold: expected {_short(first.get('expected'))}, "
                f"actual {_short(first.get('actual'))}{more}")
         if code and code >= 400:
-            why = f"the page answered HTTP {code}; {why}"
-        return _verdict("fail_app_bug", why, "medium" if absent and not (code and code >= 400) else "high", failed_asserts=rows, hints=hints)
+            return _verdict("fail_app_bug", f"the page answered HTTP {code}; {why}", "high", failed_asserts=rows,
+                            hints=[f"the first page answered HTTP {code}"] + hints)
+        return _assumed_data(case, rows, why, hints) or _from_causes(case, rows, ev, page, ctx, hints)
 
     # no marker: use the evidence, then the raw Playwright error
     bad_assert = _assert_rows(case, ev, None)
     if bad_assert:
-        first = bad_assert[0]
-        return _verdict("fail_app_bug", f"assertion {first.get('id')} ({first.get('kind')}) did not hold: expected "
-                        f"{_short(first.get('expected'))}, actual {_short(first.get('actual'))}", "medium",
-                        failed_asserts=bad_assert, hints=_hints(case, ev, "fail_app_bug"))
+        f0 = bad_assert[0]
+        blocked = _assumed_data(case, bad_assert, f"assertion {f0.get('id')} ({f0.get('kind')}) did not hold",
+                                _hints(case, ev, "blocked"))
+        if blocked:
+            return blocked
+        v = _from_causes(case, bad_assert, ev, page, ctx, _hints(case, ev, "fail_app_bug"))
+        if v["confidence"] == "high":  # no marker: the runner's own error is not fully understood
+            v["confidence"] = "medium"
+        return v
     bad_step = next((s for s in ev.get("steps") or [] if isinstance(s, dict) and s.get("ok") is False), None)
     raw = _first_line(text) or f"the test ended as {last_status or status}"
     if bad_step is not None:
@@ -638,8 +709,9 @@ def run_execute(run_dir: Path, *, base_url: Optional[str] = None, test_data: Opt
     allow_writes = bool(allow_writes or getattr(settings, "allow_writes", False))
 
     td = Path(test_data) if test_data else None
-    if td is None and (case_set.test_data or {}).get("source") and Path(str(case_set.test_data["source"])).is_file():
-        td = Path(str(case_set.test_data["source"]))
+    src = (case_set.test_data or {}).get("source")
+    if td is None and src:  # the path the design stage was given: relative to where it ran, or to the run folder
+        td = next((p for p in (Path(str(src)), run_dir / str(src)) if p.is_file()), None)
     if td is not None and not td.is_file():
         raise ExecuteError(f"Test data file not found: {td}")
     exec_data = ed.load_exec_data(td)
@@ -681,7 +753,9 @@ def _execute(run_dir: Path, case_set: Any, *, settings: Any, base: str, spec_hos
     setup_rel = "specs/auth.setup.ts" if profile and not reuse else None
     ctx = _spec_context(sg, base_url=base, hosts=spec_hosts, exec_data=exec_data, settings=settings, headed=headed,
                         storage_state=storage_rel, auth_setup_file=setup_rel)
-    _clean_previous(run_dir, runnable, results=not specs_only)
+    previous = _read_json(run_dir / "execution.json") if only else None  # --only keeps the other cases' last verdicts
+    # without --only every case gets a new row: evidence of cases that do not run now would describe an older run
+    _clean_previous(run_dir, runnable if only else [c.id for c in cases], results=not specs_only)
     state_file = run_dir / storage_rel if storage_rel else None
     if state_file is not None and not reuse and not specs_only and state_file.is_file():
         state_file.unlink()  # a failed login must not leave an old session that the next run would reuse
@@ -764,11 +838,18 @@ def _execute(run_dir: Path, case_set: Any, *, settings: Any, base: str, spec_hos
         else:
             login_info.update(status="failed", reason="the login setup did not run" if report is not None else "the runner gave no report")
 
+    inputs = run_inputs(run_dir, case_set)
+    run_ctx = _fc().RunContext.from_ui_map(_read_json(run_dir / "ui_map.json") or {})
     rows: List[Dict[str, Any]] = []
     for c in cases:
         row = _case_row(c, decisions[c.id], parsed["cases"].get(c.id), run_dir=run_dir, plan=plan, login=login_info,
-                        result=result, report=report, exec_data=exec_data, ed=ed)
-        rows.append(row)
+                        result=result, report=report, exec_data=exec_data, ed=ed, ctx=run_ctx)
+        row["case_hash"] = inputs["case_hashes"].get(c.id)
+        kept = _carried(row, previous, only)
+        if kept is not None:  # its spec was rewritten only for the selected cases: drop links to files that are gone
+            kept["spec"] = kept.get("spec") if kept.get("spec") and (run_dir / kept["spec"]).is_file() else None
+            kept["evidence"] = {k: v for k, v in (kept.get("evidence") or {}).items() if (run_dir / v).is_file()}
+        rows.append(kept or row)
 
     counts = {v: sum(1 for r in rows if r["verdict"] == v) for v in VERDICTS}
     execution = {
@@ -782,9 +863,9 @@ def _execute(run_dir: Path, case_set: Any, *, settings: Any, base: str, spec_hos
                      "test_data": {"source": str(test_data) if test_data else None, "data_names": sorted(exec_data.data),
                                    "secret_names": sorted(exec_data.secrets),
                                    "missing_secrets": sorted(exec_data.missing_secrets)}},
-        "runner": run_info, "login": login_info,
+        "runner": run_info, "login": login_info, "inputs": inputs,
         "summary": {"counts": counts, "total": len(rows), "flaky": [r["id"] for r in rows if r["flaky"]],
-                    "failing": [r["id"] for r in rows if r["verdict"] in ("fail_app_bug", "fail_test_defect")]},
+                    "failing": [r["id"] for r in rows if r["verdict"] in FAILING]},
         "missing_data": missing_data,
         "timings": {"started": t_start, "finished": _now(), "duration_s": round(time.monotonic() - started, 2)},
         "cases": rows,
@@ -822,8 +903,55 @@ def _login_reason(res: Dict[str, Any]) -> str:
     return _first_line(text, 200) or "the login setup failed"
 
 
+def _carried(row: Dict[str, Any], previous: Any, only: Sequence[str]) -> Optional[Dict[str, Any]]:
+    """With --only, a case that was not selected keeps its verdict of the previous run when the case did not change since
+    (same content hash): one rerun never erases the other results. The row says it was carried over."""
+    if not previous or row["id"] in set(only or ()) or row.get("reason") != "not selected (--only)":
+        return None
+    old = next((r for r in previous.get("cases") or [] if r.get("id") == row["id"]), None)
+    if not old or not old.get("case_hash") or old.get("case_hash") != row.get("case_hash"):
+        return None
+    if old.get("reason") == "not selected (--only)":
+        return None
+    if old.get("verdict") == "skipped":  # not run then either (not approved, not automatable): its reason still holds
+        return dict(old)
+    when = old.get("carried_from") or (previous.get("timings") or {}).get("finished")
+    return {**old, "carried_from": when, "reason": f"{old.get('reason')} (from the run of {when}, not run again)"
+            if not old.get("carried_from") else old.get("reason")}
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    except (OSError, ValueError):
+        return None
+
+
+def _file_sha(path: Path) -> Optional[str]:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()[:16] if path.is_file() else None
+    except OSError:
+        return None
+
+
+def run_inputs(run_dir: Path, case_set: Any) -> Dict[str, Any]:
+    """What an execution was made from: hashes of `cases.json` / `ui_map.json` and of every case's content (the design
+    stage's `content_hash`), and whether the UI map was checked on the live site. The report compares them with the files
+    it is rendered from, so a re-designed or re-explored run never shows old verdicts under new cases."""
+    from src.qa_gen.agentic.design_stage import content_hash
+
+    ui = _read_json(run_dir / "ui_map.json") or {}
+    probed = any((t.get("live") or {}) for t in ui.get("targets") or [] if isinstance(t, dict))
+    map_sha = _file_sha(run_dir / "ui_map.json")
+    designed = ((getattr(case_set, "stage", None) or {}).get("ui_map") or {})
+    return {"cases_json": _file_sha(run_dir / "cases.json"), "ui_map_json": map_sha, "ui_map_probed": probed,
+            "designed_with_probe": designed.get("probed"),
+            "ui_map_changed_since_design": bool(designed.get("sha") and map_sha and designed["sha"] != map_sha),
+            "case_hashes": {c.id: content_hash(case_set, c.id) for c in case_set.cases}}
+
+
 def _case_row(case: Any, decision: Dict[str, Any], pw: Optional[Dict[str, Any]], *, run_dir: Path, plan: Any, login: Dict[str, Any],
-              result: RunnerResult, report: Optional[Dict[str, Any]], exec_data: Any, ed: Any) -> Dict[str, Any]:
+              result: RunnerResult, report: Optional[Dict[str, Any]], exec_data: Any, ed: Any, ctx: Any = None) -> Dict[str, Any]:
     ev: Dict[str, Any] = {}
     if decision.get("state") == "runnable":
         if login.get("status") == "failed":
@@ -839,7 +967,7 @@ def _case_row(case: Any, decision: Dict[str, Any], pw: Optional[Dict[str, Any]],
         else:
             attempts = pw.get("attempts") or []
             ev = extract_evidence(attempts[-1], run_dir) if attempts else {}
-            v = classify(case, pw, ev)
+            v = classify(case, pw, ev, ctx)
     else:
         v = decision
     paths = _write_evidence(run_dir, case.id, ev) if ev else {}

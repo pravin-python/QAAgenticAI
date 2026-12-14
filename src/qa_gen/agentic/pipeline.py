@@ -58,10 +58,13 @@ def run_task_pipeline(project_id: str, url: str, task: str, expected: str = "", 
                       judge_provider: Optional[str] = None, judge_model: Optional[str] = None, use_judge: bool = True,
                       theme: Optional[str] = None,
                       report: Optional[Callable[[str, Dict[str, Any]], None]] = None,
-                      execute: bool = False, auth: Optional[str] = None, allow_hosts: Sequence[str] = ()) -> Dict[str, Any]:
+                      execute: bool = False, auth: Optional[str] = None, allow_hosts: Sequence[str] = (),
+                      probe: bool = True) -> Dict[str, Any]:
     """Run stages 1-4 one after another (and stage 5 when `execute`, against `url`, with the login profile `auth` and the
-    extra hosts `allow_hosts`). `report(stage, result)` is called after each stage (stage = context, explore, design,
-    execute). Returns the results and the run folder. A stage that failed (no answer) or left nothing to build on (no
+    extra hosts `allow_hosts`). Between explore and design the live probe (read-only: it loads the pages, never clicks a
+    submit) checks the UI map on the site, also without `execute`: the designer needs what it finds (hidden elements, live
+    validation rules, script-made messages); `probe=False` skips it and the map records that it is unchecked.
+    `report(stage, result)` is called after each stage (stage = context, explore, probe, design, execute). Returns the results and the run folder. A stage that failed (no answer) or left nothing to build on (no
     requirements, no UI targets) stops the chain: the result then holds `stopped_after` (the stage) and `stop_reason`,
     and the later stages are not run (they would spend model time on an empty input).
 
@@ -108,13 +111,13 @@ def run_task_pipeline(project_id: str, url: str, task: str, expected: str = "", 
         if why:
             return _result(done, d, tally, stopped_after="explore", stop_reason=why)
 
-        if execute:  # one read-only visit of the live pages: which targets are hidden on load, and what opens them
-            from src.qa_gen.agentic.live_probe import run_probe
+        if probe:  # one read-only visit of the live pages: which targets are hidden on load, and what opens them
+            from src.qa_gen.agentic.live_probe import record_probe_failure, run_probe
 
             try:
                 done["probe"] = run_probe(d, url, tuple(allow_hosts or ()))
-            except Exception as exc:  # the probe only helps the designer; a failure never stops the run
-                done["probe"] = {"ok": False, "error": str(exc)[:300]}
+            except Exception as exc:  # the probe only helps the designer; a failure never stops the run, but is recorded
+                done["probe"] = record_probe_failure(d, f"{type(exc).__name__}: {exc}"[:300])
             if report:
                 report("probe", done["probe"])
 
@@ -133,13 +136,21 @@ def run_task_pipeline(project_id: str, url: str, task: str, expected: str = "", 
             from src.qa_gen.agentic.execute_stage import run_execute
 
             with stage_logger("execute", 4, n_stages, tally=tally):
-                step("execute", run_execute(d, base_url=url, test_data=test_data, auth=auth,
+                step("execute", run_execute(d, base_url=_origin(url), test_data=test_data, auth=auth,
                                             allow_hosts=tuple(allow_hosts or ()), project=project_id))
 
         tally.print_totals()
         return _result(done, d, tally)
     finally:
         tally.uninstall()
+
+
+def _origin(url: str) -> str:
+    """The site of the task URL: the cases' `goto` paths are relative to it (as with a standalone `testgen-execute`)."""
+    from urllib.parse import urlsplit
+
+    u = urlsplit(url)
+    return f"{u.scheme}://{u.netloc}" if u.scheme and u.netloc else url
 
 
 def _result(done: Dict[str, Any], d: Path, tally: "Any",

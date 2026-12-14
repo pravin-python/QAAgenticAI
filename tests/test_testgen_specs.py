@@ -302,6 +302,10 @@ def test_every_kind_is_rendered_web_first() -> None:
     assert 'expect(el).toHaveAccessibleName("Search")' in one(A("accessible_name", expected="Search"))
     assert "expect(el).toHaveAccessibleName(/\\S/)" in one(A("accessible_name"))  # no expected: has a non-empty name
     assert "expect(el).not.toHaveAccessibleName(/\\S/)" in one(A("accessible_name", negate=True))
+    # a failed name / role / focus check records what the browser met, so a report never says "actual (nothing)"
+    assert "el.first().ariaSnapshot(" in one(A("accessible_name", expected="Search"))
+    assert "el.first().ariaSnapshot(" in one(A("role", expected="button"))
+    assert "document.activeElement" in one(A("focused"))
     t = one(A("response_status", None, expected=200))
     assert "expect.poll(() => tg.status(), { timeout: tg.expectTimeout }).toBe(200)" in t
     assert ".not.toBe(404)" in one(A("response_status", None, expected="404", negate=True))

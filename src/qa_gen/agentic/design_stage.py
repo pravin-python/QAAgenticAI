@@ -411,6 +411,20 @@ def summarize(cs: CaseSet, judged: Optional[Dict[str, Any]] = None) -> Dict[str,
 # ----------------------------------------------------------------------------------------------------------------------
 # runners
 # ----------------------------------------------------------------------------------------------------------------------
+def map_state(run_dir: Path, m: UiMap) -> Dict[str, Any]:
+    """Which `ui_map.json` the cases were designed from: its hash, and whether the live probe checked it (and how). Later
+    stages compare it with the map on disk: a re-explore renumbers the targets, a re-probe changes what is known live."""
+    p = Path(run_dir) / "ui_map.json"
+    try:
+        sha = hashlib.sha256(p.read_bytes()).hexdigest()[:16] if p.is_file() else None
+    except OSError:
+        sha = None
+    live = (m.validation or {}).get("live") or {}
+    probed = any(t.live for t in m.targets)
+    return {"sha": sha, "probed": probed, "probe_ok": live.get("ok", probed) if live or probed else None,
+            "probe_error": live.get("error")}
+
+
 def _setup(run_path: Path, repo_dir: Optional[Path]) -> Tuple[Path, ContextBrief, UiMap, RepoAtCommit, List[str]]:
     from src.config import get_settings
     from src.qa_gen.agentic.themes import candidate_themes
@@ -680,6 +694,7 @@ def run_design(run_path: Path, test_data_path: Optional[Path] = None, provider_n
         "tool_budget": designer_budget(), "revision_extra_calls": revision_allowance(), "max_revision_rounds": max_rounds(),
         "time_limit_seconds": run_seconds(), "judge_same_model_as_designer": (jprov, jmodel) == (prov, model),
         "designer_model": [prov, model], "judge_model": f"{jprov}: {jmodel}" if use_judge else None,
+        "ui_map": map_state(run_dir, m),
     }
     ledger = start_ledger()
     stage["ledger_seeded_citations"] = seed_ledger(ledger, brief, m)
@@ -707,7 +722,13 @@ def run_design(run_path: Path, test_data_path: Optional[Path] = None, provider_n
         evaluated.append((rnd, cs, None))  # the gated set is kept even if the judge call never returns
         judged = await judge_round(cs) if use_judge else None
         evaluated[-1] = (rnd, cs, judged)
+        from src.qa_gen.agentic.judge_claims import overruled_count
+
+        by_case: Dict[str, List[str]] = {}
+        for p in cs.validation["problems"]:  # what each round's gates found, per case (a count alone hid round 2's)
+            by_case.setdefault(p.get("case") or "(set)", []).append(f"{p.get('code')} {p.get('item')}")
         judged_rounds.append({"round": rnd, "gate_problems": len(cs.validation["problems"]),
+                              "gate_problems_by_case": by_case, "judge_claims_overruled": overruled_count(judged),
                               "auto_fixed": cs.validation.get("auto_fixed") or {},
                               "requirements_not_covered": cs.validation["requirements_not_covered"],
                               "obligations_not_covered": (cs.validation.get("obligations") or {}).get("not_covered_must", []),
@@ -799,8 +820,15 @@ def run_judge(run_path: Path, test_data_path: Optional[Path] = None, judge_provi
     from src.retrieval.evidence import clear_ledger, start_ledger
 
     judge_provider, judge_model = stage_provider("judge", judge_provider), stage_model("judge", judge_model)
-    run_dir, brief, m, repo, _ = _setup(run_path, repo_dir)
+    run_dir, brief, m, repo, themes = _setup(run_path, repo_dir)
     old = load_cases(run_dir)
+    now_map = map_state(run_dir, m)
+    was = (old.stage or {}).get("ui_map") or {}
+    map_changed = bool(was.get("sha") and now_map["sha"] and was["sha"] != now_map["sha"])
+    # a case designed against an older map names targets by id; explore renumbers them, so an id may now be another element
+    retargeted = sorted({c.id for c in old.cases for x in [*c.steps, *c.assertions]
+                         if map_changed and x.target and x.locator and (t := next((t for t in m.targets if t.id == x.target), None))
+                         and t.locator and x.locator not in (t.locator, *t.alternatives)})
     test_data = load_test_data(test_data_path) if test_data_path else old.test_data
     jp, jm = judge_model_choice(judge_provider, judge_model)
     ledger = start_ledger()
@@ -829,10 +857,18 @@ def run_judge(run_path: Path, test_data_path: Optional[Path] = None, judge_provi
                  "done_by": f"re-judge of cases.json: code gates; " + (f"AI judge `testgen_judge` ({jprov}: {jmodel})"
                                                                          if use_judge else "no AI judge"),
                  "judge_model": f"{jprov}: {jmodel}" if use_judge else None,
-                 "judge_same_model_as_designer": bool(use_judge) and (jprov, jmodel) == tuple(designer)}
+                 "judge_same_model_as_designer": bool(use_judge) and (jprov, jmodel) == tuple(designer),
+                 "ui_map": now_map}
+        if map_changed:
+            stage["ui_map_changed_since_design"] = {"designed_from": was.get("sha"), "now": now_map["sha"],
+                                                    "cases_retargeted": retargeted}
         cs = set_from_output(out, brief, m, stage, test_data)
         cs.facts, cs.obligations = list(old.facts or []), list(old.obligations or [])
         cs.obligations_dropped = list(old.obligations_dropped or [])
+        if map_changed:  # what the code and the live page say may differ now (live rules, new message targets): harvest again
+            ev = prepare_evidence(brief, m, repo, ledger, themes, test_data)
+            if ev["facts"]:
+                cs.facts = [f.model_dump(mode="json") for f in ev["facts"]]
         cache, last = ({}, {"judged": None, "set_key": None}) if fresh or not use_judge else previous_judgement(old, stage["judge_model"])
         validate_cases(cs, brief, m, repo, ledger, test_data, facts=cs.facts, obligations=cs.obligations, autofix=True,
                        judge=carried_set_answers(cs, last["judged"]))

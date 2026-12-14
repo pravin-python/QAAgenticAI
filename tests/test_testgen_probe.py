@@ -122,3 +122,19 @@ def test_dead_page_without_a_live_target_page_is_flagged_not_opened(tmp_path):
     assert lp.remap_dead_pages(tmp_path, ["/a/b/"]) is None
     m = load_map(tmp_path)
     assert "404" in m.pages[0].note and "404" in m.targets[0].note
+
+
+def test_a_failed_probe_is_recorded_and_a_target_it_could_not_check_loses_its_old_live_evidence(tmp_path):
+    run = _run(tmp_path)
+    ok = lambda cfg, out: Path(out).write_text(json.dumps({"pages": {"/": {"status": 200}}, "targets": {"T1": {"count": 1, "visible": True}}}))
+    live_probe.run_probe(run, "https://shop.test", ["shop.test"], runner=ok)
+    m = UiMap.model_validate(json.loads((run / "ui_map.json").read_text()))
+    assert m.targets[0].live["count"] == 1 and m.validation["live"]["ok"] is True
+    # the next probe cannot check T1 (its locator errors): the old count must not pass for evidence any more
+    bad = lambda cfg, out: Path(out).write_text(json.dumps({"pages": {"/": {"status": 200}}, "targets": {"T1": {"error": "boom"}}}))
+    live_probe.run_probe(run, "https://shop.test", ["shop.test"], runner=bad)
+    m = UiMap.model_validate(json.loads((run / "ui_map.json").read_text()))
+    assert m.targets[0].live == {"probe_error": "boom"}
+    res = live_probe.record_probe_failure(run, "node missing")
+    m = UiMap.model_validate(json.loads((run / "ui_map.json").read_text()))
+    assert res == {"ok": False, "error": "node missing"} and m.validation["live"] == {"ok": False, "error": "node missing"}

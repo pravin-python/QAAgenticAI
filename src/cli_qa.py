@@ -496,7 +496,14 @@ def cmd_testgen_judge(
     if not (d / "cases.json").exists():
         console.print(f"[red]No cases.json in {d}. Run testgen-design first.[/red]")
         raise typer.Exit(2)
-    _print_cases(run_judge(d, test_data, judge_provider, judge_model, use_judge=not no_judge, fresh=fresh), "Judge stage (re-run)")
+    res = run_judge(d, test_data, judge_provider, judge_model, use_judge=not no_judge, fresh=fresh)
+    _print_cases(res, "Judge stage (re-run)")
+    moved = (res["cases"].stage or {}).get("ui_map_changed_since_design")
+    if moved:
+        console.print("[yellow]ui_map.json changed since these cases were designed: the expected-result facts were harvested "
+                      "again" + (f"; cases {', '.join(moved['cases_retargeted'])} name targets whose locator changed (a re-explore "
+                                 "renumbers targets): run testgen-design again" if moved.get("cases_retargeted") else "")
+                      + ".[/yellow]")
 
 
 @app.command("testgen-export")
@@ -606,7 +613,7 @@ def cmd_testgen_execute(
     fresh_login: bool = typer.Option(False, "--fresh-login", help="Log in again even when a recent saved session exists"),
     project: str = typer.Option("", "--project", "-p", help="Project slug for testgen.yaml settings (default: the one in cases.json)"),
 ) -> None:
-    """Test generation, stages 5-6: write the specs, run them with the pinned Playwright runner and give every case a verdict (pass, fail_app_bug, fail_test_defect, blocked, skipped) -> execution.json (for the next agent) and report.md (for people). Failing tests do not make the command fail; usage errors do."""
+    """Test generation, stages 5-6: write the specs, run them with the pinned Playwright runner and give every case a verdict (pass, fail_app_bug, fail_test_defect, fail_needs_review, blocked, skipped) -> execution.json (for the next agent) and report.md (for people). Failing tests do not make the command fail; usage errors do."""
     from src.qa_gen.agentic.execute_stage import run_execute
 
     d = _run_dir_arg(run)
@@ -628,9 +635,16 @@ def cmd_testgen_report(
     if not (d / "execution.json").exists():
         console.print(f"[red]No execution.json in {d}. Run testgen-execute first.[/red]")
         raise typer.Exit(2)
+    from src.qa_gen.agentic.report import stale_cases
+
     execution = json.loads((d / "execution.json").read_text(encoding="utf-8"))
-    (d / "report.md").write_text(render_report(load_cases(d), execution), encoding="utf-8")
+    cs = load_cases(d)
+    (d / "report.md").write_text(render_report(cs, execution), encoding="utf-8")
     console.print(f"Wrote {d / 'report.md'}")
+    stale = stale_cases(cs, execution)
+    if stale:
+        console.print(f"[yellow]{len(stale)} case(s) changed in cases.json after execution.json was written "
+                      f"({', '.join(sorted(stale))}): the report marks them stale. Run testgen-execute again.[/yellow]")
 
 
 def _ask_lines(label: str, optional: bool = False) -> str:
@@ -669,10 +683,11 @@ def cmd_testgen(
     execute: bool = typer.Option(True, "--execute/--no-execute", help="Run the approved cases on the site after design (stage 5: specs, browser, verdicts, execution.json, report.md). Default: yes. Pass --no-execute to stop after cases.json."),
     allow_host: Optional[list[str]] = typer.Option(None, "--allow-host", help="A host other than localhost the run may use (repeatable; production hosts are refused unless listed)"),
     auth: str = typer.Option("", "--auth", help="Name of a login profile in the test-data file"),
+    probe: bool = typer.Option(True, "--probe/--no-probe", help="Check the UI map on the live site before design (read-only page visits; also with --no-execute). Default: yes."),
 ) -> None:
     """Test generation from a task, all 6 stages in one go: asks for the URL, the task and the expected behaviour, then
     Context -> Explorer -> Designer + Judge -> Executor + Specs -> cases.md, execution.json and report.md.
-    Pass --no-execute to stop after stage 4 (cases.json only, site not opened)."""
+    Pass --no-execute to stop after stage 4 (cases.json only; the site is only read by the live probe, --no-probe skips it)."""
     from src.qa_gen.agentic.pipeline import check_url, run_task_pipeline, stage_stop_reason
     from src.qa_gen.agentic.themes import project_for_url
 
@@ -715,7 +730,8 @@ def cmd_testgen(
     def report(stage: str, res: dict) -> None:
         stages[stage](res)
 
-    extra = {"execute": True, "auth": auth or None, "allow_hosts": tuple(allow_host or ())} if execute else {}
+    extra = {"execute": True, "auth": auth or None} if execute else {}
+    extra.update(allow_hosts=tuple(allow_host or ()), probe=probe)
     res = _exec_call(run_task_pipeline, project, url, task, expected or "", run_id=run_id or None, out_base=out,
                      test_data=test_data, provider_name=provider, model_name=model, judge_provider=judge_provider,
                      judge_model=judge_model, use_judge=not no_judge, theme=theme or None, report=report, _broad=False, **extra)

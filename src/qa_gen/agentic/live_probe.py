@@ -171,9 +171,9 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
             if r.returncode != 0:
                 lines = [x for x in (r.stderr or r.stdout or "probe failed").strip().splitlines() if x.strip()]
                 err = next((x for x in lines if re.search(r"Error|Cannot|ENOENT", x)), lines[-1])
-                return {"ok": False, "error": err.strip()[:300]}
+                return record_probe_failure(run_dir, err.strip()[:300])
     except (subprocess.TimeoutExpired, OSError) as exc:
-        return {"ok": False, "error": f"probe did not finish: {exc}"[:300]}
+        return record_probe_failure(run_dir, f"probe did not finish: {exc}"[:300])
     finally:
         cfg_path.unlink(missing_ok=True)
     res = json.loads(out_path.read_text(encoding="utf-8"))
@@ -188,10 +188,16 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
     for t in m.targets:
         rec = (res.get("targets") or {}).get(t.id)
         if not rec or rec.get("error"):
+            # what an earlier probe saw is not evidence any more (the locator may have changed): say it is unverified
+            if not getattr(t, "runtime", False):
+                t.live = {"probe_error": str(rec.get("error"))[:200]} if rec and rec.get("error") else {}
             continue
         t.note = re.sub(r"\s*LIVE PROBE:.*$", "", t.note or "") or None  # a note from an earlier probe is stale
         t.live = {k: rec[k] for k in ("count", "visible", "hidden_by", "reveal", "reveal_candidates", "disabled", "matches_nothing") if rec.get(k) not in (None, [], "")}
         t.live["visible"] = bool(rec.get("visible"))
+        rules = live_rules(rec.get("attrs"))
+        if rules:  # the validation the live element carries (its template may compute it): kept for the facts
+            t.live["validation_rules"] = rules
         if rec.get("working_locator"):  # the map's locator found nothing live, an alternative did: use it
             old = t.locator
             t.alternatives = [old, *[a for a in t.alternatives if a not in (rec["working_locator"], old)]]
@@ -230,7 +236,7 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
                     f"LIVE PROBE: none of {rid}'s elements is on the live page (as loaded, openers and alternatives "
                     "tried): the feature may be off in this store (an admin setting, a theme or a module). Do not write "
                     "cases that need it until that is confirmed.")
-    m.validation = {**(m.validation or {}), "live": {"requirements_absent_live": absent}}
+    m.validation = {**(m.validation or {}), "live": {"ok": True, "base": base, "requirements_absent_live": absent}}
     write_map(m, run_dir)
     if live_msgs:
         m.validation["live"]["runtime_messages_added"] = live_msgs
@@ -240,7 +246,45 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
             "pages": res.get("pages")}
 
 
+def record_probe_failure(run_dir: Path, error: str) -> Dict[str, Any]:
+    """A probe that could not run leaves the map's earlier live evidence stale: the map says so (`validation.live`), so the
+    design and execute stages can tell a checked map from an unchecked one."""
+    from src.qa_gen.agentic.design_stage import load_map
+    from src.qa_gen.agentic.explore_stage import write_map
+
+    try:
+        m = load_map(run_dir)
+        m.validation = {**(m.validation or {}), "live": {"ok": False, "error": error}}
+        write_map(m, run_dir)
+    except Exception:  # the map may be missing: the error is still returned
+        pass
+    return {"ok": False, "error": error}
+
+
 _LIVE_VALIDATED = re.compile(r"\brequired(?:-entry)?\b|\bvalidate-[\w-]+")
+# one `rule: value` of a data-validate object; the value may be a quoted selector (`equalTo:'#password'`), a number, a
+# word or a nested list (`'validate-length':[1, 30]`)
+_DATA_VALIDATE_RULE = re.compile(r"""['"]?([A-Za-z][\w-]*)['"]?\s*:\s*('[^']*'|"[^"]*"|\[[^\]]*\]|[\w.#-]+)""")
+
+
+def live_rules(attrs: Any) -> List[str]:
+    """The validation rule names a live element carries, from what the probe read on it: the `required` /
+    aria-required flag, `required-entry` and `validate-*` classes, and the keys of a `data-validate` object
+    (`{required:true, 'validate-email':true}`). Rule names are the validator's own (`required-entry` stays itself: it is
+    a rule of its own in the rule table). [] when nothing says the element is validated."""
+    if not isinstance(attrs, dict):
+        return []
+    out: List[str] = []
+    if attrs.get("required"):
+        out.append("required")
+    for c in str(attrs.get("cls") or "").split():
+        if c == "required-entry" or c.startswith("validate-"):
+            out.append(c)
+    dv = str(attrs.get("validate") or "")
+    for m in _DATA_VALIDATE_RULE.finditer(dv.strip().strip("{}")):
+        if m.group(2).strip().strip("'\"").lower() not in ("false", "0", ""):
+            out.append(m.group(1))
+    return list(dict.fromkeys(out))
 
 
 def add_live_messages(m: Any, run_dir: Path, res: Dict[str, Any]) -> List[Dict[str, Any]]:

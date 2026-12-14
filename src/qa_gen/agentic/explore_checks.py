@@ -1361,6 +1361,12 @@ def _branch_citations(t: UiTarget, rec: Dict[str, Any], repo: Optional[RepoAtCom
     return out
 
 
+def _cites_element(c: str, rec: Dict[str, Any]) -> bool:
+    """The citation `c` covers the line of the pack element `rec`."""
+    fl = _cite_file_line(c)
+    return bool(fl) and fl[0] == rec.get("file") and fl[1] <= int(rec.get("line") or 0) <= fl[2]
+
+
 def _set_element(t: UiTarget, rec: Dict[str, Any], keep_old_locator: bool = True, repo: Optional[RepoAtCommit] = None,
                  keep_files: Optional[set] = None) -> None:
     """Point a target at a pack element: eid, locator, its citation first, conditions, constraints. Other template
@@ -1868,6 +1874,7 @@ def autofix_map(m: UiMap, brief: ContextBrief, pack: Optional[Dict[str, Any]], r
         # 1b. fill locator / citation / constraints from the element
         if t.eid in els:
             rec = els[t.eid]
+            first = rec
             # the model's locator names another real element than its eid: an eid copied off by a line or two is the
             # usual slip, the locator (role + name, id) is what it meant (seen live: 'Back link' -> the submit button,
             # 'Submit Review button' -> a rating radio, both from the eid while the locator was right)
@@ -1917,6 +1924,10 @@ def autofix_map(m: UiMap, brief: ContextBrief, pack: Optional[Dict[str, Any]], r
                                     "note": f"<{rec.get('tag')}> {(rec.get('name') or rec.get('id') or rec.get('text') or '')[:40]}"
                                             + (f"; {n_alt} elements fit the name" if n_alt else "")})
             before = (t.locator, list(t.code))
+            if rec is not first:  # moved off an element: its citation is not another branch of the new one (a scoped
+                # locator cannot be checked on one cited line, so it kept the old element's line: seen live, 'First Name'
+                # kept the email input's line and got the email rule's facts)
+                t.code = [c for c in t.code if not _cites_element(c, first) or _cites_element(c, rec)]
             _set_element(t, rec, repo=repo)
             if (t.locator, t.code) != before:
                 changes.append({"target": t.id, "fix": "filled_from_element", "from": before[0], "to": t.locator})

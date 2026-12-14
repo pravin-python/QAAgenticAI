@@ -43,8 +43,10 @@ def test_pipeline_runs_the_stages_in_order_in_one_run_folder(tmp_path, monkeypat
     import src.qa_gen.agentic.context_stage as cs
     import src.qa_gen.agentic.design_stage as ds
     import src.qa_gen.agentic.explore_stage as es
+    import src.qa_gen.agentic.live_probe as lp
 
     calls = []
+    monkeypatch.setattr(lp, "run_probe", lambda d, url, hosts: calls.append(("probe", str(d), url)) or {"ok": True})
 
     def ctx(project, task, url, run_id, out, prov, model, theme):
         calls.append(("context", project, task, url))
@@ -57,9 +59,9 @@ def test_pipeline_runs_the_stages_in_order_in_one_run_folder(tmp_path, monkeypat
     seen = []
     res = pl.run_task_pipeline("car", "mycarspares.co.uk", "Check search", "Shows results", use_judge=False,
                                report=lambda stage, r: seen.append(stage))
-    assert [c[0] for c in calls] == ["context", "explore", "design"] and seen == ["context", "explore", "design"]
+    assert [c[0] for c in calls] == ["context", "explore", "probe", "design"] and seen == ["context", "explore", "probe", "design"]
     assert calls[0][3] == "https://mycarspares.co.uk" and pl.EXPECTED_HEADER in calls[0][2]
-    assert calls[1][1] == calls[2][1] == str(tmp_path) and calls[2][2] is False
+    assert calls[1][1] == calls[2][1] == calls[3][1] == str(tmp_path) and calls[3][2] is False
     assert res["run_dir"] == str(tmp_path)
 
 
