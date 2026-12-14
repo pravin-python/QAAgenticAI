@@ -119,6 +119,12 @@ def run_budget(max_calls: int) -> Any:
     return RunBudget(max_calls)
 
 
+def _loads(text: str) -> Any:
+    """json.loads that accepts a raw newline or tab inside a string. A model often writes one in a long text value
+    (seen live: "Invalid control character at: line 17"), which strict JSON refuses; the value keeps the character."""
+    return json.loads(text, strict=False)
+
+
 def extract_json(text: str) -> Dict[str, Any]:
     """The JSON object in a model reply: a ```json fence, else the outermost {...}. Raises ValueError."""
     t = (text or "").strip()
@@ -131,7 +137,7 @@ def extract_json(text: str) -> Dict[str, Any]:
             raise ValueError("no JSON object in the reply")
         t = t[start:end + 1]
     try:
-        data = json.loads(t)
+        data = _loads(t)
     except json.JSONDecodeError as first:
         fixed = repair_json(t)  # a long reply often has one missing comma or an unescaped quote: fix that, not the whole answer
         if fixed is None:
@@ -168,7 +174,7 @@ def repair_json(text: str, max_fixes: int = 60) -> Any:
     t = _expand_repeats(text)
     for _ in range(max_fixes):
         try:
-            return json.loads(t)
+            return _loads(t)
         except json.JSONDecodeError as e:
             pos, msg = e.pos, e.msg
             if msg.startswith("Expecting ',' delimiter"):
@@ -215,7 +221,7 @@ def repair_json(text: str, max_fixes: int = 60) -> Any:
         return None
     head = re.sub(r",\s*$", "", t[:end] if in_str else t.rstrip())
     try:
-        return json.loads(head + "".join(reversed(stack)))
+        return _loads(head + "".join(reversed(stack)))
     except json.JSONDecodeError:
         return None
 
