@@ -68,11 +68,13 @@ class CallRecord:
     elapsed_ms: int = 0
     file: Optional[str] = None  # relative path of the saved call record
     network: Optional[str] = None  # the page's requests right after an action (`browser_network_requests` output), taken by code
+    states: Optional[Dict[str, Any]] = None  # `{assertion id: {shown, why}}` read by code right after an action (visible / hidden checks)
 
     def to_json(self, snapshot_chars: int = 200_000) -> Dict[str, Any]:
         return {"n": self.n, "tool": self.tool, "args": self.args, "ok": self.ok, "url": self.url, "title": self.title,
                 "error": self.error, "elapsed_ms": self.elapsed_ms, "text": self.text[:20_000],
-                "snapshot": (self.snapshot or "")[:snapshot_chars] or None, "network": (self.network or "")[:20_000] or None}
+                "snapshot": (self.snapshot or "")[:snapshot_chars] or None, "network": (self.network or "")[:20_000] or None,
+                **({"states": self.states} if self.states else {})}
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -166,9 +168,71 @@ def expected_text(a: Any) -> Optional[str]:
     return norm(v) or None
 
 
+_LIST_DASH = re.compile(r"(?:^|(?<=\s))-\s+")
+
+
+def flat(text: Any) -> str:
+    """`norm` without the snapshot's list dashes: an agent that copies a nested snapshot excerpt onto one line leaves them out
+    (`button [ref=e60]: img "Menu"` for the lines `- button [ref=e60]:` / `  - img "Menu"`). Same words, same order."""
+    return _LIST_DASH.sub("", norm(text)).strip()
+
+
 def quote_in(snapshot: Optional[str], quote: Any) -> bool:
     q = norm(quote)
-    return len(q) >= MIN_QUOTE and q.lower() in page_text(snapshot).lower()
+    if len(q) < MIN_QUOTE:
+        return False
+    if q.lower() in page_text(snapshot).lower():
+        return True
+    return flat(q).lower() in flat(snapshot or "").lower()
+
+
+_NAMED_NODE = re.compile(r'^[\w-]+ "[^"]+"')
+_INLINE_TEXT = re.compile(r'\]:\s*\S|^[\w-]+:\s*\S')
+
+
+def named_in_snapshot(snapshot: Optional[str], ref: Any) -> Optional[bool]:
+    """Does the element `[ref=eNN]` have an accessible name in this snapshot? Its own line carries one (`button "Menu"`), or a part
+    of it that is not hidden from assistive technology does (an `img "Menu"` or a text inside the button). None when the ref is not in
+    the snapshot, so nothing is decided."""
+    r = str(ref or "").strip()
+    if not r or not snapshot:
+        return None
+    lines = str(snapshot).splitlines()
+    tag = f"[ref={r}]"
+    start = next((i for i, ln in enumerate(lines) if tag in ln), None)
+    if start is None:
+        return None
+
+    def indent(ln: str) -> int:
+        return len(ln) - len(ln.lstrip(" "))
+
+    def body(ln: str) -> str:
+        return re.sub(r"^\s*-\s*", "", ln).strip()
+
+    if _NAMED_NODE.search(body(lines[start])):
+        return True
+    base = indent(lines[start])
+    hidden_at: Optional[int] = None
+    for ln in lines[start:]:
+        if ln is not lines[start] and indent(ln) <= base:
+            break
+        ind = indent(ln)
+        if hidden_at is not None and ind > hidden_at:
+            continue
+        hidden_at = None
+        if "[aria-hidden" in ln:
+            hidden_at = ind
+            continue
+        b = body(ln)
+        if ln is lines[start]:
+            if _INLINE_TEXT.search(ln.split(tag, 1)[1] if tag in ln else ""):
+                return True
+            continue
+        if b.startswith("/url") or b.startswith("/"):
+            continue
+        if _NAMED_NODE.search(b) or b.startswith("text:") or _INLINE_TEXT.search(b):
+            return True
+    return False
 
 
 def bare_name(name: Any) -> str:
@@ -253,6 +317,28 @@ def evaluate_check(assertion: Any, claim: Dict[str, Any], calls: Sequence[CallRe
             return _decide(row, said, held, "code", call, "the network output")
         row.update(status="unverified", basis="none", error="the cited call shows no response status")
         return row
+    state = claim.get("state")
+    if kind in ("visible", "hidden") and isinstance(state, dict) and isinstance(state.get("shown"), bool):
+        # code read the element on the live page (display, opacity, position in the window): the snapshot cannot show that
+        want_shown = (kind == "visible") != negate
+        held = state["shown"] == want_shown
+        seen = ("shown" if state["shown"] else "not shown") + (f" ({state['why']})" if state.get("why") else "")
+        row["actual"] = seen
+        if (said == "verified") != held:
+            row.update(status="unverified", ok=None, basis="none", code_says="verified" if held else "mismatch",
+                       error=f"the executor said {said}, but code read the element on the page and it is {seen}")
+            return row
+        row.update(status=said, ok=held, basis="dom")
+        if not held:
+            row["error"] = f"the element is {seen}, the check expects it {'shown' if want_shown else 'not shown'}"
+        return row
+    if kind == "accessible_name" and expected is None and snap:
+        # "has a name" / "has none": code reads the element's block in the snapshot (the executor points at it with `ref`)
+        named = named_in_snapshot(snap, claim.get("ref"))
+        if named is not None:
+            held = (not named) if negate else named
+            row["actual"] = "has an accessible name" if named else "has no accessible name"
+            return _decide(row, said, held, "code", call, "the page snapshot")
     # everything else: the claim must quote the page, verbatim, from the call it cites
     quote = claim.get("quote")
     if not snap:
@@ -390,6 +476,14 @@ def classify(case: Any, steps: Sequence[Dict[str, Any]], checks: Sequence[Dict[s
         return _verdict("blocked", f"the executor stopped before it finished ({stop_reason or 'no final report'}): "
                                    "some steps or checks have no result", "medium", blocked_kind="executor",
                         failed_step=(missing_steps[0] if missing_steps else None))
+    # a `wait_for` only lets the page settle. It can time out for a reason that is not the site's (an off-screen panel counts as
+    # visible text, an image alt is not text), while every check was read from the page and held: the checks decide
+    soft = [s for s in steps if s.get("action") == "wait_for" and s.get("status") in ("failed", "not_found")]
+    soft_note: List[str] = []
+    if soft and checks and all(c.get("status") == "verified" and c.get("ok") is not False for c in checks):
+        soft_note = [f"step {s['i']} (wait_for) timed out; it only waits, and every check held on the page"
+                     for s in soft]
+        steps = [s for s in steps if s not in soft]
     blocked_steps = [s for s in steps if s.get("status") == "blocked"]
     if blocked_steps:
         s = blocked_steps[0]
@@ -414,9 +508,10 @@ def classify(case: Any, steps: Sequence[Dict[str, Any]], checks: Sequence[Dict[s
     answered = answered_status(calls)
     if mismatches:
         sure = [c for c in mismatches if c.get("basis") == "code"]
+        read = [c for c in mismatches if c.get("basis") == "dom"]  # code read the element's real state: a bug, not yet "sure"
         rows = [_failed_row(c) for c in mismatches]
         first = mismatches[0]
-        if sure or answered:
+        if sure or answered or read:
             what = (f"expected {first.get('expected')!r}" if first.get("expected") is not None
                     else f"the {first.get('kind') or 'check'} check did not hold")
             why = f"{first['id']}: {first.get('error') or what + ', the evidence shows something else'}"
@@ -441,7 +536,7 @@ def classify(case: Any, steps: Sequence[Dict[str, Any]], checks: Sequence[Dict[s
                         "medium", failed_asserts=[_failed_row(x) for x in unseen])
     if not checks:
         return _verdict("fail_needs_review", "the case has no checks to decide on", "medium")
-    notes = []
+    notes = list(soft_note)
     if env_calls:
         notes.append(f"{len(env_calls)} call(s) hit a network error")
     return _verdict("pass", "every step was done and every check is backed by evidence", "high", hints=notes)

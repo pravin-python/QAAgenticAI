@@ -893,3 +893,85 @@ def test_wall_clock_ceiling_cancels_a_stage_that_keeps_waiting(monkeypatch):
     with pytest.raises(asyncio.TimeoutError, match="hard time limit"):
         asyncio.run(rs.wait_bounded(stuck2(), d))
     assert d.stop_reason == "hard"
+
+
+# ---- a looping answer ("The model is repeating the same chunk = aaaaaaaa") is re-asked with changed sampling ----------
+def _loop_error() -> Exception:
+    return RuntimeError("litellm.MidStreamFallbackError: litellm.InternalServerError: The model is repeating the same "
+                        "chunk = aaaaaaaa.")
+
+
+def _run_loops(fail: int, vary_ok: bool = True):
+    import asyncio
+    from types import SimpleNamespace
+
+    from src.providers import model_fallback as mf
+
+    req = SimpleNamespace(config=SimpleNamespace(temperature=0.0, seed=7))
+    seen = []
+
+    def factory():
+        async def gen():
+            seen.append((req.config.temperature, req.config.seed))
+            if len(seen) <= fail:
+                raise _loop_error()
+            yield "ok"
+        return gen()
+
+    def vary(n):
+        if not vary_ok:
+            return None
+        req.config.temperature, req.config.seed = 0.3 * n, req.config.seed + 1000 * n
+        return f"re-ask {n}"
+
+    async def no_sleep(_d):
+        return None
+
+    async def go():
+        try:
+            return [r async for r in mf.call_with_retries(factory, req, "m", sleep=no_sleep, vary=vary)]
+        except Exception as exc:  # noqa: BLE001
+            return exc
+    return asyncio.run(go()), seen
+
+
+def test_repetition_error_is_recognised():
+    from src.providers import model_fallback as mf
+
+    assert mf.is_repetition_error(_loop_error())
+    assert not mf.is_repetition_error(RuntimeError("Connection error"))
+
+
+def test_looping_answer_is_asked_again_with_a_new_seed_and_temperature():
+    out, seen = _run_loops(fail=2)
+    assert out == ["ok"]
+    assert seen == [(0.0, 7), (0.3, 1007), (0.6, 3007)], "never the identical request twice"
+
+
+def test_looping_answer_gives_up_after_the_re_ask_limit_instead_of_repeating_the_request(monkeypatch):
+    monkeypatch.setenv("QA_LLM_REPEAT_RETRIES", "2")
+    out, seen = _run_loops(fail=9)
+    assert isinstance(out, Exception) and "repeating the same chunk" in str(out)
+    assert len(seen) == 3 and len(set(seen)) == 3
+
+
+def test_looping_answer_with_nothing_to_change_is_not_resent():
+    out, seen = _run_loops(fail=9, vary_ok=False)
+    assert isinstance(out, Exception)
+    assert len(seen) == 1, "the identical request loops identically: no resend"
+
+
+def test_fallback_model_varies_a_real_generate_config():
+    from google.genai import types
+    from types import SimpleNamespace
+
+    from src.providers import model_fallback as mf
+    from src.providers.temperature import factual_generate_config
+
+    llm = mf.fallback_lite_llm([], model="openai/x", api_base="http://localhost:1", api_key="k")
+    req = SimpleNamespace(config=factual_generate_config())
+    assert req.config.temperature == 0.0 and req.config.seed is not None
+    first_seed = req.config.seed
+    msg = llm._qa_vary(req, 1)
+    assert req.config.temperature == 0.3 and req.config.seed != first_seed and "temperature" in msg
+    assert llm._qa_vary(SimpleNamespace(config=None), 1) is None

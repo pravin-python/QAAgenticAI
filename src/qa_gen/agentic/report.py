@@ -17,6 +17,7 @@ Everything is in the order of the cases file, so the same execution always gives
 `execution.json` is already redacted, and the case steps only hold placeholders (`{{secret.x}}`).
 """
 
+import re
 from typing import Any, Dict, List, Optional, Sequence, Set
 
 VERDICT_ORDER = ("pass", "fail_app_bug", "fail_test_defect", "fail_needs_review", "blocked", "skipped")
@@ -284,8 +285,13 @@ def next_steps(execution: Dict[str, Any], *, stale: Optional[Dict[str, str]] = N
         out.append(f"Reproduce by hand before reporting: {', '.join(likely)} failed on the site's side, but the evidence is "
                    "indirect (see each case's cause).")
     if by["fail_needs_review"]:
-        out.append(f"Look at the screenshot and the cause of {', '.join(c['id'] for c in by['fail_needs_review'])}: the "
-                   "evidence cannot tell a site bug from a test problem. Running `testgen-probe` before the next run helps.")
+        ids = [c["id"] for c in by["fail_needs_review"]]
+        unbacked = [c["id"] for c in by["fail_needs_review"] if "not backed" in (c.get("reason") or "") or "code read" in (c.get("reason") or "")
+                    or any((a.get("error") or "").startswith("the executor said") for a in c.get("failed_asserts") or [])]
+        out.append(f"Look at the screenshot and the cause of {', '.join(ids)}: the evidence cannot tell a site bug from a test problem."
+                   + (f" For {', '.join(unbacked)} the executor's claim and the page disagree (the cause says what code read): if the "
+                      "screenshot shows what the case expects, the executor misread it and a rerun with "
+                      f"`--only {','.join(unbacked)}` usually settles it; if it does not, it is a site bug to reproduce by hand." if unbacked else ""))
     if by["fail_test_defect"]:
         ids = ", ".join(c["id"] for c in by["fail_test_defect"])
         out.append(f"Fix the tests, not the site: {ids}. Each case's cause says what is wrong. The executor uses the case's own "
@@ -304,6 +310,10 @@ def next_steps(execution: Dict[str, Any], *, stale: Optional[Dict[str, str]] = N
     if "login" in kinds:
         out.append("Login failed: check the auth profile (`auth_profiles:` in the test-data YAML), the credentials and the "
                    "success check; rerun with `--fresh-login`.")
+    if "setting_off" in kinds:
+        off = [c["id"] for c in by["blocked"] if c.get("blocked_kind") == "setting_off"]
+        out.append(f"{', '.join(off)} not run: the admin setting that shows these elements is off on the live site (not a bug). "
+                   "Turn it on, or point the run at a site where it is on, then rerun.")
     if "environment" in kinds:
         env = [c["id"] for c in by["blocked"] if c.get("blocked_kind") == "environment"]
         if any(c.get("verdict") not in ("blocked", "skipped") for c in cases):  # other cases loaded the site: it was slow
@@ -315,6 +325,11 @@ def next_steps(execution: Dict[str, Any], *, stale: Optional[Dict[str, str]] = N
         slow = [c["id"] for c in by["blocked"] if c.get("blocked_kind") == "slow_page"]
         out.append(f"The site answered but was too slow for {', '.join(slow)} (not a bug verdict): rerun them with "
                    f"`--only {','.join(slow)}`, or raise the action timeout.")
+    if "executor" in kinds:
+        ex = [c["id"] for c in by["blocked"] if c.get("blocked_kind") == "executor"]
+        out.append(f"The executor did not finish {', '.join(ex)} (it ran out of time or stopped without a final report), so these say "
+                   f"nothing about the site. See `executor claims and calls` of each to find where its calls went, then rerun "
+                   f"them with `--only {','.join(ex)}`; if the same cases stall again the executor model is the problem.")
     if "runner" in kinds:
         out.append("The runner gave no result for some cases (time limit, crash): see `logs/` and rerun them with `--only`.")
     if "destructive" in kinds or "refused" in kinds:
@@ -417,6 +432,10 @@ def render_report(case_set: Any, execution: Dict[str, Any]) -> str:
     L.append(f"- Failures caused by the tests themselves (not site bugs): {', '.join(tdef) if tdef else 'none'}")
     if rev:
         L.append(f"- Failures a person must review (site or test undecided): {', '.join(rev)}")
+    unfinished = [r["id"] for r in live_rows if r.get("verdict") == "blocked" and r.get("blocked_kind") == "executor"]
+    if unfinished:
+        L.append(f"- Cases the executor did not finish, so nothing is known about them (executor problem: time limit or no final "
+                 f"report; not a site bug, not a test defect): {', '.join(unfinished)}")
     L.append(f"- Passed: {counts['pass']} of {len(ran)} case(s) that ran"
              + (f"; {total - len(ran)} did not run (blocked or skipped)" if total - len(ran) else ""))
     if req_rows:
@@ -525,7 +544,13 @@ def render_report(case_set: Any, execution: Dict[str, Any]) -> str:
                              _link(ev.get("executor"), "executor claims and calls")) if x]
         if links:
             L.append("- Evidence: " + ", ".join(links))
-        for o in (c.get("observations") or [])[:8]:
+        obs = list(c.get("observations") or [])
+        walled = [o for o in obs if "(host_not_allowed)" in str(o.get("text") or "")]
+        if walled:  # third-party fonts, analytics and the like that the allow-list keeps out: one line, not a wall of them
+            hosts = sorted({m.group(1) for o in walled for m in [re.search(r"https?://([^/\s]+)", str(o.get("text") or ""))] if m})
+            L.append(f"- Not a finding: {len(walled)} request(s) to other sites ({', '.join(hosts[:6])}) were blocked by the host "
+                     "allow-list of this run; the page works without them")
+        for o in [o for o in obs if o not in walled][:8]:
             L.append(f"- Observation ({o.get('kind') or 'other'}, {o.get('by') or 'executor'}): {_cell(o.get('text'), 240)}")
         if c.get("stop_reason") and c.get("verdict") in ("blocked", "fail_needs_review"):
             L.append(f"- The executor stopped: {_cell(c['stop_reason'], 240)}")

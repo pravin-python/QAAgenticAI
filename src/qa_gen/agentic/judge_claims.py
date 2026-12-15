@@ -254,12 +254,80 @@ def _enter_refuted(c: Any, m: Any) -> Optional[str]:
             "on Enter there (implicit submission); only a textarea does not")
 
 
+# "the checks contradict each other" (seen live: a toggle case that shows a panel after one click and hides it after the next
+# was held back as "visible and hidden on the same element")
+CLAIM_CONTRADICT = re.compile(r"contradict|conflict|mutually exclusive|both (?:visible|shown|displayed) and (?:hidden|not)|"
+                              r"(?:visible|shown) and (?:hidden|not visible) (?:at|in) the same|cannot (?:both )?hold|opposite", re.I)
+_OTHER_ISSUE = re.compile(r"wrong (?:element|target|locator|page)|not the (?:tab|element|button)|missing|does not (?:click|open)|"
+                          r"navigat|precondition|source|citation|locator", re.I)
+
+
+def _contradiction_refuted(c: Any) -> Optional[str]:
+    """The claim "two checks contradict" is refuted when no two visible / hidden checks of one element are made at the same
+    moment with opposite states (each check is made after its `after_step`, or after the last step)."""
+    from src.qa_gen.agentic.design_checks import contradicting_pairs
+
+    if contradicting_pairs(c):
+        return None
+    return ("no two checks of one element ask for opposite states at the same moment: each check is made after its own step "
+            "(`after_step`), so showing a panel and hiding it again is a toggle, not a contradiction")
+
+
+# "the locator matches several elements" (seen live: a case clicking the Menu button was held back because the template has two
+# copies). The executor is never given the locator: it gets the words the live probe found for the element, and the probe says
+# how many copies are shown. A claim stands only when two copies are shown at once, or the probe has no words for the element.
+CLAIM_AMBIGUOUS = re.compile(r"ambigu|match(?:es)? (?:multiple|several|more than one|\d+) |several elements|multiple elements|"
+                             r"first-match|without a (?:specific |exact )?locator|which (?:one|element|button|of the)", re.I)
+_OTHER_AMBIG = re.compile(r"wrong (?:element|page)|does not (?:click|open)|navigat|precondition|citation", re.I)
+# "the case does not check X; R1 is covered by C5": a claim that asks for a check another case of this set already makes
+CLAIM_COVERED = re.compile(r"(?:covered|checked|tested|verified|handled) (?:by|in|elsewhere in) (?:case )?(C\d+)\b", re.I)
+
+
+def _case_targets(c: Any) -> List[str]:
+    out = [getattr(s, "target", None) for s in c.steps] + [getattr(a, "target", None) for a in c.assertions]
+    return [str(t) for t in dict.fromkeys(out) if t]
+
+
+def _ambiguity_refuted(c: Any, m: Any) -> Optional[str]:
+    tmap = _targets(m)
+    seen = False
+    for tid in _case_targets(c):
+        t = tmap.get(tid)
+        if t is None:
+            continue  # a target named in words is not a locator
+        live = getattr(t, "live", None) or {}
+        if (live.get("count") or 0) > 1:
+            seen = True
+            if (live.get("shown_count") or 0) > 1 or not live.get("described"):
+                return None
+    if not seen:
+        return None  # the probe did not see several copies: nothing refutes the claim
+    return ("the executor is not given a locator: it is told each element in the words the live probe found, and the probe shows "
+            "at most one copy of each element on screen, so no step depends on a first match")
+
+
+def _covered_refuted(text: str, c: Any, cs: Any) -> Optional[str]:
+    ids = {x.id for x in cs.cases}
+    for cid in CLAIM_COVERED.findall(text):
+        if cid.upper() in ids and cid.upper() != c.id:
+            return f"{cid.upper()} already makes that check, a case need not repeat it"
+    return None
+
+
 def check_claim(text: str, c: Any, ids: Sequence[str], cs: Any, m: Any, repo: RepoAtCommit,
                 about_assertions: bool = False) -> Optional[str]:
     """Why code overrules this claim, or None when it stands. `ids`: the assertions the claim is about (all of the
     case's when it names none). `about_assertions`: the claim says assertions are bad (a `bad_assertions` entry, or a
     problem marked so): whatever else it says, it stands unless code established each of those assertions in full (the
     text on its line, its fact owning its element, the assertion reading what the fact is)."""
+    if CLAIM_CONTRADICT.search(text) and not _OTHER_ISSUE.search(text):
+        return _contradiction_refuted(c)
+    if CLAIM_COVERED.search(text):
+        r = _covered_refuted(text, c, cs)
+        if r:
+            return r
+    if CLAIM_AMBIGUOUS.search(text) and not _OTHER_AMBIG.search(text):
+        return _ambiguity_refuted(c, m)
     rest = text
     special = []
     for k, rx in (("empty", CLAIM_WRONG_FILL), ("enter", CLAIM_ENTER)):

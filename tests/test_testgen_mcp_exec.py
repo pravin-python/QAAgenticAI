@@ -823,3 +823,229 @@ def test_live_each_case_gets_a_fresh_browser_session(live, tmp_path):
 
     run_live(live, tmp_path, {"C1": first, "C2": second}, ["C1", "C2"])
     assert 'textbox "User"' in seen["C2"] and "tester" not in seen["C2"]
+
+
+def test_the_harness_refuses_calls_that_can_never_help_a_user_facing_case(tmp_path):
+    rec = SimpleNamespace(calls=[])
+    assert mx.unproductive_call("browser_navigate", {"url": "view-source:https://shop.test/"}, rec)[1] == "non_page_navigation"
+    assert mx.unproductive_call("browser_navigate", {"url": "https://shop.test/"}, rec) is None
+    assert mx.unproductive_call("browser_find", {"text": "close-nav-button"}, rec)[1] == "class_name_search"
+    assert mx.unproductive_call("browser_find", {"text": "sidebar-menu"}, rec)[1] == "class_name_search"
+    assert mx.unproductive_call("browser_find", {"text": "Contact Us"}, rec) is None
+    assert mx.unproductive_call("browser_find", {"text": "sidebar"}, rec) is None
+    rec.calls = [SimpleNamespace(tool="browser_find") for _ in range(mx.FIND_LIMIT)]
+    assert mx.unproductive_call("browser_find", {"text": "menu"}, rec)[1] == "find_limit"
+    assert mx.unproductive_call("browser_click", {"target": "e5"}, rec) is None
+
+
+def test_the_case_prompt_tells_the_agent_to_find_elements_by_role_and_visible_name():
+    case = mk_case(steps=[Step(action="goto", url="/"), Step(action="click", target="the Menu button in the header")])
+    text, _ = mx.case_prompt(case, base_url="https://shop.test", data={}, unique="u", run_id="r", targets={}, writes_allowed=False)
+    assert "role and its visible name" in text and "mobile and a desktop copy" in text
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# visible / hidden: code reads the element's real state (the snapshot lists an off-screen panel like an open one)
+# ----------------------------------------------------------------------------------------------------------------------
+def _state_result(shown, why):
+    return {"content": [{"type": "text", "text": "### Result\n" + json.dumps(json.dumps({"shown": shown, "why": why})).replace('\\"', '"')[1:-1]
+                         .replace('"{', "{").replace('}"', "}")}], "isError": False}
+
+
+def _recorder_with_state(tmp_path, kind, shown, why="on screen"):
+    case = mk_case(steps=[Step(action="goto", url="/")], assertions=[A(kind=kind, expected=None)])
+    r = mx.CaseRecorder(case, workspace=tmp_path, case_dir=tmp_path / "c", redact=lambda t: t)
+    r.add_call("browser_navigate", {}, {"content": [{"type": "text", "text": "### Page\n- Page URL: https://x.test/"}]})
+
+    async def evaluate(*, args, tool_context=None):
+        assert args["target"] == "e62" and "getBoundingClientRect" in args["function"]
+        return _state_result(shown, why)
+
+    async def wait_for(*, args, tool_context=None):
+        return {"content": [{"type": "text", "text": "ok"}], "isError": False}
+
+    r.raw["browser_evaluate"], r.raw["browser_wait_for"] = evaluate, wait_for
+    return r
+
+
+def test_the_harness_reads_the_state_of_the_element_a_visible_claim_points_at(tmp_path):
+    r = _recorder_with_state(tmp_path, "visible", True)
+    out = r.record_check("A1", "verified", 1, quote='generic [ref=e62]', ref="e62")
+    assert out["ok"] and "warning" not in out
+    state = asyncio.run(r.read_state("A1"))
+    assert state == {"shown": True, "why": "on screen", "ref": "e62"}
+    row = me.evaluate_check(r.case.assertions[0], r.check_claims["A1"], r.calls)
+    assert (row["status"], row["basis"]) == ("verified", "dom")
+
+
+def test_a_ref_in_the_quote_is_enough_and_a_claim_without_a_ref_is_told_to_give_one(tmp_path):
+    r = _recorder_with_state(tmp_path, "visible", True)
+    assert "warning" in r.record_check("A1", "verified", 1, quote="the panel")
+    assert asyncio.run(r.read_state("A1")) is None  # no ref: nothing to read
+    r.record_check("A1", "verified", 1, quote="generic [ref=e62]")
+    assert asyncio.run(r.read_state("A1"))["shown"] is True
+
+
+def test_an_off_screen_panel_is_not_visible_whatever_the_snapshot_lists(tmp_path):
+    # the executor says "verified: visible", the panel is parked at right:-475px: code says no, a person checks
+    r = _recorder_with_state(tmp_path, "visible", False, "off-screen (x 1280..1755 in a 1280px window)")
+    r.record_check("A1", "verified", 1, ref="e62")
+    asyncio.run(r.read_state("A1"))
+    row = me.evaluate_check(r.case.assertions[0], r.check_claims["A1"], r.calls)
+    assert row["status"] == "unverified" and row["code_says"] == "mismatch" and "off-screen" in row["error"]
+    # an honest mismatch is confirmed by the page itself (a bug the person reproduces), a hidden check on it holds
+    r.record_check("A1", "mismatch", 1, ref="e62", observed="still off-screen")
+    asyncio.run(r.read_state("A1"))
+    row = me.evaluate_check(r.case.assertions[0], r.check_claims["A1"], r.calls)
+    assert (row["status"], row["basis"], row["ok"]) == ("mismatch", "dom", False)
+    v = verdict(r.case, {1: {"status": "done", "call": 1}}, {"A1": r.check_claims["A1"]}, r.calls)
+    assert v["verdict"] == "fail_app_bug" and v["confidence"] == "medium"
+
+
+def test_a_hidden_check_is_decided_by_the_state_and_a_negated_visible_check_too(tmp_path):
+    r = _recorder_with_state(tmp_path, "hidden", False, "off-screen (x 1280..1755 in a 1280px window)")
+    r.record_check("A1", "verified", 1, ref="e62")
+    asyncio.run(r.read_state("A1"))
+    assert me.evaluate_check(r.case.assertions[0], r.check_claims["A1"], r.calls)["status"] == "verified"
+    r2 = _recorder_with_state(tmp_path / "b", "hidden", True)
+    r2.record_check("A1", "verified", 1, ref="e62")
+    asyncio.run(r2.read_state("A1"))
+    assert me.evaluate_check(r2.case.assertions[0], r2.check_claims["A1"], r2.calls)["status"] == "unverified"
+
+
+def test_the_state_script_is_a_harness_tool_the_agent_never_gets():
+    assert "browser_evaluate" in mx.HARNESS_TOOLS and "browser_evaluate" not in mx.ALLOWED_TOOLS
+    assert "getComputedStyle" in mx.STATE_JS and "innerWidth" in mx.STATE_JS
+    # a fixed button parked below the window (`bottom:-100px`) is hidden; checked in a real browser, see the run of 2026-12-15
+    assert "innerHeight" in mx.STATE_JS and "'fixed'" in mx.STATE_JS
+
+
+# ---- found on the real Playwright MCP (sidebar run): the state comes back twice-encoded, quotes get flattened ----
+REAL_RESULT = '### Result\n"{\\"shown\\":false,\\"why\\":\\"off-screen (x 1280..1755 in a 1280px window)\\"}"\n### Ran Playwright code\n```js\nawait page.locator(\'div\').evaluate(\'(el) => {}\');\n```'
+NESTED = ('- button [active] [ref=e60] [cursor=pointer]:\n  - img "Menu" [ref=e61]\n- generic [ref=e62]:\n'
+          '  - button [ref=e63] [cursor=pointer]:\n    - generic [aria-hidden] [ref=e64]: \n  - heading "Contact Us" [level=4] [ref=e66]')
+
+
+def test_the_state_the_mcp_returns_is_read_through_its_json_string_layers():
+    assert mx.parse_state(REAL_RESULT) == {"shown": False, "why": "off-screen (x 1280..1755 in a 1280px window)"}
+    assert mx.parse_state('### Result\n{"shown":true,"why":"on screen"}\n')["shown"] is True
+    assert mx.parse_state("### Error\nboom") is None and mx.parse_state("### Result\n\"nope\"") is None
+
+
+def test_a_snapshot_excerpt_copied_onto_one_line_still_counts_as_quoted():
+    assert me.quote_in(NESTED, 'button [active] [ref=e60] [cursor=pointer]: img "Menu" [ref=e61]')
+    assert me.quote_in(NESTED, 'button [ref=e63] [cursor=pointer]: generic [aria-hidden] [ref=e64]: ')
+    assert not me.quote_in(NESTED, 'button "Menu" [ref=e60]')  # words that are not on the page still fail
+
+
+def test_code_reads_whether_an_element_has_a_name_from_its_block_of_the_snapshot():
+    assert me.named_in_snapshot(NESTED, "e60") is True  # the img inside names the button
+    assert me.named_in_snapshot(NESTED, "e63") is False  # only an aria-hidden icon
+    assert me.named_in_snapshot(NESTED, "e999") is None
+
+
+def test_has_a_name_and_has_none_checks_are_decided_by_code(tmp_path):
+    for ref, negate, said, want in (("e60", False, "verified", "verified"), ("e63", True, "verified", "verified"),
+                                    ("e63", False, "verified", "unverified"), ("e60", True, "mismatch", "mismatch")):
+        a = Assertion(id="A1", kind="accessible_name", target="T1", negate=negate, says="x")
+        call = me.CallRecord(n=1, tool="browser_snapshot", snapshot=NESTED, text="x")
+        row = me.evaluate_check(a, {"assertion": "A1", "status": said, "call": 1, "quote": "not on the page", "ref": ref}, [call])
+        assert row["status"] == want, (ref, negate, said, row)
+
+
+def test_the_executor_is_told_the_element_in_the_probes_words_not_a_class_name():
+    t = {"name": "nav-toggle button", "kind": "button", "live": {"described": 'button named "Menu"'}}
+    assert mx.target_words(t) == 'button named "Menu"'
+    assert mx.target_words({"name": "Add to cart button"}) == "Add to cart button"
+    step = SimpleNamespace(target="T2")
+    assert mx._target_hint(step, {"T2": t}) == 'the button named "Menu"'
+
+
+def test_a_plain_css_locator_becomes_a_selector_and_anything_else_does_not():
+    assert mx.css_of("page.locator('div.header').locator('div.sidebar-menu')") == "div.header div.sidebar-menu"
+    assert mx.css_of("page.getByRole('button', { name: 'Menu' })") is None
+    assert mx.css_of("page.locator('a:has-text(\"x\")')") is None
+
+
+def test_checks_recorded_after_all_the_steps_are_judged_by_the_page_as_it_was_at_the_call_they_cite(tmp_path):
+    # seen live: open the sidebar (call 2), close it (call 4), then record "visible after the open" -> the page now says hidden.
+    # The reading taken right after each action says what the agent looked at.
+    loc = "page.locator('div.h').locator('div.sidebar-menu')"
+    case = mk_case(steps=[Step(action="goto", url="/"), Step(action="click", target="the Menu button")],
+                   assertions=[A(kind="visible", locator=loc, expected=None, after_step=2),
+                               A(id="A2", kind="hidden", locator=loc, expected=None, after_step=3)])
+    r = mx.CaseRecorder(case, workspace=tmp_path, case_dir=tmp_path / "c", redact=lambda t: t)
+    shown_now = {"v": False}
+
+    async def evaluate(*, args, tool_context=None):
+        assert "target" not in args and "div.h div.sidebar-menu" in args["function"]
+        st = {"shown": shown_now["v"], "why": "on screen" if shown_now["v"] else "off-screen"}
+        return {"content": [{"type": "text", "text": "### Result\n" + json.dumps(json.dumps({"div.h div.sidebar-menu": st}))}]}
+
+    r.raw["browser_evaluate"] = evaluate
+
+    async def act(tool, shown):
+        shown_now["v"] = shown
+        rec = r.add_call(tool, {}, {"content": [{"type": "text", "text": "### Page\n- Page URL: https://x.test/"}]})
+        await r.sample_states(rec)
+
+    async def scenario():
+        await act("browser_navigate", False)  # call 1
+        await act("browser_click", True)  # call 2: the sidebar slides in
+        await act("browser_click", False)  # call 3: closed again
+        r.record_check("A1", "verified", 2)  # cites the click that opened it, recorded last, no ref
+        r.record_check("A2", "verified", 3)
+        return await r.read_state("A1"), await r.read_state("A2")
+
+    a1, a2 = asyncio.run(scenario())
+    assert a1["shown"] is True and a2["shown"] is False and "call #2" in a1["taken"]
+    rows = [me.evaluate_check(a, r.check_claims[a.id], r.calls) for a in case.assertions]
+    assert [(x["status"], x["basis"]) for x in rows] == [("verified", "dom"), ("verified", "dom")]
+
+
+def test_the_prompt_lists_the_elements_in_the_probes_words_including_the_icon_only_control():
+    case = mk_case(steps=[Step(action="goto", url="/"), Step(action="click", target="the close (X) button in the sidebar panel")],
+                   assertions=[A(kind="visible", target="T1", expected=None)])
+    case.trace.ui_target_ids = ["T1", "T3"]
+    targets = {"T1": {"name": "sidebar-menu element", "live": {"described": 'container that contains the text "Contact Us"', "hidden_by": "off-screen"}},
+               "T3": {"name": "close-nav-button", "live": {"described": 'button with no visible name or text (probably an icon only), inside the part headed "Contact Us"'}}}
+    text, _ = mx.case_prompt(case, base_url="https://x.test", data={}, unique="u", run_id="r", targets=targets, writes_allowed=False)
+    assert "icon only" in text and 'contains the text "Contact Us"' in text and "off-screen until something opens it" in text
+    assert "close-nav-button" not in text and "sidebar-menu" not in text
+
+
+def test_a_wait_step_that_timed_out_does_not_fail_a_case_whose_checks_were_all_read_and_held():
+    case = mk_case(steps=[Step(action="goto", url="/"), Step(action="wait_for", target="the panel")], assertions=[A(kind="hidden", expected=None)])
+    steps = [{"i": 1, "action": "goto", "status": "done", "ok": True},
+             {"i": 2, "action": "wait_for", "status": "failed", "ok": False, "error": "TimeoutError: getByText('Contact Us') to be hidden"}]
+    held = [{"id": "A1", "kind": "hidden", "status": "verified", "ok": True, "basis": "dom"}]
+    v = me.classify(case, steps, held, [me.CallRecord(n=1, tool="browser_navigate", snapshot="- x")], finished=True)
+    assert v["verdict"] == "pass" and any("wait_for" in h for h in v["hints"])
+    # a failed click is still a failure, and so is a wait whose checks did not hold
+    click = [dict(steps[0]), {"i": 2, "action": "click", "status": "failed", "ok": False, "error": "no such element"}]
+    assert me.classify(case, click, held, [me.CallRecord(n=1, tool="browser_navigate", snapshot="- x")], finished=True)["verdict"] == "fail_needs_review"
+    bad = [{"id": "A1", "kind": "hidden", "status": "unverified", "ok": None}]
+    assert me.classify(case, steps, bad, [me.CallRecord(n=1, tool="browser_navigate", snapshot="- x")], finished=True)["verdict"] == "fail_needs_review"
+
+
+def _setting_case(tmp_path, live_t1, dep=True, when=None):
+    import json
+    from types import SimpleNamespace as NS
+    ui = {"targets": [{"id": "T1", "name": "cookie notice banner", "live": live_t1, "shown_when": when or []}, {"id": "T2", "name": "allow button", "live": live_t1, "shown_when": when or []}],
+          "validation": {"config_dependent": ([{"target": t, "defaults": [{"setting": "web/cookie/cookie_restriction", "default": "1"}]}
+                                                for t in ("T1", "T2")] if dep else [])}}
+    (tmp_path / "ui_map.json").write_text(json.dumps(ui))
+    return NS(steps=[NS(target=None), NS(target="T1")], assertions=[NS(target="T1"), NS(target="T2")])
+
+
+def test_a_case_whose_elements_a_setting_decides_is_blocked_when_the_probe_found_none_of_them(tmp_path):
+    absent = {"count": 0, "visible": False, "matches_nothing": True}
+    why = mx.setting_off_reason(_setting_case(tmp_path, absent), tmp_path)
+    assert "web/cookie/cookie_restriction" in why and "appears not to hold" in why and "cookie notice banner" in why
+    # the probe saw the element, or no setting decides it: the case runs
+    assert mx.setting_off_reason(_setting_case(tmp_path, {"count": 1, "visible": True}), tmp_path) is None
+    assert mx.setting_off_reason(_setting_case(tmp_path, absent, dep=False), tmp_path) is None  # nothing decides it: a wrong locator
+    # the code's own condition counts too, when no admin setting was found for it
+    why = mx.setting_off_reason(_setting_case(tmp_path, absent, dep=False, when=["if $this->helper(Cookie::class)->isCookieRestrictionModeEnabled()"]), tmp_path)
+    assert "isCookieRestrictionModeEnabled" in why and "cookie notice banner" in why
+    assert mx.setting_off_reason(_setting_case(tmp_path, {}), tmp_path) is None  # not probed: no evidence

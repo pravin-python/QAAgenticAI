@@ -30,6 +30,10 @@ the NVIDIA gateway closed such silent connections after 340 s, every time, so th
 on all 6 identical attempts (2026-12-14). With streaming the request timeout is the longest silence between chunks, not the
 whole answer. A stream that ends without a finish reason (cut off) is retried like a dropped connection.
 
+An answer that loops (LiteLLM: "The model is repeating the same chunk = aaaaaaaa") is a model failure, not a timeout or an
+overload: at temperature 0 with a fixed seed the identical request loops the same way every time, so such a request is re-asked
+(QA_LLM_REPEAT_RETRIES, default 3) with a new seed and a higher temperature, and without thinking from the second re-ask.
+
 A request that failed only after a long time (QA_LLM_LONG_ATTEMPT, default 120 s: a dropped connection or a timeout, not a
 quick 5xx) is not simply sent again, since the same request tends to fail the same way. If the model's thinking can be
 switched off (providers.yaml testgen_stages.<stage>.thinking: true), the next attempt goes without thinking, and once such
@@ -332,6 +336,19 @@ def long_retries() -> int:
     return int(_env_float("QA_LLM_LONG_RETRIES", 1, 0))
 
 
+_REPETITION = re.compile(r"repeating the same chunk|repeating the same (?:text|token|content)", re.I)
+
+
+def is_repetition_error(exc: BaseException) -> bool:
+    """LiteLLM cut the stream because the model looped on one chunk (`The model is repeating the same chunk = aaaaaaaa`)."""
+    return bool(_REPETITION.search(f"{type(exc).__name__}: {exc}"))
+
+
+def repetition_retries() -> int:
+    """Re-asks of a request whose answer looped (QA_LLM_REPEAT_RETRIES, default 3), each with changed sampling."""
+    return int(_env_float("QA_LLM_REPEAT_RETRIES", 3, 0))
+
+
 def is_degraded(model: str) -> bool:
     with _LOCK:
         return model in _DEGRADED
@@ -483,7 +500,8 @@ def _drop_seed(llm_request: Any) -> None:
 async def call_with_retries(factory: Callable[[], AsyncIterator[Any]], llm_request: Any, model: str, key: str = "",
                             retries: Optional[int] = None, sleep: Callable[[float], Any] = asyncio.sleep,
                             rng: Optional[random.Random] = None,
-                            degrade: Optional[Callable[[], Optional[str]]] = None) -> AsyncIterator[Any]:
+                            degrade: Optional[Callable[[], Optional[str]]] = None,
+                            vary: Optional[Callable[[int], Optional[str]]] = None) -> AsyncIterator[Any]:
     """Run `factory()` (one model request) and yield its responses; on a transient error before anything was yielded, sleep
     and try again, up to `retries` times and QA_LLM_RETRY_TOTAL_WAIT (default 900 s) of sleeping in total. Every sleep, and
     the time of each failed transient attempt (e.g. a request timeout), is recorded with `record_wait`. A seed rejection
@@ -494,13 +512,19 @@ async def call_with_retries(factory: Callable[[], AsyncIterator[Any]], llm_reque
     A long failure (a transient error after `long_attempt_seconds()`, other than a rate limit) is not resent as it was:
     `degrade()` is called once to make the request lighter (it returns what it turned off, e.g. "thinking off", or None when
     nothing can be). Once a lightened request is answered, the model is remembered as degraded for the process. When nothing
-    could be lightened, at most `long_retries()` identical attempts follow long failures."""
+    could be lightened, at most `long_retries()` identical attempts follow long failures.
+
+    A looping answer (`is_repetition_error`: the model wrote one chunk over and over until LiteLLM cut it) is not resent as it
+    was either: at temperature 0 with a fixed seed the identical request loops identically (4 of 4 attempts, 2026-12-15).
+    `vary(n)` changes the sampling for re-ask number n (new seed, higher temperature; from the second re-ask also without
+    thinking) and returns what it changed, or None when it cannot. At most `repetition_retries()` re-asks are made; the
+    change is for this request only (nothing is remembered for the process)."""
     retries = llm_retries() if retries is None else retries
     total_cap = _env_float("QA_LLM_RETRY_TOTAL_WAIT", 900.0, 0.0)
     attempt, slept, seed_retry_used = 0, 0.0, False
     seed_pending: Optional[str] = None  # the seed rejection message, until a seedless request gets an answer
     degraded: Optional[str] = None  # what degrade() turned off, until a lightened request gets an answer
-    degrade_tried, long_identical = False, 0
+    degrade_tried, long_identical, loops = False, 0, 0
     while True:
         if seed_rejected(model):
             _drop_seed(llm_request)
@@ -534,6 +558,24 @@ async def call_with_retries(factory: Callable[[], AsyncIterator[Any]], llm_reque
                 continue
             transient = is_transient_error(exc)
             failed_s = time.monotonic() - started
+            if is_repetition_error(exc):
+                record_wait(failed_s, "failed_attempt")
+                loops += 1
+                changed = None
+                if loops <= repetition_retries() and attempt < retries:
+                    try:
+                        changed = vary(loops) if vary is not None else None
+                    except Exception:  # noqa: BLE001 - a failed change just leaves the request as it was
+                        changed = None
+                if not changed:
+                    logger.warning("Model %s: the answer looped (%s) after %.1f s and the request cannot be changed any "
+                                   "more (re-ask %d of QA_LLM_REPEAT_RETRIES=%d); giving up instead of sending the same "
+                                   "request again.", model, str(exc)[:120], failed_s, loops, repetition_retries())
+                    raise
+                logger.warning("Model %s: the answer looped (%s, the failed attempt took %.1f s); asking again with %s.",
+                               model, str(exc)[:120], failed_s, changed)
+                attempt += 1
+                continue
             if transient:  # a timed-out / refused request is provider time, not the run's work: the Deadline skips it
                 record_wait(failed_s, "failed_attempt")
             if attempt >= retries or not transient or slept >= total_cap:
@@ -651,6 +693,27 @@ def fallback_lite_llm(fallback_models: List[str], **kwargs: Any) -> Any:
             cfg.http_options = opts
             return "thinking off"
 
+        def _qa_vary(self, llm_request: Any, n: int) -> Optional[str]:
+            """Change the sampling of a request whose answer looped: a new seed and a temperature of 0.3 (re-ask 1), 0.6
+            (re-ask 2), 0.9 (3+); from the second re-ask also without thinking when that can be switched off here."""
+            cfg = getattr(llm_request, "config", None)
+            if cfg is None:
+                return None
+            temp = min(0.9, 0.3 * n)
+            did = [f"temperature {temp:g}"]
+            try:
+                cfg.temperature = temp
+                if getattr(cfg, "seed", None) is not None:
+                    cfg.seed = int(cfg.seed) + 1000 * n
+                    did.append(f"seed {cfg.seed}")
+            except Exception:  # noqa: BLE001 - a frozen config: nothing could be changed
+                return None
+            if n >= 2:
+                off = self._qa_thinking_off(llm_request)
+                if off:
+                    did.append(off)
+            return ", ".join(did)
+
         async def generate_content_async(self, llm_request: Any, stream: bool = False):  # type: ignore[override]
             configured = self.model
             candidates = [configured] + [m for m in self._qa_fallbacks if m != configured]
@@ -676,7 +739,8 @@ def fallback_lite_llm(fallback_models: List[str], **kwargs: Any) -> Any:
                 try:
                     last_resp: Optional[Any] = None
                     async for resp in call_with_retries(request, llm_request, model, key,
-                                                        degrade=lambda: self._qa_thinking_off(llm_request)):
+                                                        degrade=lambda: self._qa_thinking_off(llm_request),
+                                                        vary=lambda n: self._qa_vary(llm_request, n)):
                         last_resp = resp
                         yield resp
                     # ADK sets usage_metadata on the final LlmResponse when streaming with include_usage=True.

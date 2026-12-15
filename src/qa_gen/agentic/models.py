@@ -7,12 +7,25 @@ code citations, what each page should contain and do, candidate URLs and the "no
 re-checked by code (`context_checks.py`); the result of those checks is kept in `validation`.
 """
 
+import re
 from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 RequirementStatus = Literal["cited", "unclear"]
 RequirementSource = Literal["task", "code", "change"]
+
+# `{{chars:129}}` in a step value: a made-up text of exactly 129 characters, written by code. A model that has to type a long
+# literal (a boundary test at a 128-character limit) tends to loop on "aaaaaaaa..." until the provider cuts the stream
+# (litellm "The model is repeating the same chunk", 2026-12-15), so the value is never written by the model.
+CHARS_PLACEHOLDER = re.compile(r"\{\{\s*chars:(\d{1,4})\s*\}\}")
+_FILLER = "abcdefghij"
+
+
+def filler_text(n: int) -> str:
+    """`n` characters of text that is not one repeated character (a copy of it by an agent does not degenerate)."""
+    n = max(0, int(n))
+    return (_FILLER * (n // len(_FILLER) + 1))[:n]
 
 
 class PageShould(BaseModel):
@@ -262,6 +275,17 @@ class Assertion(BaseModel):
     # id of a code-harvested fact (expected_facts.Fact, `F1a2b3c`): code then fills source, ref and the literal
     fact: Optional[str] = None
     match: Optional[str] = None  # each_text_matches: contains (default) | starts_with | ends_with | equals
+    # the check is made right after this step (1-based); None = after the last step. A toggle case checks "shown" after the
+    # opening click and "hidden" after the closing click: two checks of one element at ONE moment cannot both hold.
+    after_step: Optional[int] = None
+
+    @field_validator("after_step", mode="before")
+    @classmethod
+    def _after(cls, v: Any) -> Any:
+        try:
+            return int(v) if v not in (None, "") and not isinstance(v, bool) else None
+        except (TypeError, ValueError):
+            return None
 
     @field_validator("id", "source", "ref", "says", mode="before")
     @classmethod

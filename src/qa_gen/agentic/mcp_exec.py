@@ -58,6 +58,81 @@ ALWAYS_BLOCKED_HOSTS = (
     "checkout.com", "worldpay.com", "sagepay.com", "opayo.co.uk", "sendgrid.net", "mailgun.org", "twilio.com", "mandrillapp.com",
 )
 LOCAL_TOOLS = ("record_step", "record_check", "record_observation", "finish_case")
+# Tools only the harness calls (the agent never sees them): the page's real state of one element, read by code.
+HARNESS_TOOLS = ("browser_evaluate",)
+# What a visitor sees of one element at this window size. The accessibility snapshot lists a panel parked off-screen
+# (`right:-475px`) or faded out exactly like an open one, so "is it in the snapshot" says nothing about visible / hidden.
+STATE_JS = """(el) => {
+  const out = (shown, why) => JSON.stringify({ shown, why });
+  const r = el.getBoundingClientRect();
+  for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+    const cs = getComputedStyle(n);
+    if (cs.display === 'none') return out(false, 'display:none on <' + n.tagName.toLowerCase() + (n.id ? '#' + n.id : '') + '>');
+    if (n === el && cs.visibility === 'hidden') return out(false, 'visibility:hidden');
+    if (parseFloat(cs.opacity) === 0) return out(false, 'opacity:0 on <' + n.tagName.toLowerCase() + '>');
+    if (n !== el && getComputedStyle(el).position !== 'fixed' && (cs.overflowX !== 'visible' || cs.overflowY !== 'visible')) {
+      const a = n.getBoundingClientRect();
+      if (a.width < 1 || a.height < 1 || r.right <= a.left || r.left >= a.right || r.bottom <= a.top || r.top >= a.bottom)
+        return out(false, 'clipped by <' + n.tagName.toLowerCase() + '>');
+    }
+  }
+  if (r.width < 1 || r.height < 1) return out(false, 'zero size');
+  if (!(r.right > 1 && r.bottom > 1 && r.left < window.innerWidth - 1))
+    return out(false, 'off-screen (x ' + Math.round(r.left) + '..' + Math.round(r.right) + ' in a ' + window.innerWidth + 'px window)');
+  // a button parked below the window with `position:fixed; bottom:-100px` is hidden; an ordinary (or sticky) element below the fold is not
+  // (a visitor scrolls to it), so the vertical test applies only to fixed elements
+  let pinned = false;
+  for (let n = el; n && n.nodeType === 1; n = n.parentElement) { const ps = getComputedStyle(n).position; if (ps === 'fixed') { pinned = true; break; } }
+  if (pinned && r.top >= window.innerHeight - 1)
+    return out(false, 'off-screen (y ' + Math.round(r.top) + '..' + Math.round(r.bottom) + ' in a ' + window.innerHeight + 'px window)');
+  return out(true, 'on screen (x ' + Math.round(r.left) + '..' + Math.round(r.right) + ')');
+}"""
+# the same reading for the elements a CSS selector names, taken in the page itself right after an action (no ref needed): the
+# element is "shown" when any copy of it is
+SAMPLE_JS = ("() => { const f = " + STATE_JS + "; const sels = __SELECTORS__; const out = {};"
+             " for (const s of sels) { try { const els = [...document.querySelectorAll(s)].slice(0, 12); if (!els.length) { out[s] = null; continue; }"
+             " let first = null, hit = null; for (const el of els) { const r = JSON.parse(f(el)); first = first || r; if (r.shown) { hit = r; break; } }"
+             " out[s] = hit || first; } catch (e) { out[s] = null; } } return JSON.stringify(out); }")
+SAMPLE_AFTER = ("browser_navigate", "browser_navigate_back", "browser_click", "browser_press_key", "browser_select_option",
+                "browser_fill_form", "browser_type", "browser_hover")
+_NOT_CSS = re.compile(r">>|text=|role=|:has-text|:text\(|internal:|xpath|nth=|:visible|getBy|\.filter\(|\.nth\(|\.first|\.last", re.I)
+_LOC_CHAIN = re.compile(r"page(?:\s*\.\s*locator\(\s*(['\"])((?:(?!\1).)+)\1\s*\))+\s*")
+
+
+def css_of(locator: Any) -> Optional[str]:
+    """`page.locator('div.a').locator('b.c')` -> `div.a b.c`. None for anything that is not a plain CSS chain."""
+    s = str(locator or "").strip().rstrip(";")
+    if not s or _NOT_CSS.search(s) or not _LOC_CHAIN.fullmatch(s):
+        return None
+    parts = re.findall(r"locator\(\s*(['\"])((?:(?!\1).)+)\1\s*\)", s)
+    return " ".join(p[1] for p in parts) or None
+
+
+_REF = re.compile(r"\[ref=([\w.-]{1,24})\]")
+_STATE_JSON = re.compile(r"\{[^{}]*\\?\"shown\\?\"[^{}]*\}", re.S)
+
+
+def parse_state(text: str) -> Optional[Dict[str, Any]]:
+    """The `{shown, why}` the state script returned. The MCP prints a string result as a JSON string, and the script itself returns
+    a JSON string, so the text holds it twice-encoded (`"{\\"shown\\":true}"`); read it however many layers there are."""
+    body = text.split("### Result", 1)[-1].split("### Ran Playwright code", 1)[0].strip()
+    val: Any = body
+    for _ in range(3):
+        if not isinstance(val, str):
+            break
+        try:
+            val = json.loads(val)
+        except ValueError:
+            m = _STATE_JSON.search(val)
+            if not m:
+                return None
+            try:
+                val = json.loads(m.group(0).replace('\\"', '"'))
+            except ValueError:
+                return None
+    if isinstance(val, dict) and isinstance(val.get("shown"), bool):
+        return val
+    return None
 
 
 def _env_int(name: str, default: int, low: int) -> int:
@@ -251,6 +326,32 @@ _SNAPSHOT_LINK_LINE = re.compile(r"^- \[Snapshot\]\([^)]*\)\s*$", re.M)
 _REF = re.compile(r"\[ref=(?P<r>[A-Za-z0-9_-]+)\]")
 
 
+FIND_LIMIT = 4
+_CLASS_LIKE = re.compile(r"^[#.]?[A-Za-z][\w]*(?:[-_.][\w]+)+$")
+
+
+def unproductive_call(name: str, args: Dict[str, Any], recorder: "CaseRecorder") -> Optional[Tuple[str, str]]:
+    """A call the harness refuses because it can never help the case: a page that is not http(s) (view-source: shows code, and the
+    case is about what a user sees), a `browser_find` for a class name or an id (the snapshot has roles, names and text, not
+    classes), and a fifth `browser_find` (the snapshot already has what the page shows). Returns (why, reason) or None."""
+    if name == "browser_navigate":
+        url = str((args or {}).get("url") or "").strip().lower()
+        if url and not url.startswith(("http://", "https://")):
+            return ("only http(s) pages can be opened; the case is about what a user sees, not the page's code. Use the snapshot "
+                    "and screenshot of the page itself", "non_page_navigation")
+    if name == "browser_find":
+        text = str((args or {}).get("text") or (args or {}).get("query") or "").strip()
+        if _CLASS_LIKE.match(text):
+            return (f"{text!r} looks like a class name or an id; the page snapshot lists roles, accessible names and visible text, "
+                    "not classes. Look for the element by what a user reads on it, or take a screenshot", "class_name_search")
+        used = sum(1 for c in recorder.calls if c.tool == "browser_find")
+        if used >= FIND_LIMIT:
+            return (f"{FIND_LIMIT} browser_find calls are used. Read the last snapshot, take a screenshot, then record the step or "
+                    "check as not_found / not_observable with what you saw", "find_limit")
+    return None
+
+
+
 def ref_label(snapshot: Optional[str], ref: Any) -> str:
     """The snapshot line of the element a `ref` names (its role and accessible name), or ''."""
     r = str(ref or "").strip()
@@ -381,13 +482,16 @@ class CaseRecorder:
         self.step_claims[i] = {"status": s, "call": self._call_no(call), "note": self.redact(str(note or ""))[:500]}
         return {"ok": True, "recorded": f"step {i} {s}", "steps_left": [k for k in range(1, self.n_steps + 1) if k not in self.step_claims]}
 
-    def record_check(self, assertion: str, status: str, call: int = 0, quote: str = "", observed: str = "") -> Dict[str, Any]:
+    def record_check(self, assertion: str, status: str, call: int = 0, quote: str = "", observed: str = "", ref: str = "") -> Dict[str, Any]:
         """Report the result of ONE check (assertion) of the case, as soon as you looked at the page for it. `assertion`: its id
         (A1, A2 ...). `status`: verified (what the case expects is there) | mismatch (the page shows something else) |
         not_observable (you looked and cannot tell) | blocked (you could not get to the page). `call`: the `[call #N]`
         number whose page snapshot shows it. `quote`: a short piece of that snapshot, copied EXACTLY (needed for every check
         that is not a plain text or URL check; a quote that is not in the snapshot makes the claim unverified). `observed`: what the
-        page shows instead, for a mismatch, in a few words."""
+        page shows instead, for a mismatch, in a few words. `ref`: for a check that something is visible or hidden, the ref
+        (`e62`, from the latest snapshot) of THAT element; for a panel with no name, the container that holds its text. Code then
+        reads the element's real state on the page (display, opacity, position in the window), which the snapshot does not show:
+        a panel parked off-screen is in the snapshot exactly like an open one."""
         aid = self.assertion_ids.get(str(assertion or "").strip().upper())
         if aid is None:
             return {"ok": False, "error": f"unknown check {assertion!r}; this case has {', '.join(self.assertion_ids.values()) or 'none'}"}
@@ -396,7 +500,130 @@ class CaseRecorder:
             return {"ok": False, "error": f"status must be one of {', '.join(me.CHECK_STATUSES)}"}
         self.check_claims[aid] = {"assertion": aid, "status": s, "call": self._call_no(call), "quote": self.redact(str(quote or ""))[:400],
                                   "observed": self.redact(str(observed or ""))[:400]}
-        return {"ok": True, "recorded": f"{aid} {s}", "checks_left": [v for v in self.assertion_ids.values() if v not in self.check_claims]}
+        ref_s = str(ref or "").strip().lstrip("[").rstrip("]")
+        ref_s = re.sub(r"^ref=", "", ref_s)
+        if ref_s and re.fullmatch(r"[\w.-]{1,24}", ref_s):
+            self.check_claims[aid]["ref"] = ref_s
+        out = {"ok": True, "recorded": f"{aid} {s}", "checks_left": [v for v in self.assertion_ids.values() if v not in self.check_claims]}
+        if (s in ("verified", "mismatch") and self._wants_state(aid) and not self._state_ref(self.check_claims[aid])
+                and not self._sampled_state(aid, self.check_claims[aid]["call"])):
+            out["warning"] = ("this check is about visible / hidden: record it again with `ref` = the ref (e.g. e62) of the element, so "
+                              "code can read its real state on the page. The snapshot alone cannot tell shown from hidden.")
+        return out
+
+    # ---- the real state of an element (read by code, not by the agent) ------------------------------------------------
+    def _assertion(self, aid: str) -> Any:
+        return next((a for a in getattr(self.case, "assertions", None) or [] if str(a.id) == aid), None)
+
+    def _wants_state(self, aid: str) -> bool:
+        a = self._assertion(aid)
+        return bool(a is not None and str(getattr(a, "kind", "")) in ("visible", "hidden"))
+
+    @staticmethod
+    def _state_ref(claim: Dict[str, Any]) -> str:
+        if claim.get("ref"):
+            return str(claim["ref"])
+        m = _REF.search(str(claim.get("quote") or ""))
+        return m.group(1) if m else ""
+
+    def _check_selectors(self) -> Dict[str, List[str]]:
+        """CSS selector -> ids of the visible / hidden checks that name it (checks whose locator is not plain CSS are left to `ref`)."""
+        out: Dict[str, List[str]] = {}
+        for a in getattr(self.case, "assertions", None) or []:
+            if str(getattr(a, "kind", "")) in ("visible", "hidden"):
+                sel = css_of(getattr(a, "locator", None))
+                if sel:
+                    out.setdefault(sel, []).append(str(a.id))
+        return out
+
+    async def sample_states(self, rec: CallRecord) -> None:
+        """Right after an action, read (by code) whether each element a visible / hidden check names is shown, and keep it on the call
+        (`CallRecord.states`). The agent often records its checks after all its steps; the page it looked at is then gone, but this
+        reading was taken when it was there. Best effort, no new call number (the agent cites call numbers)."""
+        sels = self._check_selectors()
+        raw = self.raw.get("browser_evaluate")
+        if not sels or raw is None or not rec.ok:
+            return
+        self.in_harness = True
+        try:
+            if rec.tool != "browser_navigate":
+                await asyncio.sleep(0.8)  # a panel slides in over about half a second
+            fn = SAMPLE_JS.replace("__SELECTORS__", json.dumps(list(sels)))
+            try:
+                result = await raw(args={"function": fn}, tool_context=None)
+            except Exception:  # noqa: BLE001
+                return
+            if me.result_is_error(result):
+                return
+            body = (me.result_text(result) or "").split("### Result", 1)[-1].split("### Ran Playwright code", 1)[0].strip()
+            val: Any = body
+            for _ in range(3):
+                if not isinstance(val, str):
+                    break
+                try:
+                    val = json.loads(val)
+                except ValueError:
+                    return
+            if not isinstance(val, dict):
+                return
+            states: Dict[str, Any] = {}
+            for sel, ids in sels.items():
+                st = val.get(sel)
+                if isinstance(st, dict) and isinstance(st.get("shown"), bool):
+                    for aid in ids:
+                        states[aid] = {"shown": st["shown"], "why": str(st.get("why") or "")[:200]}
+            if states:
+                rec.states = states
+                _write_json(self.case_dir / rec.file, rec.to_json())
+        finally:
+            self.in_harness = False
+
+    def _sampled_state(self, aid: str, call_no: int) -> Optional[Dict[str, Any]]:
+        """The reading taken after the latest action at or before the call the claim cites: the page the agent looked at."""
+        for c in reversed(self.calls):
+            if c.n <= call_no and c.states and aid in c.states:
+                return {**c.states[aid], "call": c.n, "taken": "right after the action of call #%d" % c.n}
+        return None
+
+    async def read_state(self, aid: str) -> Optional[Dict[str, Any]]:
+        """Read the real on-screen state of the element a visible / hidden claim points at (`claim.state = {shown, why, ref}`).
+        Best effort: no ref, no `browser_evaluate`, a page that refuses script, or a ref that is gone leave the claim as it is."""
+        claim = self.check_claims.get(aid)
+        raw = self.raw.get("browser_evaluate")
+        if not claim or raw is None or not self._wants_state(aid):
+            return None
+        sampled = self._sampled_state(aid, int(claim.get("call") or 0))
+        if sampled:  # taken when the page looked as the agent says it did, not now
+            claim["state"] = {"shown": sampled["shown"], "why": sampled["why"], "ref": self._state_ref(claim), "taken": sampled["taken"]}
+            return claim["state"]
+        ref = self._state_ref(claim)
+        if not ref:
+            return None
+        self.in_harness = True
+        try:
+            wait = self.raw.get("browser_wait_for")
+            if wait is not None:  # a panel slides in over about half a second
+                try:
+                    await wait(args={"time": 0.6}, tool_context=None)
+                except Exception:  # noqa: BLE001 - the reading is still worth taking
+                    pass
+            args = {"function": STATE_JS, "target": ref, "element": "the element of the check"}
+            t0 = time.monotonic()
+            try:
+                result = await raw(args=args, tool_context=None)
+            except Exception as exc:  # noqa: BLE001
+                result = {"content": [{"type": "text", "text": f"### Error\n{type(exc).__name__}: {str(exc)[:300]}"}], "isError": True}
+            self.add_call("browser_evaluate", {"target": ref, "function": "(state of the element)"}, result, int((time.monotonic() - t0) * 1000),
+                          harness=True)
+            if me.result_is_error(result):
+                return None
+            data = parse_state(me.result_text(result) or "")
+            if data is None:
+                return None
+            claim["state"] = {"shown": data["shown"], "why": str(data.get("why") or "")[:200], "ref": ref}
+            return claim["state"]
+        finally:
+            self.in_harness = False
 
     def record_observation(self, kind: str, text: str, call: int = 0) -> Dict[str, Any]:
         """Report something you saw that the case did not ask about but a person should know: `discrepancy` (the page contradicts
@@ -427,8 +654,14 @@ class CaseRecorder:
         def record_step(step: int, status: str, call: int = 0, note: str = "") -> dict:
             return rec.record_step(step, status, call, note)
 
-        def record_check(assertion: str, status: str, call: int = 0, quote: str = "", observed: str = "") -> dict:
-            return rec.record_check(assertion, status, call, quote, observed)
+        async def record_check(assertion: str, status: str, call: int = 0, quote: str = "", observed: str = "", ref: str = "") -> dict:
+            out = rec.record_check(assertion, status, call, quote, observed, ref)
+            if out.get("ok"):
+                aid = rec.assertion_ids.get(str(assertion or "").strip().upper())
+                state = await rec.read_state(aid) if aid else None
+                if state:
+                    out["page_state"] = f"code read the element: {'shown' if state['shown'] else 'not shown'} ({state['why']})"
+            return out
 
         def record_observation(kind: str, text: str, call: int = 0) -> dict:
             return rec.record_observation(kind, text, call)
@@ -485,7 +718,8 @@ def recording_toolset_class() -> Any:
 
         async def get_tools(self, readonly_context: Any = None) -> List[Any]:
             tools = await super().get_tools(readonly_context)
-            return [wrap_tool(t, self._recorder) for t in tools]
+            wrapped = [wrap_tool(t, self._recorder) for t in tools]  # also keeps each tool's raw call (`recorder.raw`)
+            return [t for t in wrapped if getattr(t, "name", "") not in HARNESS_TOOLS]
 
     return RecordingToolset
 
@@ -505,6 +739,9 @@ def wrap_tool(tool: Any, recorder: CaseRecorder) -> Any:
             if hit:
                 return recorder.refuse(name, args, f"a click on {label or args.get('element') or 'this control'!r} is a destructive action "
                                                    f"({hit!r} is on the deny list); the case is blocked", "destructive_click")
+        why = unproductive_call(name, args, recorder)
+        if why:
+            return recorder.refuse(name, args, why[0], why[1])
         t0 = time.monotonic()
         try:
             result = await original(args=args, tool_context=tool_context)
@@ -513,6 +750,8 @@ def wrap_tool(tool: Any, recorder: CaseRecorder) -> Any:
         rec = recorder.add_call(name, args, result, int((time.monotonic() - t0) * 1000))
         if name in NETWORK_AFTER and not recorder.in_harness:
             await recorder.read_network(rec)
+        if name in SAMPLE_AFTER and not recorder.in_harness:
+            await recorder.sample_states(rec)
         return model_view(result, rec, snapshot_chars())
 
     tool.run_async = run_async
@@ -523,11 +762,11 @@ def wrap_tool(tool: Any, recorder: CaseRecorder) -> Any:
 # ======================================================================================================================
 # the prompt
 # ======================================================================================================================
-_PLACEHOLDER = re.compile(r"\{\{\s*(?:(data|secret)\.([\w.\-]+)|(unique|run_id))\s*\}\}")
+_PLACEHOLDER = re.compile(r"\{\{\s*(?:(data|secret)\.([\w.\-]+)|(unique|run_id|chars:\d{1,4}))\s*\}\}")
 
 
 def resolve_template(text: Any, *, data: Dict[str, str], unique: str, run_id: str, secret_names: Sequence[str] = ()) -> Tuple[str, bool]:
-    """`{{data.x}}` -> the value, `{{unique}}`, `{{run_id}}` -> their values, `{{secret.x}}` -> the secret's NAME (the agent types the
+    """`{{data.x}}` -> the value, `{{unique}}`, `{{run_id}}` -> their values, `{{chars:N}}` -> N characters of filler text, `{{secret.x}}` -> the secret's NAME (the agent types the
     name; Playwright MCP types the value). Returns (text, uses_secret)."""
     used = False
 
@@ -538,6 +777,10 @@ def resolve_template(text: Any, *, data: Dict[str, str], unique: str, run_id: st
             return unique
         if special == "run_id":
             return run_id
+        if special and special.startswith("chars:"):
+            from src.qa_gen.agentic.models import filler_text
+
+            return filler_text(int(special.split(":", 1)[1]))
         if kind == "secret":
             used = True
             return name
@@ -553,19 +796,21 @@ def absolute_url(raw: str, base: str) -> str:
     return base.rstrip("/") + "/" + raw.lstrip("/")
 
 
+def target_words(t: Dict[str, Any]) -> str:
+    """The element as the executor can find it: what the live probe saw (role plus visible name, or the text it holds), else the
+    map's name. A name taken from a class ("nav-toggle button") is not on the page, so the probe's words win."""
+    live = t.get("live") if isinstance(t.get("live"), dict) else {}
+    return str(live.get("described") or t.get("name") or "")
+
+
 def _target_hint(case_step: Any, targets: Dict[str, Any]) -> str:
     """The element in words. No selector goes to the agent: it finds the element in the page's accessibility tree."""
     tid = getattr(case_step, "target", None)
     t = targets.get(str(tid)) if tid else None
     if not t:
         return str(tid or "")
-    bits = []
-    nm = t.get("name") or ""
-    if nm:
-        bits.append(f"the {nm}")
-    if t.get("kind"):
-        bits.append(f"({t['kind']})")
-    return " ".join(bits)
+    nm = target_words(t)
+    return f"the {nm}" if nm else ""
 
 
 def case_prompt(case: Any, *, base_url: str, data: Dict[str, str], unique: str, run_id: str, targets: Dict[str, Any],
@@ -585,6 +830,9 @@ def case_prompt(case: Any, *, base_url: str, data: Dict[str, str], unique: str, 
     if case.state_requirements or case.setup:
         L += ["## State and setup"] + [f"- {fill(p)}" for p in [*case.state_requirements, *case.setup]] + [""]
     L.append("## Steps (record each with record_step)")
+    L.append("(Find each element by its role and its visible name or text in the page snapshot. A word in brackets or a name like "
+             "nav-toggle is not on the page. If a name fits two elements, e.g. a mobile and a desktop copy, take the one that is "
+             "shown at this window size.)")
     for i, s in enumerate(case.steps, 1):
         line = f"{i}. {s.action}"
         if s.action == "goto" and s.url:
@@ -600,13 +848,27 @@ def case_prompt(case: Any, *, base_url: str, data: Dict[str, str], unique: str, 
         if s.note:
             line += f"  -- {fill(s.note)}"
         L.append(line)
+    seen_words: List[str] = []
+    for tid in dict.fromkeys([*(getattr(case.trace, "ui_target_ids", None) or []), *[str(x.target) for x in case.steps if x.target],
+                              *[str(a.target) for a in case.assertions if a.target]]):
+        t = targets.get(str(tid))
+        live = (t or {}).get("live") if isinstance((t or {}).get("live"), dict) else {}
+        w = str(live.get("described") or "")
+        if w and w not in seen_words:
+            seen_words.append(w + (" (off-screen until something opens it)" if live.get("hidden_by") else ""))
+    if seen_words:
+        L += ["", "## The elements this case uses, as a probe of the live page found them (before your run)",
+              "An element with no visible name is a real control: an icon-only button is `button [ref=..]` in the snapshot with only an "
+              "icon inside it. Pick it by where it is."] + [f"- {w}" for w in seen_words]
     L += ["", "## Checks (record each with record_check; the expected result is fixed, you only look)"]
     for a in case.assertions:
         exp = me.expected_text(a)
         line = f"- {a.id} [{a.kind}{', must NOT hold' if a.negate else ''}]"
+        if getattr(a, "after_step", None):
+            line += f" (look right after step {a.after_step}, before the next step)"
         t = targets.get(str(a.target)) if a.target else None
-        if t and t.get("name"):
-            line += f" on the {t['name']}"
+        if t and target_words(t):
+            line += f" on the {target_words(t)}"
         elif a.target:
             line += f" on {a.target}"
         if exp is not None:
@@ -617,6 +879,8 @@ def case_prompt(case: Any, *, base_url: str, data: Dict[str, str], unique: str, 
             line += f" (attribute {a.attribute})"
         if a.says:
             line += f" -- {fill(a.says)}"
+        if a.kind in ("visible", "hidden"):
+            line += " [give `ref` in record_check: the element's [ref=eNN] from a fresh snapshot; code reads its real state]"
         L.append(line)
     if case.cleanup:
         L += ["", "## Cleanup (do after the checks)"] + [f"- {fill(c)}" for c in case.cleanup]
@@ -657,7 +921,7 @@ async def _open_real(launch: Launch, recorder: CaseRecorder) -> Tuple[Dict[str, 
     params = StdioConnectionParams(server_params=StdioServerParameters(command=command, args=args, env=launch.env() or None,
                                                                           cwd=str(launch.workspace)),
                                    timeout=float(_env_int("QA_EXECUTOR_START_TIMEOUT", 180, 10)))
-    toolset = recording_toolset_class()(connection_params=params, tool_filter=list(ALLOWED_TOOLS), recorder=recorder)
+    toolset = recording_toolset_class()(connection_params=params, tool_filter=[*ALLOWED_TOOLS, *HARNESS_TOOLS], recorder=recorder)
     tools = {t.name: t for t in await toolset.get_tools()}
 
     async def close() -> None:
@@ -980,6 +1244,39 @@ def _ui_targets(run_dir: Path) -> Dict[str, Any]:
         return {}
 
 
+def setting_off_reason(case: Any, run_dir: Path) -> Optional[str]:
+    """A case whose every element is decided by an admin setting, and the live probe found none of them on the page: the setting is
+    off on this site (seen: the cookie notice banner of a store with cookie restriction off). Nothing can be tested there, so the case
+    is blocked with that reason, not run; a model asked to check a banner that is not on the page can only say it is absent."""
+    try:
+        data = json.loads((run_dir / "ui_map.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    tmap = {str(t.get("id")): t for t in data.get("targets") or [] if isinstance(t, dict)}
+    ids = [t for t in dict.fromkeys([getattr(s, "target", None) for s in case.steps] + [getattr(a, "target", None) for a in case.assertions])
+           if t and str(t) in tmap]
+    if not ids:
+        return None
+    dep = {str(x.get("target")): x for x in (data.get("validation") or {}).get("config_dependent") or [] if isinstance(x, dict)}
+
+    def conditions(i: Any) -> List[str]:  # what the code says decides whether the element is rendered at all
+        return [c.strip() for c in tmap[str(i)].get("shown_when") or [] if isinstance(c, str) and c.strip().startswith("if ")]
+
+    if any(str(i) not in dep and not conditions(i) for i in ids):
+        return None
+    if any((tmap[str(i)].get("live") or {}).get("count") or not (tmap[str(i)].get("live") or {}).get("matches_nothing") for i in ids):
+        return None  # the probe saw one of them, or did not look
+    settings = sorted({str(d.get("setting")) for i in ids for d in (dep.get(str(i)) or {}).get("defaults") or [] if d.get("setting")})
+    names = ", ".join(str(tmap[str(i)].get("name") or i) for i in ids)
+    if settings:
+        what = f"the admin setting {', '.join(settings)}"
+    else:
+        conds = list(dict.fromkeys(c[3:90] for i in ids for c in conditions(i)))[:2]
+        what = "the condition the code puts on it (" + "; ".join(conds) + ")"
+    return (f"not testable on this site: {what} appears not to hold on the live store (the live probe found none of: {names}); "
+            "turn it on, or run against a site where it is on")
+
+
 def _login(run_dir: Path, *, es: Any, ed: Any, profile: Any, base: str, settings: Any, exec_data: Any, run_id: str,
            runner: Optional[Callable[..., Any]]) -> Dict[str, Any]:
     """Log in once with `tools/testgen_runner/login.mjs` (a fixed script, not a generated test; secrets come from the
@@ -1085,6 +1382,10 @@ def execute_mcp(run_dir: Path, case_set: Any, *, settings: Any, base: str, allow
         case_row: Dict[str, Any]
         if dec.get("state") == "runnable" and profile and not login_ok:
             dec = es._verdict("blocked", f"login failed ({redact(login_info.get('reason') or 'no reason given')})", "high", blocked_kind="login")
+        if dec.get("state") == "runnable":
+            off = setting_off_reason(c, run_dir)
+            if off:
+                dec = es._verdict("blocked", off, "high", blocked_kind="setting_off")
         if dec.get("state") == "runnable":
             case_row = _run_one(c, run_dir, base=base, hosts=hosts, allow_writes=allow_writes, write_paths=write_paths, deny=deny,
                                 exec_data=exec_data, ed=ed, redact=redact, unique=unique, run_id=case_set.run_id, targets=targets,

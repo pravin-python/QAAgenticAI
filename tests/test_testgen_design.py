@@ -784,6 +784,20 @@ def test_a_target_that_is_a_code_file_or_a_css_class_check_is_rejected(repo):
     assert not [c for c in codes if c[0] == "step 2"]  # words are accepted
 
 
+def test_a_class_name_or_id_in_a_target_is_rejected_words_are_not(repo):
+    cs = _gate(repo, [_case("C1", steps=[{"action": "goto", "url": "/brands"},
+                                         {"action": "click", "target": "the Menu toggle button, class nav-toggle, in the header"},
+                                         {"action": "click", "target": "the close button .close-nav-button"},
+                                         {"action": "click", "target": "the Pre-order button (pre-order) in the header"},
+                                         {"action": "click", "target": "the Menu button in the header"}],
+                            assertions=[{"kind": "visible", "target": "the sidebar panel", "source": "task",
+                                         "ref": "filters brands by name"}])])
+    codes = [(p["item"], p["code"]) for p in cs.validation["problems"]]
+    assert ("step 2", "target_not_found") in codes and ("step 3", "target_not_found") in codes
+    assert not [c for c in codes if c[0] == "step 4"]
+    assert not [c for c in codes if c[0] == "step 5"]  # a hyphenated word in brackets is wording, unless the page's code uses it as a class
+
+
 # ----------------------------------------------------------------------------------------------------------------------
 # every clause of a requirement needs a check (seen on a real site: "marks it as active ... hiding the previous tab's
 # content" was covered by a case that only showed and hid one panel)
@@ -839,3 +853,90 @@ def test_probe_says_when_a_target_matched_once_but_the_requirement_talks_about_s
     assert out and out[0]["target"] == "T1" and "only 1 match" in out[0]["detail"]
     assert not fewer_live_than_implied(N(targets=[t]), {"targets": {"T1": {"count": 3}}}, {"R2": "switching between tab titles"})
     assert not fewer_live_than_implied(N(targets=[t]), res, {"R2": "Clicking the tab title opens its panel"})  # no plurality cue
+
+
+def test_a_click_that_opens_something_cites_the_script_not_only_markup_and_styles():
+    from src.qa_gen.agentic.context_checks import behaviour_handler_missing as f
+    from src.qa_gen.agentic.models import Requirement
+    req = Requirement(id="R2", text="Clicking the Menu toggle button opens the sidebar navigation panel", status="cited")
+    assert f(req, '<button class="nav-toggle">Menu</button>', ["app/design/x/templates/html/header.phtml", "web/css/source/_themeHeader.less"])
+    assert not f(req, '<button data-mage-init=\'{"toggle": 1}\'>', ["header.phtml"])
+    assert not f(req, "anything", ["web/js/menu.js"])
+    assert not f(Requirement(id="R1", text="The page shows the heading Brands", status="cited"), "<h1>Brands</h1>", ["a.phtml"])
+
+
+def test_two_opposite_checks_of_one_element_at_one_moment_are_rejected_a_toggle_with_after_step_is_not(repo):
+    toggle = [{"action": "goto", "url": "/brands"}, {"action": "click", "target": "the Search button in the brand form"},
+              {"action": "click", "target": "the Search button in the brand form"}]
+    both = [{"kind": "visible", "target": "the panel", "source": "task", "ref": "filters brands by name"},
+            {"kind": "hidden", "target": "the panel", "source": "task", "ref": "filters brands by name"}]
+    cs = _gate(repo, [_case("C1", steps=toggle, assertions=both)])
+    assert [p["item"] for p in _issue(cs, "C1", "contradictory_assertions")] == ["A2"]
+    fixed = [{**both[0], "after_step": 2}, {**both[1], "after_step": 3}]
+    cs = _gate(repo, [_case("C1", steps=toggle, assertions=fixed)])
+    assert not _issue(cs, "C1", "contradictory_assertions") and not _issue(cs, "C1", "after_step_out_of_range")
+    cs = _gate(repo, [_case("C1", steps=toggle, assertions=[{**both[0], "after_step": 9}])])
+    assert [p["item"] for p in _issue(cs, "C1", "after_step_out_of_range")] == ["A1"]
+
+
+def test_the_judge_cannot_call_a_toggle_a_contradiction_code_overrules_that_claim():
+    from src.qa_gen.agentic.design_checks import contradicting_pairs
+    from src.qa_gen.agentic.judge_claims import check_claim
+    toggle = _tc([{"action": "goto", "url": "/p"}, {"action": "click", "target": "the tab"}, {"action": "click", "target": "the tab"}],
+                 [{"kind": "visible", "target": "panel", "after_step": 2}, {"kind": "hidden", "target": "panel", "after_step": 3}])
+    claim = "A1 (visible) and A2 (hidden) contradict each other: the same panel cannot be visible and hidden."
+    assert not contradicting_pairs(toggle)
+    assert check_claim(claim, toggle, ["A1", "A2"], None, None, None)  # overruled, with the reason
+    same = _tc([{"action": "goto", "url": "/p"}, {"action": "click", "target": "the tab"}],
+               [{"kind": "visible", "target": "panel"}, {"kind": "hidden", "target": "panel"}])
+    assert contradicting_pairs(same) and check_claim(claim, same, ["A1", "A2"], None, None, None) is None
+
+
+def test_the_judge_cannot_hold_a_case_back_for_an_ambiguous_locator_the_executor_never_gets():
+    from types import SimpleNamespace as NS
+    from src.qa_gen.agentic.judge_claims import check_claim
+    case = _tc([{"action": "goto", "url": "/"}, {"action": "click", "target": "T2"}], [{"kind": "visible", "target": "T1", "after_step": 2}])
+    claim = "T2 locator matches multiple elements (ambiguous): the case clicks a button that may not be the intended opener."
+    one_shown = NS(targets=[NS(id="T2", live={"count": 2, "shown_count": 1, "described": 'button named "Menu"'}),
+                            NS(id="T1", live={"count": 2, "shown_count": 0, "described": 'container with "Contact Us"'})])
+    assert check_claim(claim, case, ["A1"], None, one_shown, None)  # overruled: one copy is shown, and the executor is given words
+    two_shown = NS(targets=[NS(id="T2", live={"count": 2, "shown_count": 2, "described": 'button named "Menu"'}), one_shown.targets[1]])
+    assert check_claim(claim, case, ["A1"], None, two_shown, None) is None  # two copies on screen at once: the claim stands
+    no_words = NS(targets=[NS(id="T2", live={"count": 2, "shown_count": 1}), one_shown.targets[1]])
+    assert check_claim(claim, case, ["A1"], None, no_words, None) is None
+
+
+def test_a_claim_that_asks_for_a_check_another_case_already_makes_is_overruled():
+    from types import SimpleNamespace as NS
+    from src.qa_gen.agentic.judge_claims import check_claim
+    case = _tc([{"action": "goto", "url": "/"}], [{"kind": "visible", "target": "x"}])
+    case.id = "C2"
+    other = _tc([{"action": "goto", "url": "/"}], [{"kind": "hidden", "target": "x"}])
+    other.id = "C5"
+    cs = NS(cases=[case, other])
+    text = "The case does not verify that the sidebar is hidden on page load. R1 is covered by C5, but C2 does not include that check."
+    assert check_claim(text, case, ["A1"], cs, None, None)
+    assert check_claim(text.replace("C5", "C9"), case, ["A1"], cs, None, None) is None
+
+
+# ---- `{{chars:N}}`: a long boundary value is written by code, never typed out by the model ------------------------------
+def test_chars_placeholder_is_a_generated_value_of_the_exact_length():
+    from src.qa_gen.agentic import design_checks as dc
+    from src.qa_gen.agentic.models import CHARS_PLACEHOLDER, filler_text
+
+    assert len(filler_text(129)) == 129 and len(set(filler_text(129))) > 1, "not one repeated character"
+    assert filler_text(0) == "" and CHARS_PLACEHOLDER.fullmatch("{{chars:128}}")
+    m = dc.PLACEHOLDER.fullmatch("{{chars:129}}")
+    assert m and m.group(3) == "chars:129"
+
+
+def test_chars_placeholder_resolves_in_the_executor_prompt_and_counts_for_the_boundary_obligation():
+    from src.qa_gen.agentic import mcp_exec
+    from src.qa_gen.agentic.obligations import Obligation, _boundary_hit, _fills
+
+    text, used = mcp_exec.resolve_template("{{chars:129}}", data={}, unique="u", run_id="r")
+    assert len(text) == 129 and not used
+    case = {"steps": [{"action": "fill", "data": "{{chars:129}}"}, {"action": "fill", "data": "{{unique}}"}]}
+    assert [len(x) for x in _fills(case)] == [129], "{{unique}} stays out, {{chars:N}} counts as N characters"
+    o = Obligation(requirement_id="R1", type="boundary", kind="limit_above", level="must", title="t", data={"length": 129})
+    assert _boundary_hit(o, _fills(case)) is True

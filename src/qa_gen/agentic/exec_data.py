@@ -40,8 +40,8 @@ SECRET_ENV_PREFIX = "TESTGEN_SECRET_"
 MIN_SECRET_LEN = 4  # shorter values are redacted as whole words only
 COMMON_SHORT_TOKENS = frozenset({"0", "1", "true", "false", "yes", "no", "on", "off", "null", "none", "nil", "y", "n"})
 
-_PLACEHOLDER = re.compile(r"\{\{\s*(?:(data|secret)\.([\w.\-]+)|(unique|run_id))\s*\}\}")
-_ANY_PLACEHOLDER = r"\{\{\s*(?:(?:data|secret)\.[\w.\-]+|unique|run_id)\s*\}\}"
+_PLACEHOLDER = re.compile(r"\{\{\s*(?:(data|secret)\.([\w.\-]+)|(unique|run_id|chars:\d{1,4}))\s*\}\}")
+_ANY_PLACEHOLDER = r"\{\{\s*(?:(?:data|secret)\.[\w.\-]+|unique|run_id|chars:\d{1,4})\s*\}\}"
 _WHOLE_PLACEHOLDER = re.compile(r"^\{\{\s*(data|secret)\.([\w.\-]+)\s*\}\}$")
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _NAME = re.compile(r"^[\w.\-]+$")

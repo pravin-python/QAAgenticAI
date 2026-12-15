@@ -13,6 +13,64 @@ const hosts = new Set((cfg.hosts || []).map((h) => h.toLowerCase()));
 const out = { pages: {}, targets: {} };
 const NAV_MS = Number(process.env.PROBE_NAV_MS || 60000);
 
+// Which of a locator's matches does a visitor see at this window size? Playwright's isVisible() is true for an element with a
+// box, even one parked off-screen (`right:-475px`, a drawer waiting to slide in) or at opacity 0, and the first match is not the
+// only one (a header often has a mobile copy and a desktop copy of the same control). Per match: no display:none or
+// opacity:0 on it or an ancestor, visibility not hidden, a box, and a box that overlaps the window (sideways or above it;
+// below the fold still counts: a visitor scrolls to it).
+// What a person would call the element: role, visible name or alt text, or the text it holds. The executor finds elements in the
+// page's accessibility tree, where class names do not exist, so the case needs words from there.
+function describeEl(el) {
+  const clean = (v) => (v || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+  const tag = el.tagName.toLowerCase();
+  const roles = { a: 'link', button: 'button', select: 'combobox', textarea: 'textbox', img: 'image', nav: 'navigation', ul: 'list', ol: 'list',
+    li: 'listitem', form: 'form', table: 'table', header: 'banner', footer: 'contentinfo', aside: 'complementary', main: 'main', h1: 'heading',
+    h2: 'heading', h3: 'heading', h4: 'heading', h5: 'heading', h6: 'heading', label: 'label', section: 'region', dialog: 'dialog' };
+  let role = el.getAttribute('role') || roles[tag] || '';
+  if (tag === 'input') role = { checkbox: 'checkbox', radio: 'radio', submit: 'button', button: 'button', search: 'searchbox' }[el.type] || 'textbox';
+  const labelled = el.getAttribute('aria-labelledby');
+  const byId = labelled ? clean(labelled.split(/\s+/).map((i) => (document.getElementById(i) || {}).textContent || '').join(' ')) : '';
+  const img = el.querySelector('img[alt]');
+  const own = el.getAttribute('aria-label') || byId || (tag === 'img' ? el.getAttribute('alt') : '') || el.getAttribute('title')
+    || el.getAttribute('placeholder') || (img && img.getAttribute('alt')) || '';
+  const text = clean(el.innerText || el.textContent);
+  const interactive = ['button', 'link', 'textbox', 'checkbox', 'radio', 'combobox', 'searchbox', 'tab', 'menuitem', 'image', 'heading'].includes(role);
+  // a control pinned to the window (a scroll-to-top button, a chat bubble) is not "inside" the heading that happens to precede it in the DOM
+  let pinned = '';
+  for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+    const ps = getComputedStyle(n).position;
+    if (ps === 'fixed') {
+      const r = el.getBoundingClientRect();
+      pinned = ((r.top + r.bottom) / 2 > window.innerHeight / 2 ? 'bottom' : 'top') + ' ' + ((r.left + r.right) / 2 > window.innerWidth / 2 ? 'right' : 'left');
+      break;
+    }
+  }
+  let within = '';
+  if (!pinned && !clean(own) && !(interactive && text)) {
+    for (let n = el.parentElement, i = 0; n && i < 5 && !within; n = n.parentElement, i++) {
+      const h = n.querySelector('h1,h2,h3,h4,h5,h6');
+      if (h && clean(h.textContent)) within = clean(h.textContent);
+    }
+  }
+  return { role, name: clean(own) || (interactive ? text : ''), text: interactive ? '' : text, within, pinned };
+}
+
+const shownFlags = (loc) => loc.evaluateAll((els) => els.slice(0, 12).map((el) => {
+  const r = el.getBoundingClientRect();
+  const fixed = getComputedStyle(el).position === 'fixed';
+  for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+    const cs = getComputedStyle(n);
+    if (cs.display === 'none' || (n === el && cs.visibility === 'hidden') || parseFloat(cs.opacity) === 0) return false;
+    if (n !== el && !fixed && (cs.overflowX !== 'visible' || cs.overflowY !== 'visible')) {  // clipped by a collapsed container
+      const a = n.getBoundingClientRect();
+      if (a.width < 1 || a.height < 1 || r.right <= a.left || r.left >= a.right || r.bottom <= a.top || r.top >= a.bottom) return false;
+    }
+  }
+  if (r.width < 1 || r.height < 1) return false;
+  return r.right > 1 && r.bottom > 1 && r.left < window.innerWidth - 1;
+})).catch(() => []);
+const anyShown = async (loc) => (await shownFlags(loc)).some(Boolean);
+
 const browser = await chromium.launch({ headless: true });
 try {
   for (const pg of cfg.pages || []) {
@@ -42,17 +100,23 @@ try {
       try {
         const loc = new Function('page', `return (${t.locator.replace(/^page\./, 'page.')});`)(page);
         rec.count = await loc.count();
-        rec.visible = rec.count > 0 && (await loc.first().isVisible());
-        if (rec.visible) rec.disabled = await loc.first().isDisabled().catch(() => false);
+        const flags = rec.count > 0 ? await shownFlags(loc) : [];
+        const at = flags.indexOf(true);
+        rec.visible = at >= 0;
+        if (rec.count > 1) { rec.shown_count = flags.filter(Boolean).length; rec.checked_matches = flags.length; }
+        if (rec.visible) rec.disabled = await loc.nth(at).isDisabled().catch(() => false);
+        if (rec.count > 0) rec.described = await loc.nth(Math.max(at, 0)).evaluate(describeEl).catch(() => null);
         if (rec.count > 0 && !rec.visible) {
           rec.hidden_by = await loc.first().evaluate((el) => {
             for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
               const cs = getComputedStyle(n);
               if (cs.display === 'none') return `display:none on <${n.tagName.toLowerCase()}${n.id ? '#' + n.id : ''}${n.className && typeof n.className === 'string' ? '.' + n.className.trim().split(/\s+/).join('.') : ''}>`;
               if (cs.visibility === 'hidden') return 'visibility:hidden';
-              if (cs.opacity === '0') return 'opacity:0';
+              if (parseFloat(cs.opacity) === 0) return 'opacity:0';
             }
-            return 'zero size or off-screen';
+            const r = el.getBoundingClientRect();
+            if (r.width < 1 || r.height < 1) return 'zero size';
+            return `off-screen (box at x ${Math.round(r.left)}..${Math.round(r.right)} in a ${window.innerWidth}px window)`;
           }).catch(() => null);
           // a visible control that mentions the same words as the hidden element or its ancestors; click it and look again
           const tokens = (t.tokens || []).map((x) => x.toLowerCase());
@@ -61,6 +125,7 @@ try {
             els.forEach((el, i) => {
               const r = el.getBoundingClientRect(); const cs = getComputedStyle(el);
               if (r.width < 4 || r.height < 4 || cs.visibility === 'hidden' || cs.display === 'none') return;
+              if (!(r.right > 1 && r.bottom > 1 && r.left < window.innerWidth - 1)) return;  // parked off-screen: not a control a visitor can click
               const hay = [el.id, el.className && el.className.toString(), el.getAttribute('title'), el.getAttribute('aria-label'),
                 el.getAttribute('aria-controls'), el.getAttribute('data-target'), el.getAttribute('href'), el.textContent].join(' ').toLowerCase();
               const hit = toks.filter((k) => hay.includes(k)).length;
@@ -74,7 +139,7 @@ try {
             try {
               await page.locator('a, button, [role=button], [data-toggle], [aria-controls]').nth(c.i).click({ timeout: 3000 });
               await page.waitForTimeout(700);
-              if (await loc.first().isVisible()) {
+              if (await anyShown(loc)) {
                 rec.reveal = { click: c.id ? `#${c.id}` : `${c.tag}${c.cls ? '.' + c.cls : ''}`, label: c.title || c.cls, verified: true };
                 break;
               }
@@ -99,7 +164,7 @@ try {
           const r = out.targets[t.id];
           if (r.reveal) continue;
           const loc = new Function('page', `return (${t.locator});`)(page);
-          if ((await loc.count()) > 0 && (await loc.first().isVisible())) {
+          if ((await loc.count()) > 0 && (await anyShown(loc))) {
             r.reveal = { click: sel, label: '', verified: true, found_by: 'sibling opener' };
             r.hidden_by = r.hidden_by || (r.count === 0 ? 'not in the accessible page until opened' : 'hidden');
             r.count = Math.max(r.count, 1);
@@ -112,7 +177,7 @@ try {
             for (const alt of [...(t.alternatives || []), ...derived]) {  // a locator that finds exactly one visible element
               try {
                 const al = new Function('page', `return (${alt});`)(page);
-                if ((await al.count()) === 1 && (await al.first().isVisible())) {
+                if ((await al.count()) === 1 && (await anyShown(al))) {
                   r.working_locator = alt; r.reveal = { click: sel, label: '', verified: true, found_by: 'sibling opener' };
                   r.count = 1; r.disabled = await al.first().isDisabled().catch(() => false);
                   break;
@@ -139,7 +204,7 @@ try {
           for (const c of tries) {
             try {
               const al = new Function('page', `return (${c.locator});`)(page);
-              if ((await al.count()) === 1 && (!wantVisible || (await al.first().isVisible()))) { found = c; break; }
+              if ((await al.count()) === 1 && (!wantVisible || (await anyShown(al)))) { found = c; break; }
             } catch { /* next */ }
           }
           if (found) break;
@@ -148,7 +213,7 @@ try {
           const al = new Function('page', `return (${found.locator});`)(page);
           r.working_locator = found.locator; r.working_from = found.from;
           if (found.candidate !== undefined) r.candidate = found.candidate;
-          r.count = 1; r.visible = await al.first().isVisible().catch(() => false);
+          r.count = 1; r.visible = await anyShown(al);
           if (r.visible) r.disabled = await al.first().isDisabled().catch(() => false);
           delete r.matches_nothing;
         } else {

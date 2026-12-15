@@ -862,9 +862,20 @@ def _case_type(case: Any) -> str:
 
 
 def _fills(case: Any) -> List[str]:
-    """The literal values the case types (generated `{{...}}` values left out)."""
-    return [str(_get(s, "data")) for s in _get(case, "steps") or []
-            if _get(s, "action") in ("fill", "type") and _get(s, "data") is not None and "{{" not in str(_get(s, "data"))]
+    """The literal values the case types (`{{chars:N}}` counts as N characters; other generated `{{...}}` values are left out)."""
+    from src.qa_gen.agentic.models import CHARS_PLACEHOLDER, filler_text
+
+    out: List[str] = []
+    for s in _get(case, "steps") or []:
+        d = _get(s, "data")
+        if _get(s, "action") not in ("fill", "type") or d is None:
+            continue
+        m = CHARS_PLACEHOLDER.fullmatch(str(d).strip())
+        if m:
+            out.append(filler_text(int(m.group(1))))
+        elif "{{" not in str(d):
+            out.append(str(d))
+    return out
 
 
 def _boundary_hit(o: Obligation, fills: List[str]) -> Optional[bool]:
@@ -1007,6 +1018,13 @@ def check_coverage(cases: Sequence[Any], obligations: Sequence[Any],
             if _case_type(c) != o.type:
                 warnings.append({"case": cid, "code": "covers_type_mismatch", "item": oid,
                                  "detail": f"case type {_get(c, 'type')!r} covers a {o.type} obligation"})
+            if o.kind == "positive_flow" and _case_type(c) in ("ui", "a11y"):
+                # the main flow of a requirement is a behaviour: a case about what is shown or named is not that case
+                warnings.append({"case": cid, "code": "positive_flow_needs_functional_case", "item": oid,
+                                 "detail": f"{oid} is the requirement's main flow; a {_case_type(c)} case does not cover it. Write a "
+                                           "`functional` case that does what the requirement says and checks the outcome (keep this "
+                                           "one as an extra check, or retype it `functional` if it already does that)"})
+                continue
             covered[oid].append(cid)
     explained: Dict[str, str] = {}
     for o in obls:

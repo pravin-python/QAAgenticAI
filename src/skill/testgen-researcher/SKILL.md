@@ -35,6 +35,16 @@ expected value you give must come from the task or from code you read.
    - A Magento action named by a PHP reserved word lives in `<Name>Action.php`: `/newsletter/subscriber/new/` is `Controller/Subscriber/NewAction.php`.
 5. **`not_ui_testable`:** parts of the task no storefront page reaches (cron jobs, emails sent in the background, admin-only config), each with the reason.
 
+## A click that opens, closes or toggles something
+
+When the task says a click opens, closes, expands or hides something (a menu, a sidebar, a drawer, a tab, a popup):
+- Cite the **script that reacts to the click** for that requirement: a `.js` file, a `data-mage-init` / `x-magento-init` / `data-bind`
+  line, or a handler that adds or removes a class. The markup says what is clicked; the script says what happens.
+- A stylesheet (`.less`, `.css`) is not that. Cite it only for what it states about the start (a panel parked at `right:-475px`
+  explains "hidden on load"); never a hover colour or an unrelated `display:none`.
+- In `page_should.do` name the element that changes ("the sidebar panel", "the open tab's content"), as a user sees it.
+- Find the script with `search` on the class or id of the clicked element, then on the class it toggles.
+
 ## Expected behaviour written by the user
 
 The task may end with a part headed `Expected behaviour (written by the user):`. It is part of the task:

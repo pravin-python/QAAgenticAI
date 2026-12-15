@@ -93,6 +93,12 @@ A case with `bad_assertions` or `priority_ok: false` cannot be approved (code tu
   setting is on, a widget whose templates no target uses, an ambiguous locator, a template not on the page) may test the
   wrong element or a branch the default store does not show. When the warning decides the case's outcome: `revise` and
   name the doubt; when the case already states it (the precondition names the setting), it may pass.
+- **A locator is not what the executor uses.** The executor never sees a locator: it finds each element in the page's accessibility
+  tree by the words the live probe found (`live.described`: role plus visible name, or the text the element holds). Do not
+  `revise` a case because a locator "matches several elements" when `live.shown_count` is 0 or 1 (a mobile copy and a desktop copy
+  are the usual cause); do it only when two copies are shown at once (`live.shown_count` above 1) or `live.described` is empty.
+- **Another case already checks it.** Do not `revise` a case for lacking a check that another case of this set makes (for
+  example the state on page load, when a case of its own covers it). One case, one behaviour.
 - **Values the case entered itself.** `values_the_case_entered_itself` lists expected values that hold a value the case
   typed, selected, clicked or put in a URL itself. The code accepted the value without a source and checked only the
   text around it. Check that the cited lines really show that value back: the parameter echoed into the page or the URL
@@ -108,7 +114,9 @@ A case with `bad_assertions` or `priority_ok: false` cannot be approved (code tu
   false. Only say it when the template shows the clicked element is a different, inner or outer, element.
 - **A toggle is not a contradiction.** A "visible" check after the first click and a "hidden" check after the second click
   of the same element are the open / close behaviour the code implements (a handler that checks `hasClass('active')`).
-  Two checks are contradictory only when they claim opposite things about the same state at the same moment.
+  Two checks are contradictory only when they claim opposite things about the same state at the same moment: the same element,
+  the same `after_step` (a check without one is made after the last step). Code already rejects such a pair, so do not report
+  a contradiction between checks that have different `after_step` values: the case is not contradictory and code will overrule you.
 - **Every clause.** Split each requirement into its clauses ("marks it as active", "displays its content", "hides the
   previous content") and check that some case has an assertion for each. A clause nobody checks goes to
   `coverage_gaps`. A clause about "the previous / another" element needs a case that first opens one element and then

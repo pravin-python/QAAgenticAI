@@ -23,6 +23,26 @@ PROBE_TIMEOUT_S = 600
 _GENERIC = {"input", "text", "form", "button", "field", "element", "header", "main", "wrapper", "container", "content", "icon", "page"}
 
 
+def describe_in_words(d: Any) -> str:
+    """The element as a person sees it (`button named "Menu"`, `region that contains the text "Contact Us"`) from the probe's description.
+    This is what the executor is told: class names are not on the page, so a name made of one finds nothing."""
+    if not isinstance(d, dict):
+        return ""
+    role = str(d.get("role") or "").strip()
+    name = str(d.get("name") or "").strip()
+    text = str(d.get("text") or "").strip()
+    within = str(d.get("within") or "").strip()
+    if name:
+        return f'{role or "element"} named "{name}"'
+    if text:
+        return f'{role or "container"} that contains the text "{text[:40]}"'
+    base = f'{role or "element"} with no visible name or text (probably an icon only)'
+    pinned = str(d.get("pinned") or "").strip()
+    if pinned:  # fixed to the window: it is not in any section of the page, so no heading helps find it
+        return f"{base}, fixed to the {pinned} of the window (not inside any section of the page)"
+    return f'{base}, inside the part headed "{within}"' if within else base
+
+
 def _tokens(target: Any) -> List[str]:
     """Words that tie an opener to the hidden element: ids and classes in its locator, and its name."""
     words = re.findall(r"[A-Za-z][A-Za-z0-9]{3,}", " ".join([target.locator or "", target.name or ""]).replace("-", " ").replace("_", " "))
@@ -193,8 +213,11 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
                 t.live = {"probe_error": str(rec.get("error"))[:200]} if rec and rec.get("error") else {}
             continue
         t.note = re.sub(r"\s*LIVE PROBE:.*$", "", t.note or "") or None  # a note from an earlier probe is stale
-        t.live = {k: rec[k] for k in ("count", "visible", "hidden_by", "reveal", "reveal_candidates", "disabled", "matches_nothing") if rec.get(k) not in (None, [], "")}
+        t.live = {k: rec[k] for k in ("count", "visible", "shown_count", "checked_matches", "hidden_by", "reveal", "reveal_candidates", "disabled", "matches_nothing") if rec.get(k) not in (None, [], "")}
         t.live["visible"] = bool(rec.get("visible"))
+        words = describe_in_words(rec.get("described"))
+        if words:
+            t.live["described"] = words
         rules = live_rules(rec.get("attrs"))
         if rules:  # the validation the live element carries (its template may compute it): kept for the facts
             t.live["validation_rules"] = rules
@@ -233,11 +256,18 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
             if t.id == f["target"] and "LIVE PROBE: only 1" not in (t.note or ""):
                 t.note = ((t.note + " ") if t.note else "") + f["detail"]
     for t in m.targets:  # a click target that matched several elements is not one thing: say so
-        n = (res.get("targets") or {}).get(t.id, {}).get("count") or 0
+        rec = (res.get("targets") or {}).get(t.id, {})
+        n = rec.get("count") or 0
         if n > 1 and (t.kind or "") in {"button", "link", "field", "element"} and "LIVE PROBE: matched" not in (t.note or ""):
-            t.note = ((t.note + " ") if t.note else "") + (
-                f"LIVE PROBE: matched {n} elements on the page, not one. Name the one the case needs (its role, visible "
-                "name and where it is) instead of relying on this target's text or locator.")
+            shown = rec.get("shown_count")
+            if shown is not None and 0 < shown < n:
+                t.note = ((t.note + " ") if t.note else "") + (
+                    f"LIVE PROBE: matched {n} elements, only {shown} shown in a 1280 px wide window (the others are hidden or off-screen, "
+                    "e.g. a mobile copy and a desktop copy). Name the shown one: its visible name and where it is in the header or page.")
+            else:
+                t.note = ((t.note + " ") if t.note else "") + (
+                    f"LIVE PROBE: matched {n} elements on the page, not one. Name the one the case needs (its role, visible "
+                    "name and where it is) instead of relying on this target's text or locator.")
     live_msgs = add_live_messages(m, run_dir, res)
     absent = requirements_absent_live(m, res)
     for rid in absent:

@@ -318,7 +318,8 @@ def render_md(cs: CaseSet) -> str:
         if c.assertions:
             out += ["", "Expected:", ""]
             for a in c.assertions:
-                out.append(f"- {a.id}: {a.says or a.kind} [{a.source}: {a.ref}]")
+                when = f" (after step {a.after_step})" if a.after_step else ""
+                out.append(f"- {a.id}: {a.says or a.kind}{when} [{a.source}: {a.ref}]")
         if c.data_generated:
             out.append(f"\nGenerated data (not from the user's test data): {', '.join(c.data_generated)}")
         probs = c.review.get("gate_problems") or []
@@ -489,8 +490,13 @@ def _finish(cs: CaseSet, judged: Optional[Dict[str, Any]], stage: Dict[str, Any]
 
 def _content(cs: CaseSet, case_id: str) -> str:
     c = next((c for c in cs.cases if c.id == case_id), None)
-    return "" if c is None else json.dumps(c.model_dump(exclude={"review", "expected", "data_generated"}), sort_keys=True,
-                                           default=str)
+    if c is None:
+        return ""
+    d = c.model_dump(exclude={"review", "expected", "data_generated"})
+    for a in d.get("assertions") or []:  # a field that is not set is not part of the content (hashes of older runs stay valid)
+        if a.get("after_step") is None:
+            a.pop("after_step", None)
+    return json.dumps(d, sort_keys=True, default=str)
 
 
 def content_hash(cs: CaseSet, case_id: str) -> str:

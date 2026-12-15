@@ -192,3 +192,33 @@ def test_a_failed_probe_is_recorded_and_a_target_it_could_not_check_loses_its_ol
     res = live_probe.record_probe_failure(run, "node missing")
     m = UiMap.model_validate(json.loads((run / "ui_map.json").read_text()))
     assert res == {"ok": False, "error": "node missing"} and m.validation["live"] == {"ok": False, "error": "node missing"}
+
+
+def test_a_target_with_a_hidden_copy_is_told_how_many_matches_are_shown_and_an_off_screen_panel_stays_hidden(tmp_path):
+    m = UiMap(run_id="r", project="p", kb={}, stage={}, targets=[
+        UiTarget(id="T1", page="/", kind="button", name="Menu toggle", locator="page.locator('button.nav-toggle')", code=["a.phtml:1-2@abc"]),
+        UiTarget(id="T2", page="/", kind="element", name="sidebar", locator="page.locator('.sidebar')", code=["a.phtml:1-2@abc"])])
+    write_map(m, tmp_path)
+
+    def fake(cfg, out):
+        Path(out).write_text(json.dumps({"pages": {"/": {"status": 200}}, "targets": {
+            "T1": {"count": 2, "visible": True, "shown_count": 1, "checked_matches": 2},
+            "T2": {"count": 1, "visible": False, "hidden_by": "off-screen (box at x 1280..1755 in a 1280px window)"}}}))
+
+    res = live_probe.run_probe(tmp_path, "https://shop.test", ["shop.test"], runner=fake)
+    got = UiMap.model_validate(json.loads((tmp_path / "ui_map.json").read_text()))
+    t1, t2 = got.targets[0], got.targets[1]
+    assert "matched 2 elements, only 1 shown in a 1280 px wide window" in (t1.note or "")
+    assert t1.live["shown_count"] == 1 and t1.live["visible"] is True
+    assert res["hidden_on_load"] == ["T2"] and "off-screen" in t2.live["hidden_by"]
+
+
+def test_the_probe_describes_an_element_the_way_a_person_names_it():
+    from src.qa_gen.agentic.live_probe import describe_in_words as w
+    assert w({"role": "button", "name": "Menu", "text": "", "within": ""}) == 'button named "Menu"'
+    assert w({"role": "", "name": "", "text": "Contact Us 184 Main Rd", "within": ""}).startswith('container that contains the text "Contact Us')
+    assert "no visible name" in w({"role": "button", "name": "", "text": "", "within": "Contact Us"}) and '"Contact Us"' in w({"role": "button", "within": "Contact Us"})
+    pinned = w({"role": "link", "name": "", "text": "", "within": "", "pinned": "bottom right"})
+    assert "fixed to the bottom right of the window" in pinned and "headed" not in pinned
+    assert "headed" not in w({"role": "link", "within": "TurtleWax >>>", "pinned": "bottom right"})
+    assert w(None) == ""

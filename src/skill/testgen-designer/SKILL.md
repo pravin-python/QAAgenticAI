@@ -30,6 +30,12 @@ Every assertion has a `source` and a `ref`:
   Set `"source": "task"` and `"ref": "<the goal words from the task, e.g. 'search box is visible'>"` — no KB citation needed.
   Example: checking that the search form appears after clicking the icon → `"source": "task", "ref": "search"` (a word from the task).
 
+**When a check is made: `after_step`.** Every check is made after the last step unless you say otherwise. Add
+`"after_step": N` (1-based) to make it right after step N. A toggle case needs it: open the panel (step 2), check it is
+visible (`"after_step": 2`), close it (step 3), check it is hidden (`"after_step": 3`). Two checks of one element at one
+moment (visible and hidden, both after the last step) cannot both hold: code rejects the case. A check on the state before
+any click (hidden on load) is `"after_step": 1` (right after the `goto`).
+
 Easiest: **name the fact**. `{"kind": "text_contains", "target": "T5", "fact": "F1a2b3c4"}` - code fills `expected`
 (the fact's text, cut before a `%1` placeholder), `source` and `ref`. Leave `expected` empty when you name a fact; if you
 write it, it must be the fact's text.
@@ -71,13 +77,21 @@ explains that obligation only, never the whole requirement; leave out `obligatio
 requirement cannot be tested. The obligation id decides the requirement: a `requirement_id` that disagrees with it is
 overridden. The checker reports every `must` obligation left without a case or a reason.
 
+## Behaviour first, then how it looks
+
+Every task gets **functional cases** (do what the requirement says, check the outcome the code produces, then the wrong-input,
+empty and limit paths as `negative` and `boundary` cases) **and** the `ui` / `a11y` cases its obligations ask for (what is shown or
+hidden, accessible names, keyboard). Never answer a task with `ui` / `a11y` cases alone: a requirement's `positive_flow` is covered
+only by a `functional` case, and the checker counts it as not covered otherwise. This holds for any kind of task (a form, a search, a
+cart, a menu, a tab).
+
 ## Test types: when to write which
 
 | type | when | how |
 |---|---|---|
 | `functional` | every requirement's main flow (`positive_flow`) | do what the requirement says and check the outcome the code produces; a result that needs store data uses the user's test data or states the data (see below) |
 | `negative` | a message for wrong input, no match, an error, a validation rule (`message_on_*`, `validation_rule`) | create the condition, check the message fact; a client-side rule message comes from `form_rules` |
-| `boundary` | an input limit (`limit_below`, `limit_at`, `limit_above`) | enter exactly the length or value in the obligation's `data` (a generated string of that length is fine) and check the behaviour on each side; cite the limit's line (its fact) |
+| `boundary` | an input limit (`limit_below`, `limit_at`, `limit_above`) | enter exactly the length or value in the obligation's `data`; for a length write `{{chars:N}}` (N = the length, e.g. `{{chars:129}}`) — code makes the text, **never type a long run of characters yourself** and check the behaviour on each side; cite the limit's line (its fact) |
 | `regression` | change mode (`changed_behaviour`) | check the new behaviour of the changed lines, and that the old one is gone |
 | `ui` | an element shown or hidden by a state (`state_hidden_without`, `state_shown_with`), a hidden element a trigger reveals (`toggle_reveals`) | create or omit the state (a URL parameter, a submitted form, a click) and check `visible` / `hidden` |
 | `a11y` | a field or button needs an accessible name (`accessible_name`, `label_present`), a form must submit from the keyboard (`keyboard_submit`) | `accessible_name` with the label text from code (a label, aria-label, title or placeholder fact), or without `expected` to check a name exists; press `Enter` in the field and check the same outcome as clicking the button; `focused` after opening a hidden form |
@@ -155,7 +169,17 @@ A case for a list narrowed by a value checks the narrowing itself, not just the 
      live page's accessibility tree. **Never write a selector** (`#id`, `.class`, `page.locator(...)`, XPath): it is
      rejected. A map target id (`T1`) is still accepted and reads as that target's name, but a map locator is only a
      hint and may be wrong; take the element's words from the template (its label, `aria-label`, button text) and the
-     opener from the code that binds the click;
+     opener from the code that binds the click. **No class names or ids either**, not even in brackets ("the Menu toggle
+     button (nav-toggle)"): the page the executor reads has roles, visible names and text, never classes, so a class name
+     only sends it searching for something that is not there. A name in the map that is a class (`nav-toggle`,
+     `close-nav-button`) is code, not words: say what a person sees ("the Menu button in the header", "the X button in
+     the sidebar panel"). A control that has no visible text is named by its icon and place ("the close (X) icon at the top
+     of the sidebar panel");
+   - a panel, drawer or dialog has no name of its own: name it by **what it contains**, taken from the template ("the sidebar panel
+     with the heading Contact Us and the Follow Us On Social links"), so the executor can tell which container you mean. Do the
+     same for the "hidden" check before the click;
+   - when a name fits two elements (the target's `LIVE PROBE` note says "matched N elements, only M shown"), name the one shown
+     at a 1280 px window by where it is ("the Menu button in the desktop header bar, the one with the label"), not the hidden copy;
    - follow the target's `navigation` first (a hidden form opened by a trigger: click that trigger target first);
    - create the target's `state` / `shown_when` before you check it (an element shown only when the URL has a parameter:
      open the page with it, or submit the form that sets it);
@@ -185,7 +209,7 @@ A case for a list narrowed by a value checks the narrowing itself, not just the 
    path (`<section>/<group>/<field>`) or at least its last two parts. Prefer the page of the default branch. A setting with
    no default is OFF unless someone set it.
 5. Test data: use the user's values first (`{{data.NAME}}`) — only names declared in the DATA block below.
-   A secret only as `{{secret.NAME}}`. A value you invent must be a plain string or `{{unique}}` / `{{run_id}}`.
+   A secret only as `{{secret.NAME}}`. A value you invent must be a short plain string, `{{unique}}` / `{{run_id}}`, or `{{chars:N}}` (a text of exactly N characters, for a length limit; never write a long literal).
    **Never write `{{data.X}}` for a name that is not in the DATA block** — the checker replaces unknown names with
    `{{unique}}` automatically, but that changes the case meaning.  A case that writes data (`writes_data: true`) needs
    `cleanup` steps or `{{unique}}` / `{{run_id}}` data (a `{{data.NAME}}` value is fixed, so it does not count).

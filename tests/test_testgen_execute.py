@@ -292,3 +292,29 @@ def test_write_paths_hold_the_settings_and_every_login_url():
     prof = AuthProfile(name="shop", login_url="https://shop/customer/account/login/", user="{{secret.u}}", password="{{secret.p}}")
     got = ex.write_paths(ExecSettings(write_paths=["/search"]), SimpleNamespace(auth_profiles={"shop": prof}))
     assert got == ["/customer/account/login", "/search"]
+
+
+def test_cases_the_executor_did_not_finish_are_an_executor_problem_not_a_test_defect():
+    from src.qa_gen.agentic.report import next_steps, render_report
+
+    c1, c2 = mk_case("C1"), mk_case("C2")
+    cs = CaseSet(run_id="r", project="p", kb={}, stage={}, cases=[c1, c2], requirements=[{"id": "R1", "text": "x"}])
+    rows = [{"id": "C1", "title": c1.title, "verdict": "pass", "reason": "ok", "requirement_ids": ["R1"]},
+            {"id": "C2", "title": c2.title, "verdict": "blocked", "blocked_kind": "executor", "stop_reason": "time limit of 420 s reached",
+             "reason": "the executor stopped before it finished", "requirement_ids": ["R1"]}]
+    md = render_report(cs, {"cases": rows})
+    assert "executor problem" in md and "Cases the executor did not finish" in md and "C2" in md.split("## Summary")[0]
+    assert "Failures caused by the tests themselves (not site bugs): none" in md
+    assert any("did not finish C2" in x for x in next_steps({"cases": rows}))
+
+
+def test_requests_the_host_allow_list_blocked_are_one_line_not_a_wall_of_observations():
+    from src.qa_gen.agentic.report import render_report
+
+    c1 = mk_case("C1")
+    cs = CaseSet(run_id="r", project="p", kb={}, stage={}, cases=[c1], requirements=[{"id": "R1", "text": "x"}])
+    obs = [{"kind": "network", "by": "harness", "text": f"blocked request GET https://fonts.example/{i} (host_not_allowed)"} for i in range(5)]
+    obs.append({"kind": "console", "by": "executor", "text": "a real console error"})
+    md = render_report(cs, {"cases": [{"id": "C1", "title": c1.title, "verdict": "pass", "reason": "ok", "requirement_ids": ["R1"],
+                                       "observations": obs}]})
+    assert md.count("host_not_allowed") == 0 and "5 request(s) to other sites (fonts.example)" in md and "a real console error" in md

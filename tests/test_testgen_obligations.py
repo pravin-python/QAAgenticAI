@@ -448,3 +448,13 @@ def test_targets_with_the_same_locator_share_one_accessible_name_obligation():
         {"id": f"T{i}", "requirement_ids": ["R1"], "page": "/p", "kind": "button", "name": f"Add to Cart {i}",
          "locator": loc, "code": [f"t.phtml:{i}-{i}@{C}"]} for i in (4, 6, 7)])
     assert got == ["T4"]
+
+
+def test_a_ui_or_a11y_case_does_not_stand_in_for_the_main_flow_of_a_requirement():
+    obls = _plan()
+    ui = ob.check_coverage([_case("C1", "ui", ["R1"], ["R1.positive_flow.1"])], obls)
+    assert ("obligation_not_covered", "R1.positive_flow.1") in {(p["code"], p["item"]) for p in ui["problems"]}
+    assert "positive_flow_needs_functional_case" in {w["code"] for w in ui["warnings"]}
+    ok = ob.check_coverage([_case("C1", "functional", ["R1"], ["R1.positive_flow.1"]),
+                            _case("C2", "a11y", ["R1"], ["R1.positive_flow.1"])], obls)
+    assert ok["covered"]["R1.positive_flow.1"] == ["C1"]

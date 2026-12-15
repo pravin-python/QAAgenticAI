@@ -126,7 +126,7 @@ IMPLICIT_ROLES = {"button": r"<button\b|type\s*=\s*[\"'](?:submit|button|reset|i
                   "main": r"<main\b", "banner": r"<header\b", "contentinfo": r"<footer\b"}
 MAX_MOVE_LINES = 400  # how far the read range around a citation is followed when a literal moves inside it
 COUNT_OPS = ("eq", "gte", "lte", "gt", "lt")
-PLACEHOLDER = re.compile(r"\{\{\s*(?:(data|secret)\.([\w-]+)|(unique|run_id))\s*\}\}")
+PLACEHOLDER = re.compile(r"\{\{\s*(?:(data|secret)\.([\w-]+)|(unique|run_id|chars:\d{1,4}))\s*\}\}")
 _WORDS = re.compile(r"[^\W_]+")
 # how far a KB citation may move to the nearest line holding an expected value (stage 1 uses WIDEN_LINES): a test case
 # often cites the start of an element whose attribute holds the value a few lines below (seen live: a `<form ...>` line
@@ -146,7 +146,8 @@ BLOCKING = ("unknown_requirement_ids", "no_requirement", "bad_type", "bad_action
             "fixed_wait", "bad_assertion_kind", "assertion_incomplete", "source_not_task_or_kb", "task_quote_not_in_task",
             "citation_invalid", "literal_not_in_source", "derived_invalid", "setting_precondition_missing",
             "nothing_checked", "writes_without_cleanup", "duplicate_case", "data_dependency_unstated", "fact_invalid",
-            "obligation_not_covered", "no_entry_page", "ui_state_not_set_up", "tautological_assertion")
+            "obligation_not_covered", "no_entry_page", "ui_state_not_set_up", "tautological_assertion",
+            "contradictory_assertions", "after_step_out_of_range")
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -439,6 +440,22 @@ def _problem(case: TestCase, code: str, item: str, detail: str) -> Dict[str, Any
     return {"case": case.id, "code": code, "item": item, "detail": detail}
 
 
+# a class name or an id in a target: `(nav-toggle)`, `.close-nav-button`, `#search_brand`, "class sidebar-menu"
+_CLASS_NAME = re.compile(
+    r"\(\s*[#.]?[a-z][a-z0-9]*(?:[-_][a-z0-9]+)+\s*\)|(?:^|\s)[#.][a-z][\w-]*[-_][\w-]+|\bclass(?:es)?\s*[=:]?\s*[`'\"]?[a-z][\w]*[-_]\w+")
+
+
+def _is_code_name(found: str, cx: _Ctx) -> bool:
+    """A hyphenated word in brackets is a class name only when the page's own code uses it as one: "(pre-order)" or "(e-mail)" is
+    ordinary wording. A `.class`, `#id` or "class foo-bar" is code whatever the map says."""
+    if re.match(r"\s*[#.]", found) or re.search(r"\bclass", found, re.I):
+        return True
+    word = re.sub(r"[()\s#.]", "", found).lower()
+    blob = " ".join(str(getattr(t, "locator", "") or "") + " " + " ".join(getattr(t, "alternatives", None) or [])
+                    for t in getattr(cx.m, "targets", []) or []).lower()
+    return bool(word) and word in blob
+
+
 def _resolve(ref: Optional[str], case: TestCase, cx: _Ctx) -> Tuple[Optional[UiTarget], Optional[str], Optional[str]]:
     """(UI target or None, locator, problem). The executor is an agent on Playwright MCP that finds elements itself, from
     the page's accessibility tree, so a target is **words**: "the account icon in the header", "the Register tab in the
@@ -456,6 +473,11 @@ def _resolve(ref: Optional[str], case: TestCase, cx: _Ctx) -> Tuple[Optional[UiT
     if re.search(r"[\w./-]+\.(?:phtml|html?|php|js|ts|xml|twig|vue|jsx|tsx|py)\b(?::\d+)?", r, re.I):
         return None, None, (f"{r!r} is a file in the code, not an element on the page: name the element in words "
                             "(role, visible name, where it is)")
+    hit = _CLASS_NAME.search(r)
+    if hit and _is_code_name(hit.group(0), cx):
+        return None, None, (f"{r!r} contains a class name or id (code). The page the executor sees has roles, visible names and "
+                            "text, not classes: name the element by what a user reads or sees on it and where it is "
+                            "(e.g. \"the Menu button in the header\")")
     return None, None, None
 
 
@@ -718,6 +740,8 @@ def _data_source(value: str, cx: _Ctx, case: TestCase, item: str, out: Dict[str,
                 out["problems"].append(_problem(case, "unknown_secret_name", item,
                                                 f"{{{{secret.{m.group(2)}}}}}: no secret of that name "
                                                 f"({', '.join(sorted(cx.secrets)) or 'none given'})"))
+        elif (m.group(3) or "").startswith("chars:"):
+            kinds.append("generated")  # a text of N characters made by code (`{{chars:129}}`)
         else:
             kinds.append("unique")
     if kinds:
@@ -761,6 +785,26 @@ def _tautological(a: Assertion, locator: Optional[str]) -> bool:
         return False
     exp = _norm_word(_expected_str(a.expected)) if a.expected not in (None, "") else ""
     return bool(exp) and any(exp in n for n in _locator_names(locator))
+
+
+def contradicting_pairs(case: TestCase) -> List[Tuple[Assertion, Assertion]]:
+    """Pairs of visible / hidden checks of the same element that are made at the same moment and ask for opposite states.
+    A check is made after its `after_step`, or after the last step when it has none."""
+    last = len(case.steps)
+    seen: Dict[Tuple[str, int], Tuple[bool, Assertion]] = {}
+    out: List[Tuple[Assertion, Assertion]] = []
+    for a in case.assertions:
+        if a.kind not in ("visible", "hidden"):
+            continue
+        key_t = str(a.target or a.locator or "").strip().lower()
+        if not key_t:
+            continue
+        want_shown = (a.kind == "visible") != bool(a.negate)
+        key = (key_t, a.after_step or last)
+        if key in seen and seen[key][0] != want_shown:
+            out.append((seen[key][1], a))
+        seen.setdefault(key, (want_shown, a))
+    return out
 
 
 def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
@@ -959,6 +1003,16 @@ def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
         if a.source == "kb" and a.ref and a.ref not in case.trace.kb_citations and not any(
                 p["case"] == case.id and p["item"] == a.id and p["code"] == "citation_invalid" for p in out["problems"]):
             case.trace.kb_citations.append(a.ref)
+    for a in case.assertions:
+        if a.after_step is not None and not 1 <= a.after_step <= max(len(case.steps), 1):
+            out["problems"].append(_problem(case, "after_step_out_of_range", a.id,
+                                            f"after_step {a.after_step}: the case has steps 1..{len(case.steps)}"))
+            a.after_step = None
+    for x, y in contradicting_pairs(case):
+        out["problems"].append(_problem(case, "contradictory_assertions", y.id,
+                                        f"{x.id} and {y.id} ask for opposite states of {x.target or x.locator} at the same moment "
+                                        "(after the same step): both cannot hold. A toggle checks it shown right after the opening "
+                                        "step and hidden right after the closing step: set `after_step` on each check"))
     # pages of assertion targets that a setting decides
     for tid in used_targets:
         for d in cx.idx.page_settings.get(_path_of(cx.idx.targets[tid].page), []):
@@ -976,7 +1030,7 @@ def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
     elif not case.assertions:
         out["problems"].append(_problem(case, "nothing_checked", "case", "no assertion and no needs_clarification question"))
 
-    if case.writes_data and not case.cleanup and not any(m.group(3) for s in case.steps
+    if case.writes_data and not case.cleanup and not any(m.group(3) in ("unique", "run_id") for s in case.steps
                                                          for m in PLACEHOLDER.finditer(str(s.data or ""))):
         out["problems"].append(_problem(case, "writes_without_cleanup", "case",
                                         "the case writes data: add cleanup steps or use {{unique}} data"))
@@ -1089,7 +1143,7 @@ def _signature(case: TestCase) -> str:
     return json.dumps([sorted(case.preconditions), case.needs_clarification or "",
                        [(s.action, s.locator or s.target, s.url, s.data) for s in case.steps],
                        sorted((a.kind, a.locator or a.target or "", _expected_str(a.expected) if a.expected is not None else "",
-                               a.negate, a.count_op or "") for a in case.assertions)], sort_keys=True, default=str)
+                               a.negate, a.count_op or "", a.after_step or 0) for a in case.assertions)], sort_keys=True, default=str)
 
 
 # ----------------------------------------------------------------------------------------------------------------------

@@ -501,6 +501,25 @@ def _other_code_on_block(req: Requirement, repo: RepoAtCommit, theme_list: List[
     return out
 
 
+_BEHAVIOUR_VERB = re.compile(r"\b(?:opens?|opening|clos(?:e|es|ing)|toggles?|toggling|expands?|expanding|collapses?|collapsing|slides?)\b", re.I)
+_BEHAVIOUR_THING = re.compile(r"\b(?:click|clicks|clicking|press|tap|button|icon|menu|drawer|sidebar|dropdown|tab|accordion|modal|popup|panel|toggle)\b", re.I)
+# what shows that cited code is the thing that reacts to the click: a script, or markup that wires one
+_HANDLER = re.compile(r"addEventListener|\.on\(|\.click\(|toggleClass|addClass|removeClass|classList|data-mage-init|x-magento-init|data-bind|"
+                      r"data-toggle|onclick|\$\(|jQuery|define\(\s*\[|\bclick\s*:", re.I)
+
+
+def behaviour_handler_missing(req: Requirement, cited: str, files: List[str]) -> bool:
+    """A requirement that says a click opens, closes or toggles something, whose cited code is only markup and styles. The
+    markup says WHAT is clicked and the styles what it looks like; the script that reacts is what the requirement is about.
+    False when a cited file is a script or the cited text wires one."""
+    said = " ".join([req.text or "", *((req.page_should.do or []) if req.page_should else [])])
+    if not (_BEHAVIOUR_VERB.search(said) and _BEHAVIOUR_THING.search(said)):
+        return False
+    if any(re.search(r"\.(?:js|ts|jsx|tsx|html)$", f, re.I) for f in files):
+        return False
+    return not _HANDLER.search(cited)
+
+
 def validate_brief(brief: ContextBrief, repo: RepoAtCommit, ledger: Optional[EvidenceLedger],
                    require_ledger: bool = True) -> ContextBrief:
     """Apply checks 1-5 in place and fill `validation` and `done_when`. `require_ledger=False` (change mode: citations made
@@ -516,6 +535,7 @@ def validate_brief(brief: ContextBrief, repo: RepoAtCommit, ledger: Optional[Evi
     shrunk: List[Dict[str, Any]] = []
     wide: List[Dict[str, Any]] = []
     block_hooks_found: List[Dict[str, Any]] = []
+    no_handler: List[str] = []
     from src.qa_gen.agentic.themes import candidate_themes
 
     configured = (brief.kb or {}).get("theme")
@@ -536,6 +556,9 @@ def validate_brief(brief: ContextBrief, repo: RepoAtCommit, ledger: Optional[Evi
             req.unclear_reason = req.unclear_reason or "no verified code citation"
         if kept and all(is_test_code(c) for c in kept):
             only_tests.append(req.id)
+        if kept and repo.repo_dir is not None and behaviour_handler_missing(
+                req, "\n".join(texts), [(parse_citation(c.strip().strip("[]`")).key or "") for c in kept if parse_citation(c.strip().strip("[]`"))]):
+            no_handler.append(req.id)
         if brief.mode == "task" and req.source == "task" and not quote_in_task(req.task_quote, brief.task):
             invented.append(req.id)
         if req.changed:  # change mode: the diff's added lines are a source too (the KB may hold the code before the change)
@@ -592,13 +615,14 @@ def validate_brief(brief: ContextBrief, repo: RepoAtCommit, ledger: Optional[Evi
         "citations_shrunk": shrunk,
         "citations_too_wide": wide,
         "other_code_on_cited_block": block_hooks_found,
+        "behaviour_code_not_cited": no_handler,
         "pages_that_only_accept_post": post_pages,
         "urls": url_checks,
         "urls_needing_attention": [u["url"] for u in bad_urls],
         "repo_at_snapshot_commit": repo.head_matches,
         "test_code_citations": sorted({c for r in brief.requirements for c in r.code if is_test_code(c)}),
         "ok": (not dropped and not invented and not value_flags and not bad_urls and not only_tests and not post_pages
-               and not theme_differs and not wide and not block_hooks_found and every_cited_or_unclear),
+               and not theme_differs and not wide and not block_hooks_found and not no_handler and every_cited_or_unclear),
     }
     return brief
 
@@ -636,6 +660,11 @@ def issues_for_revision(brief: ContextBrief) -> List[str]:
     for d in v.get("citations_too_wide", []):
         out.append(f"{d['requirement']}: citation {d['citation']} covers {d['lines']} lines and none holds a value in "
                    f"page_should. Cite only the lines that matter (at most {MAX_CITE_LINES}).")
+    for rid in v.get("behaviour_code_not_cited", []):
+        out.append(f"{rid}: the requirement says a click opens, closes or toggles something, but the cited code is only markup or styles "
+                   "(a CSS file says how it looks, not when it appears). Find and cite the script that reacts to the click (a .js "
+                   "file, a data-mage-init / x-magento-init / data-bind line, a click handler that adds or removes a class), "
+                   "and name in page_should.do the element that changes. If you cannot find one, set the status to unclear and say so.")
     for h in v.get("other_code_on_cited_block", []):
         when = [f"layout handle {h['handle']}"] + [f"admin setting {c} is on" for c in h["ifconfig"]]
         out.append(f"{h['requirement']}: you cite {h['cited']} (layout block {h['block']}), but module {h['module']} also "
