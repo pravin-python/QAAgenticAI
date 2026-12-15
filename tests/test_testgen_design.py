@@ -220,10 +220,10 @@ def test_steps_must_use_map_targets_known_pages_and_no_fixed_waits(repo):
     ])])
     assert _codes(cs) == [("C1", "step 1", "page_not_in_map"), ("C1", "step 10", "goto_without_url"),
                           ("C1", "step 2", "page_not_in_map"), ("C1", "step 3", "fixed_wait"), ("C1", "step 4", "fixed_wait"),
-                          ("C1", "step 5", "target_not_found"), ("C1", "step 6", "target_not_found"),
+                          ("C1", "step 6", "target_not_found"), ("C1", "step 7", "target_not_found"),
                           ("C1", "step 8", "data_missing"), ("C1", "step 9", "bad_action")]
-    s7 = cs.cases[0].steps[6]  # a locator not in the map but matching the cited template is accepted
-    assert s7.locator == "page.locator('input[name=\"keyword\"]')" and s7.data_source == "generated"
+    # selector code is refused whatever it matches; the element is named in words (step 5 is accepted)
+    assert cs.cases[0].steps[4].locator is None
     assert "T2" in cs.validation["resolve_live"]
 
 
@@ -581,7 +581,9 @@ def test_hidden_on_load_target_needs_an_opening_click_first(repo, monkeypatch):
         _case("C3", steps=[{"action": "goto", "url": "/brands"}], assertions=[
             {"kind": "visible", "target": "T1", "source": "task", "ref": "filters brands by name"}]),
     ])
-    hits = [(p["case"], p["item"]) for p in cs.validation["problems"] if p["code"] == "hidden_on_load"]
+    # the probe's view of a page is a hint only (the executor drives a real browser): a warning, not a rejection
+    assert not [p for p in cs.validation["problems"] if p["code"] == "hidden_on_load"]
+    hits = [(p["case"], p["item"]) for p in cs.validation["warnings"] if p["code"] == "hidden_on_load"]
     assert ("C1", "step 2") in hits  # waits for the hidden target straight after loading the page
     assert not [h for h in hits if h[0] == "C2"]  # a click came first
     assert ("C3", "A1") in hits  # a visibility assertion with no opening step
@@ -604,7 +606,7 @@ def test_a_native_hidden_input_needs_no_opening_click(repo, monkeypatch):
         _case("C1", steps=[{"action": "goto", "url": "/brands"}], assertions=[
             {"kind": "count", "target": "T1", "count_op": "gte", "expected": 1, "source": "task", "ref": "hidden field"}]),
     ])
-    assert not [p for p in cs.validation["problems"] if p["code"] == "hidden_on_load"]
+    assert not [p for p in cs.validation["warnings"] if p["code"] == "hidden_on_load"]
 
 
 def test_empty_state_targets_are_flagged_on_any_site_and_locatorless_ones_hidden():
@@ -712,3 +714,128 @@ def test_the_judge_reply_copying_its_prompt_example_or_asking_for_an_answered_re
     assert res["coverage_gaps"] == []  # R1 is answered by a question; R2's gap was the placeholder
     assert {d["requirement_id"] for d in res["coverage_gaps_dropped"]} == {"R1", "R2"}
     assert res["not_covered"][0]["accept"] is True and "no reason of its own" in res["not_covered"][0]["reason"]
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# a case runs alone in a fresh browser (seen on a real site: a drawer case with no goto, no opening click and a check of the
+# link's own label was approved, then could not run)
+# ----------------------------------------------------------------------------------------------------------------------
+def _issue(cs, case, code):
+    return [p for p in cs.validation["problems"] if p["case"] == case and p["code"] == code]
+
+
+def test_a_case_must_open_its_page_first_because_each_case_starts_in_a_fresh_browser(repo):
+    cs = _gate(repo, [
+        _case("C1", steps=[{"action": "click", "target": "T2"}]),  # nothing opened the page
+        _case("C2", steps=[], assertions=[{"kind": "visible", "target": "T3", "source": "task", "ref": "no match"}]),
+        _case("C3", steps=[{"action": "goto", "url": "/brands"}, {"action": "click", "target": "T2"}]),
+    ])
+    assert _issue(cs, "C1", "no_entry_page") and _issue(cs, "C2", "no_entry_page")
+    assert not _issue(cs, "C3", "no_entry_page")
+    assert "fresh browser" in _issue(cs, "C1", "no_entry_page")[0]["detail"]
+
+
+def test_a_case_that_needs_clarification_or_is_not_automatable_needs_no_goto(repo):
+    cs = _gate(repo, [_case("C1", steps=[], needs_clarification="What should happen?"),
+                      _case("C2", steps=[], automatable=False)])
+    assert not _issue(cs, "C1", "no_entry_page") and not _issue(cs, "C2", "no_entry_page")
+
+
+def test_a_precondition_that_asks_for_an_open_component_must_become_steps(repo):
+    state = ["The brands page is open and the search panel is open"]
+    cs = _gate(repo, [
+        _case("C1", steps=[{"action": "goto", "url": "/brands"}], preconditions=state),
+        _case("C2", steps=[{"action": "goto", "url": "/brands"}, {"action": "click", "target": "T2"}], preconditions=state),
+        _case("C3", steps=[{"action": "goto", "url": "/brands"}], preconditions=["The brands page is open", "Customer is not logged in"]),
+    ])
+    assert _issue(cs, "C1", "ui_state_not_set_up")  # nothing opens the panel
+    assert not _issue(cs, "C2", "ui_state_not_set_up")  # a click step does
+    assert not _issue(cs, "C3", "ui_state_not_set_up")  # an open page and a login state are not component states
+
+
+def test_ui_state_precondition_wording():
+    from src.qa_gen.agentic.design_checks import ui_state_precondition as f
+    assert f("The home page / is open and the account drawer is open showing the Login form")
+    assert f("The Register tab is selected")
+    assert f("Mini cart dropdown is expanded")
+    assert not f("The home page / is open and the customer is not logged in")
+    assert not f("The page is loaded")
+    assert not f("At least one brand exists in the store")
+
+
+def test_a_text_check_of_what_the_locator_already_requires_is_rejected(repo):
+    cs = _gate(repo, [
+        _case("C1", steps=[{"action": "goto", "url": "/brands"}, {"action": "click", "target": "T2"}], assertions=[
+            {"kind": "text_contains", "target": "T2", "expected": "Search", "source": "kb", "ref": f"{T}:3-3@{C}"},
+            {"kind": "text_contains", "target": "T3", "expected": "Have no brands.", "source": "kb", "ref": f"{T}:14-14@{C}"}]),
+    ])
+    assert [p["item"] for p in _issue(cs, "C1", "tautological_assertion")] == ["A1"]  # T2 is the button named Search
+
+
+def test_a_target_that_is_a_code_file_or_a_css_class_check_is_rejected(repo):
+    cs = _gate(repo, [_case("C1", steps=[{"action": "goto", "url": "/brands"},
+                                         {"action": "click", "target": "the Search button in the brand form"},
+                                         {"action": "wait_for", "target": f"{T}:71"}],
+                            assertions=[{"kind": "attribute", "target": "T2", "attribute": "class", "expected": "open",
+                                         "source": "task", "ref": "filters brands by name"}])])
+    codes = [(p["item"], p["code"]) for p in cs.validation["problems"]]
+    assert ("step 3", "target_not_found") in codes  # a template path is not an element
+    assert ("A1", "assertion_incomplete") in codes  # a class is not observable
+    assert not [c for c in codes if c[0] == "step 2"]  # words are accepted
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# every clause of a requirement needs a check (seen on a real site: "marks it as active ... hiding the previous tab's
+# content" was covered by a case that only showed and hid one panel)
+# ----------------------------------------------------------------------------------------------------------------------
+def _clause_req(text):
+    from src.qa_gen.agentic.models import Requirement
+    return Requirement(id="R9", text=text, status="cited")
+
+
+def _tc(steps, assertions):
+    from src.qa_gen.agentic.models import TestCase
+    return TestCase.model_validate({"id": "C1", "title": "t", "type": "functional", "requirement_ids": ["R9"],
+                                    "steps": steps, "assertions": assertions})
+
+
+REQ = "Clicking a tab title marks it as active and displays its content while hiding the previous tab's content"
+
+
+def test_clauses_of_a_requirement_each_need_a_check():
+    from src.qa_gen.agentic.design_checks import clause_gaps
+    one_tab = _tc([{"action": "goto", "url": "/p"}, {"action": "click", "target": "the Details tab"}],
+                  [{"kind": "visible", "target": "the Details panel"}, {"kind": "hidden", "target": "the Details panel"}])
+    gaps = clause_gaps(_clause_req(REQ), [one_tab], "")
+    vals = {(g["value"]) for g in gaps}
+    assert "active" in vals  # nothing checks the active state
+    assert "hidden" in vals  # the previous content: only one element was clicked
+    assert "shown" not in vals
+
+
+def test_a_case_clicking_two_elements_and_checking_state_closes_the_clauses():
+    from src.qa_gen.agentic.design_checks import clause_gaps
+    two = _tc([{"action": "goto", "url": "/p"}, {"action": "click", "target": "the Details tab"},
+               {"action": "click", "target": "the Reviews tab"}],
+              [{"kind": "attribute", "target": "the Reviews tab", "attribute": "aria-selected", "expected": "true"},
+               {"kind": "visible", "target": "the Reviews panel"}, {"kind": "hidden", "target": "the Details panel"}])
+    assert clause_gaps(_clause_req(REQ), [two], "") == []
+
+
+def test_a_not_covered_reason_naming_the_concept_or_the_single_element_explains_the_gap():
+    from src.qa_gen.agentic.design_checks import clause_gaps
+    one = _tc([{"action": "goto", "url": "/p"}, {"action": "click", "target": "the Details tab"}],
+              [{"kind": "visible", "target": "panel"}, {"kind": "text_contains", "target": "icon", "says": "active marker", "expected": "-"}])
+    assert [g["value"] for g in clause_gaps(_clause_req(REQ), [one], "")] == ["hidden"]
+    assert clause_gaps(_clause_req(REQ), [one], "this page has only one tab") == []
+
+
+def test_probe_says_when_a_target_matched_once_but_the_requirement_talks_about_several():
+    from types import SimpleNamespace as N
+    from src.qa_gen.agentic.live_probe import fewer_live_than_implied
+    t = N(id="T1", name="tab title", requirement_ids=["R2"], runtime=False)
+    res = {"targets": {"T1": {"count": 1}}}
+    out = fewer_live_than_implied(N(targets=[t]), res, {"R2": "Clicking another tab title hides the previous tab's content"})
+    assert out and out[0]["target"] == "T1" and "only 1 match" in out[0]["detail"]
+    assert not fewer_live_than_implied(N(targets=[t]), {"targets": {"T1": {"count": 3}}}, {"R2": "switching between tab titles"})
+    assert not fewer_live_than_implied(N(targets=[t]), res, {"R2": "Clicking the tab title opens its panel"})  # no plurality cue

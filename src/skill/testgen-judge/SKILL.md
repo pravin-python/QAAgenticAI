@@ -48,6 +48,13 @@ Score 1 (bad) to 5 (good):
 | `clarity` | Can a tester follow the steps and know what to check, without guessing? |
 | `testability` | Can the steps reach the checked state with the given targets: the target's `navigation` done first (a hidden form opened), its `state` / `shown_when` created (a URL parameter, a submitted form), the admin setting named in the preconditions when one decides it, no fixed waits, and the store data it needs stated? |
 
+For `testability`, imagine the case run alone in a fresh browser. Score it 1 and `revise` it when: its first step is not
+a `goto`; a precondition asks for a component state (a drawer open, a tab selected, a menu expanded) that no step creates;
+the element it clicks to open something is a container or a tab, not the opener the cited code binds the open action to;
+an assertion would hold before the action as well as after (it does not discriminate); an assertion only repeats the
+label of the element the locator already names; or all its checks are negated or `hidden` for a state it never shows.
+Code rejects the first, second and fifth of these; the others are yours to catch.
+
 `priority_ok`: false when the priority clearly does not fit (a core flow at low, a cosmetic detail at high).
 A case with `bad_assertions` or `priority_ok: false` cannot be approved (code turns it into `revise`).
 
@@ -95,6 +102,17 @@ A case with `bad_assertions` or `priority_ok: false` cannot be approved (code tu
   single-line field to submit is correct.
 - **One empty field.** A case that checks the required message of ONE field leaves that field empty and fills the other
   fields on purpose. That is the right set-up, not "filling the wrong field".
+- **Is the target the thing itself?** Before saying a step "clicks a container, not the tab / button / link", read the
+  cited template line: when the element the locator names (a `div` with the class the user clicks, an `<a>`, a `<li>` with
+  a click handler in the cited JavaScript) IS the element the handler is bound to, the target is right and the claim is
+  false. Only say it when the template shows the clicked element is a different, inner or outer, element.
+- **A toggle is not a contradiction.** A "visible" check after the first click and a "hidden" check after the second click
+  of the same element are the open / close behaviour the code implements (a handler that checks `hasClass('active')`).
+  Two checks are contradictory only when they claim opposite things about the same state at the same moment.
+- **Every clause.** Split each requirement into its clauses ("marks it as active", "displays its content", "hides the
+  previous content") and check that some case has an assertion for each. A clause nobody checks goes to
+  `coverage_gaps`. A clause about "the previous / another" element needs a case that first opens one element and then
+  another; when the page has only one (a map note says so), the case may keep a `not_covered` reason instead.
 - **Ground every claim.** Each problem and each bad assertion must name the exact words of the given sources (a quote of
   the task, a cited line, a fact, the case's own step) that show it. A claim you cannot ground in what you were given is
   not a problem: leave it out. Claims are checked again afterwards, and ungrounded ones are dropped.

@@ -80,6 +80,16 @@ An element whose `shown_when` or `hidden_initially` says it is hidden on load is
 When `toggles` names the trigger, add the trigger as its own target and put the click in `navigation` of every target
 behind it (`["click <trigger name> (<trigger locator>)"]`). Give the trigger the requirement ids of those targets.
 
+### State the click changes
+A click often changes a state the requirement then checks: a tab becomes `active`, a section `expanded`, an icon turns
+from `+` to `-`, a menu gets an `open` class, `aria-selected` / `aria-expanded` flips. Read the click handler in the
+pack (`addClass`, `toggleClass`, `.text('-')`, `attr('aria-...')`) and map **the element that shows the new state** as its
+own target, with its `note` saying what changes ("gets `active`; its icon text changes from + to -") and the
+requirement that checks it. A requirement that says "marks it as active", "selected", "expanded" or "opened" without such
+a target is incomplete. Also map the element a click hides (the panel it closes), not only the one it shows.
+A target must name **one** element: never a bare symbol or word that repeats on the page (`getByText('+')`, `getByText('Close')`).
+Use the element's role and name or its own class / id, scoped to what contains it.
+
 ### Scoping
 A page often has two elements with the same name or text (a header form and a page form both with a submit button).
 Scope to the form or list that contains the element: `page.locator('#<form-id>').getByRole('button', { name: '<Name>' })`,

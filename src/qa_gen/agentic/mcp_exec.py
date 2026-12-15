@@ -554,18 +554,17 @@ def absolute_url(raw: str, base: str) -> str:
 
 
 def _target_hint(case_step: Any, targets: Dict[str, Any]) -> str:
+    """The element in words. No selector goes to the agent: it finds the element in the page's accessibility tree."""
     tid = getattr(case_step, "target", None)
     t = targets.get(str(tid)) if tid else None
+    if not t:
+        return str(tid or "")
     bits = []
-    if t:
-        nm = t.get("name") or ""
-        if nm:
-            bits.append(f"the {nm}")
-        if t.get("kind"):
-            bits.append(f"({t['kind']})")
-    loc = getattr(case_step, "locator", None) or (t.get("locator") if t else None)
-    if loc:
-        bits.append(f"locator hint {loc}")
+    nm = t.get("name") or ""
+    if nm:
+        bits.append(f"the {nm}")
+    if t.get("kind"):
+        bits.append(f"({t['kind']})")
     return " ".join(bits)
 
 
@@ -608,8 +607,8 @@ def case_prompt(case: Any, *, base_url: str, data: Dict[str, str], unique: str, 
         t = targets.get(str(a.target)) if a.target else None
         if t and t.get("name"):
             line += f" on the {t['name']}"
-        elif a.locator or a.target:
-            line += f" on {a.locator or a.target}"
+        elif a.target:
+            line += f" on {a.target}"
         if exp is not None:
             line += f": expected {json.dumps(fill(exp), ensure_ascii=False)}"
         elif a.derived is not None:

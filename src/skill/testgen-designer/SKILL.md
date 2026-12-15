@@ -149,8 +149,13 @@ A case for a list narrowed by a value checks the narrowing itself, not just the 
      cites in `trace.kb_citations` or in an assertion `ref`.
 3. Steps use the map:
    - `{"action": "goto", "url": "<page path>"}`: a page path of the map (URL parameters allowed: `<page path>?<param>=<value>`);
-   - element steps name the **target id**: `{"action": "click", "target": "T1"}`, `{"action": "fill", "target": "T2",
-     "data": "{{data.NAME}}"}`; the checker fills the locator;
+   - element steps name the element **in words**, as a person would: its role, its visible name and where it is
+     (`{"action": "click", "target": "the account icon in the header"}`, `{"action": "fill", "target": "the Email field in
+     the login form", "data": "{{data.NAME}}"}`). The executor is an agent on Playwright MCP: it finds the element in the
+     live page's accessibility tree. **Never write a selector** (`#id`, `.class`, `page.locator(...)`, XPath): it is
+     rejected. A map target id (`T1`) is still accepted and reads as that target's name, but a map locator is only a
+     hint and may be wrong; take the element's words from the template (its label, `aria-label`, button text) and the
+     opener from the code that binds the click;
    - follow the target's `navigation` first (a hidden form opened by a trigger: click that trigger target first);
    - create the target's `state` / `shown_when` before you check it (an element shown only when the URL has a parameter:
      open the page with it, or submit the form that sets it);
@@ -158,6 +163,23 @@ A case for a list narrowed by a value checks the narrowing itself, not just the 
      "<page path>?<param>="}`; a wait of seconds is rejected (code turns it into a wait for the next target when it can).
    Actions: `goto`, `click`, `fill`, `select`, `check`, `uncheck`, `press` (`data`: a key such as `Enter`), `hover`,
    `wait_for`, `go_back`, `reload`.
+   **Every case runs alone in a fresh browser** (no page open, nothing opened by an earlier case; the executor is told not
+   to create preconditions). So each case is self-contained:
+   - its first step is `goto` a page of the map, always, even for a case that checks a state "after" another case;
+   - a component state (a drawer, menu, modal, tab or panel open or selected) is never a precondition. Write the steps
+     that create it (click the opener target, `wait_for` the component, click the tab) and then the steps of the case.
+     Keep `preconditions` for facts about the site (not logged in, a setting, data that exists);
+   - to test "switching tab B back to A", the case opens the component, clicks B, then clicks A, and checks A's result;
+   - the opener is the element the code binds the open action to (the click handler that adds the `open` class), not
+     the container it opens and not a tab inside it. If the map has no target for it, put the question in `not_covered`
+     or `needs_clarification` instead of clicking a container;
+   - a check is about what a user sees or what the accessibility tree shows: text, a heading, a field, a button, a link,
+     `aria-selected` / `aria-expanded`, URL. Never a CSS class (`open`, `active`) or style, and never a template file as
+     a target;
+   - check the **result** of the action (the form that appears, the element that goes away), never the label of the
+     element you just clicked: `text_contains "Login"` on the link named Login can never fail and is rejected;
+   - a case whose only checks are negated or `hidden` proves nothing when the thing may never have been shown: add a
+     positive check of what should be shown instead.
 4. **Admin settings.** When a target or page is shown only under an admin setting (the map's `admin_settings` and
    `pages_behind_a_setting`, an obligation hint, a setting fact), add a precondition that names the setting by its full
    path (`<section>/<group>/<field>`) or at least its last two parts. Prefer the page of the default branch. A setting with
@@ -170,7 +192,13 @@ A case for a list narrowed by a value checks the narrowing itself, not just the 
    **`writes_data` means the case persistently changes server state** — creates a record, modifies an account, adds to
    cart, places an order, posts a comment. Filling a search box and submitting is a **read-only** GET request: set
    `"writes_data": false` for search, filter, and any other form that only reads data without modifying it.
-6. **Coverage.** Every requirement and every `must` obligation gets a case or a `not_covered` reason. A requirement with
+6. **Every clause of a requirement gets a check.** "Marks it as active **and** displays its content **while hiding** the
+   previous content" is three checks: the active state (an icon, `aria-selected`, `aria-expanded` or text that changes), the
+   shown content, the previous content hidden. Code reports a clause no assertion checks (`clause_unchecked`). "The
+   previous / another" needs a case that opens one element and then another. A target note that says `LIVE PROBE: only 1
+   match` means this page has one such element: add a precondition naming a page that has several, or put the clause in
+   `not_covered` ("this page has only one tab") instead of writing a case that cannot run.
+7. **Coverage.** Every requirement and every `must` obligation gets a case or a `not_covered` reason. A requirement with
    `status: unclear` gets a case with `needs_clarification` (the question for a person). `not_covered` is only for what
    cannot be tested on the site (an email, a cron job, an admin-only screen); the judge checks each reason.
 

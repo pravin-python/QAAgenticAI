@@ -227,6 +227,17 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
                 if not any(n.startswith(f"click {opener.id} ") for n in t.navigation):
                     t.navigation.append(step)
                 t.live["reveal"] = {**rv, "target": opener.id}
+    few = fewer_live_than_implied(m, res, _requirement_texts(run_dir))
+    for f in few:
+        for t in m.targets:
+            if t.id == f["target"] and "LIVE PROBE: only 1" not in (t.note or ""):
+                t.note = ((t.note + " ") if t.note else "") + f["detail"]
+    for t in m.targets:  # a click target that matched several elements is not one thing: say so
+        n = (res.get("targets") or {}).get(t.id, {}).get("count") or 0
+        if n > 1 and (t.kind or "") in {"button", "link", "field", "element"} and "LIVE PROBE: matched" not in (t.note or ""):
+            t.note = ((t.note + " ") if t.note else "") + (
+                f"LIVE PROBE: matched {n} elements on the page, not one. Name the one the case needs (its role, visible "
+                "name and where it is) instead of relying on this target's text or locator.")
     live_msgs = add_live_messages(m, run_dir, res)
     absent = requirements_absent_live(m, res)
     for rid in absent:
@@ -236,7 +247,8 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
                     f"LIVE PROBE: none of {rid}'s elements is on the live page (as loaded, openers and alternatives "
                     "tried): the feature may be off in this store (an admin setting, a theme or a module). Do not write "
                     "cases that need it until that is confirmed.")
-    m.validation = {**(m.validation or {}), "live": {"ok": True, "base": base, "requirements_absent_live": absent}}
+    m.validation = {**(m.validation or {}), "live": {"ok": True, "base": base, "requirements_absent_live": absent,
+                                                      "fewer_live_than_implied": few}}
     write_map(m, run_dir)
     if live_msgs:
         m.validation["live"]["runtime_messages_added"] = live_msgs
@@ -312,6 +324,53 @@ def add_live_messages(m: Any, run_dir: Path, res: Dict[str, Any]) -> List[Dict[s
         if a and validated:
             attrs[tid] = a
     return live_message_targets(m, brief, repo, attrs)
+
+
+_MANY_CUE = re.compile(r"\b(between|switch\w*|previous|other|another|next|each|every|all|several|multiple|both|others|"
+                       r"first|second|last)\b", re.I)
+_STOP = {"the", "and", "its", "for", "with", "that", "this", "from", "page", "element", "container", "link", "button"}
+
+
+def _requirement_texts(run_dir: Path) -> Dict[str, str]:
+    """Requirement id -> its text plus the task, for the probe's checks of what the wording implies."""
+    try:
+        d = json.loads((Path(run_dir) / "requirements.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    task = str(d.get("task") or "")
+    return {str(r.get("id")): f"{r.get('text') or ''} {r.get('task_quote') or ''} {task}" for r in d.get("requirements") or []
+            if isinstance(r, dict)}
+
+
+def _stem(w: str) -> str:
+    w = w.lower().strip("'\"")
+    return w[:-1] if len(w) > 3 and w.endswith("s") else w
+
+
+def fewer_live_than_implied(m: Any, res: Dict[str, Any], texts: Dict[str, str]) -> List[Dict[str, Any]]:
+    """A target that matched exactly once on the live page, though its requirement talks about several of it ("between
+    tabs", "the previous tab", "each item"): the page under test may not have what the case needs (a product with one tab
+    cannot test switching). Any site: the words are the target's own name words found in the requirement's wording next to
+    a plurality cue. The designer is told in the target's note and chooses a precondition or `not_covered`."""
+    out: List[Dict[str, Any]] = []
+    recs = res.get("targets") or {}
+    for t in m.targets:
+        rec = recs.get(t.id) or {}
+        if getattr(t, "runtime", False) or rec.get("error") or rec.get("count") != 1:
+            continue
+        words = {_stem(w) for w in re.findall(r"[A-Za-z]{3,}", t.name or "")} - _STOP
+        for rid in t.requirement_ids:
+            text = texts.get(rid) or ""
+            if not _MANY_CUE.search(text):
+                continue
+            hit = sorted(w for w in words if re.search(rf"\b{re.escape(w)}s?\b", text, re.I))
+            if hit:
+                out.append({"target": t.id, "requirement_id": rid, "word": hit[0], "detail": (
+                    f"LIVE PROBE: only 1 match on the page as loaded, but {rid} talks about several ({hit[0]}s: "
+                    f"{_MANY_CUE.search(text).group(1)}). A case that needs a second one cannot run on this page: add a "
+                    "precondition that names a page that has several, or say in `not_covered` that this page has only one.")})
+                break
+    return out
 
 
 def requirements_absent_live(m: Any, res: Dict[str, Any]) -> List[str]:

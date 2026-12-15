@@ -146,7 +146,7 @@ BLOCKING = ("unknown_requirement_ids", "no_requirement", "bad_type", "bad_action
             "fixed_wait", "bad_assertion_kind", "assertion_incomplete", "source_not_task_or_kb", "task_quote_not_in_task",
             "citation_invalid", "literal_not_in_source", "derived_invalid", "setting_precondition_missing",
             "nothing_checked", "writes_without_cleanup", "duplicate_case", "data_dependency_unstated", "fact_invalid",
-            "obligation_not_covered")
+            "obligation_not_covered", "no_entry_page", "ui_state_not_set_up", "tautological_assertion")
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -440,29 +440,23 @@ def _problem(case: TestCase, code: str, item: str, detail: str) -> Dict[str, Any
 
 
 def _resolve(ref: Optional[str], case: TestCase, cx: _Ctx) -> Tuple[Optional[UiTarget], Optional[str], Optional[str]]:
-    """(UI target or None, locator, problem). A target id gives its map locator; locator code must be in the map or match an
-    element of a template cited by the case, its requirements or the map."""
+    """(UI target or None, locator, problem). The executor is an agent on Playwright MCP that finds elements itself, from
+    the page's accessibility tree, so a target is **words**: "the account icon in the header", "the Register tab in the
+    account drawer". A map target id is accepted too (it gives its name and, when known, a locator as a hint). Selector or
+    locator code is not: it is brittle and the agent does not need it."""
     r = (ref or "").strip()
     if not r:
         return None, None, "no target"
     if r in cx.idx.targets:
         t = cx.idx.targets[r]
-        return t, t.locator, None if t.locator else f"UI target {r} has no locator"
-    if not r.startswith("page."):
-        return None, None, f"{r!r} is not a UI target id of ui_map.json ({', '.join(sorted(cx.idx.targets)) or 'none'}) nor locator code"
-    tid = cx.idx.by_locator.get(_norm_loc(r))
-    if tid:
-        return cx.idx.targets[tid], r, None
-    files = [c.split(":")[0] for c in case.trace.kb_citations]
-    files += [a.ref.split(":")[0] for a in case.assertions if (a.source or "").strip().lower() == "kb" and a.ref]
-    files += [c.split(":")[0] for rid in case.requirement_ids if rid in cx.req for c in cx.req[rid].code]
-    files += cx.idx.templates
-    for path in dict.fromkeys(f for f in files if is_template(f)):
-        res = match_locator(r, cx.scan(path))
-        if res.get("matches"):
-            return None, r, None
-    return None, r, (f"locator {r} is neither a UI target's locator nor an element of a template the case cites (in "
-                     "trace.kb_citations or an assertion ref); use a target id from ui_map.json")
+        return t, t.locator, None
+    if re.match(r"^(?:page|frame)\.|^(?:locator|getBy\w+)\(|^[#.]\w[\w.#\s>\-\[\]=\"']*$|^//", r):
+        return None, None, (f"{r!r} is selector code: name the element in words instead (its role, its visible name and "
+                            "where it is, e.g. \"the Register tab in the account drawer\")")
+    if re.search(r"[\w./-]+\.(?:phtml|html?|php|js|ts|xml|twig|vue|jsx|tsx|py)\b(?::\d+)?", r, re.I):
+        return None, None, (f"{r!r} is a file in the code, not an element on the page: name the element in words "
+                            "(role, visible name, where it is)")
+    return None, None, None
 
 
 def _check_source(a: Assertion, case: TestCase, cx: _Ctx, out: Dict[str, List[Any]], check_literal: bool = True) -> None:
@@ -733,6 +727,42 @@ def _data_source(value: str, cx: _Ctx, case: TestCase, item: str, out: Dict[str,
     return "generated"
 
 
+# A case runs alone in a fresh browser: nothing from an earlier case, and no page open until a step opens it.
+INTERACTION_ACTIONS = {"click", "hover", "fill", "select", "check", "uncheck", "press"}
+_UI_PARTS = (r"drawer|modal|dialog|pop-?up|popover|overlay|flyout|fly-out|mega-?menu|menu|dropdown|drop-down|panel|sidebar|"
+             r"accordion|tab|tooltip|lightbox|slider|carousel|form")
+_UI_STATE = r"open(?:ed)?|expanded|visible|displayed|showing|shown|active|selected|revealed"
+# "the drawer is open", "the Login tab is selected", "drawer open showing the form"; not "the home page is open" (goto does that)
+UI_STATE_PRECONDITION = re.compile(
+    rf"\b(?:{_UI_PARTS})\b[^.;\n]{{0,60}}?\b(?:{_UI_STATE})\b|\b(?:{_UI_STATE})\b[^.;\n]{{0,25}}?\b(?:{_UI_PARTS})\b", re.I)
+_PAGE_WORD = re.compile(r"\bpages?\b", re.I)
+
+
+def ui_state_precondition(text: str) -> bool:
+    """True when a precondition asks for a component to be in a state (a drawer open, a tab selected). A page that is open
+    or loaded is not one: the case's own goto does that."""
+    t = _PAGE_WORD.sub(" ", str(text or ""))
+    return bool(UI_STATE_PRECONDITION.search(t))
+
+
+def _locator_names(locator: Optional[str]) -> List[str]:
+    names: List[str] = []
+    for m in _LOC_NAME.finditer(locator or ""):
+        v = m.group(2) or m.group(4)
+        if v:
+            names.append(_norm_word(v))
+    return [n for n in names if n]
+
+
+def _tautological(a: Assertion, locator: Optional[str]) -> bool:
+    """A text check whose expected text the locator already requires (`getByRole('link', {name: 'Login'})` + contains
+    'Login'): it passes whenever the element is found, so it checks that the element exists, not what the case is about."""
+    if a.kind not in TEXT_ON_ELEMENT_KINDS or a.negate or a.derived is not None:
+        return False
+    exp = _norm_word(_expected_str(a.expected)) if a.expected not in (None, "") else ""
+    return bool(exp) and any(exp in n for n in _locator_names(locator))
+
+
 def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
     bad = [r for r in case.requirement_ids if r not in cx.req]
     if bad:
@@ -768,7 +798,7 @@ def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
             # ever reveals it, so this is not the "flyout/menu hidden until opened" case the gate exists for.
             return
         how = (live.get("reveal") or {}).get("label") or "its opener"
-        out["problems"].append(_problem(case, "hidden_on_load", item,
+        out["warnings"].append(_problem(case, "hidden_on_load", item,
                                         f"{t.id} is on the page but hidden when it loads ({live.get('hidden_by') or 'not visible'}): "
                                         f"add a click step on {how} before this one, then wait for / use {t.id}"))
 
@@ -854,6 +884,23 @@ def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
                 if s.data_source == "generated" and str(s.data) not in case.data_generated:
                     case.data_generated.append(str(s.data))
 
+    # a case starts in a fresh browser: it must open its page and create the state it checks itself
+    if case.automatable and not case.needs_clarification and case.assertions:
+        first = case.steps[0].action if case.steps else None
+        if first != "goto":
+            out["problems"].append(_problem(case, "no_entry_page", "step 1", "a case runs alone in a fresh browser, with no "
+                                            "page open: its first step must be `goto` a page of the map"
+                                            + ("" if case.steps else " (the case has no steps at all)")))
+        if not any(s.action in INTERACTION_ACTIONS for s in case.steps):
+            for pc in case.preconditions:
+                if ui_state_precondition(pc):
+                    out["problems"].append(_problem(case, "ui_state_not_set_up", "preconditions",
+                                                    f"precondition {pc!r} asks for a component state that no step creates, and "
+                                                    "nothing is open when the case starts: write the steps that open it "
+                                                    "(click its opener target, then wait_for the component), then the steps "
+                                                    "of the case, and keep the precondition only for facts about the site"))
+                    break
+
     # assertions
     ids: set = set()
     for n, a in enumerate(case.assertions, 1):
@@ -870,6 +917,10 @@ def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
             need.append("expected (the role)")
         if a.kind == "attribute" and not a.attribute:
             need.append("attribute")
+        if a.kind == "attribute" and (a.attribute or "").strip().lower() in {"class", "style", "classname"}:
+            need.append("attribute: a CSS class or style is not what a user sees and the executor reads the page, not its "
+                        "classes; check what the class changes (the form that is shown or hidden, an element's text, "
+                        "aria-selected / aria-expanded)")
         if a.kind == "each_text_matches":
             a.match = (a.match or "contains").strip().lower().replace(" ", "_")
             if a.match not in EACH_MATCH_MODES:
@@ -896,6 +947,12 @@ def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
                                                 "formula at run time"))
                 a.expected = None
             _check_derived(a, case, cx, out)
+        if not need and _tautological(a, a.locator):
+            out["problems"].append(_problem(case, "tautological_assertion", a.id,
+                                            f"{a.kind} {a.expected!r} on {a.target or a.locator}: the locator already requires "
+                                            "that text, so the check passes whenever the element is found. Check the result "
+                                            "of the case's action instead (the form that is shown, the element that appears "
+                                            "or goes away)"))
         _check_source(a, case, cx, out, check_literal=not need)
         if isinstance(a.expected, str) and PLACEHOLDER.search(a.expected):  # names of the data the value echoes
             _data_source(a.expected, cx, case, a.id, out)
@@ -1473,6 +1530,71 @@ def _gap_norm(v: Any) -> str:
     return str(v or "").strip().lower().lstrip("?&#")
 
 
+# Clauses of a requirement: each outcome it names needs a check of its own. Concepts are generic UI outcomes.
+_CLAUSE_SPLIT = re.compile(r"\s*(?:,\s*(?:and\s+)?|;|\bwhile\b|\bwhereas\b|\band\s+(?=(?:it|they|the|its|then|also|displays?|shows?|hides?|marks?|opens?|closes?)\b)|\bthen\b)\s*", re.I)
+_CONCEPTS = (
+    # (name, words in the requirement clause, words an assertion (expected, attribute, says, target) must hold)
+    ("active", r"\b(?:marks?|marked|active|selected|highlight\w*|current|expanded|checked)\b",
+     r"active|selected|current|expanded|checked|highlight|aria-|open|[-+]"),
+    ("hidden", r"\b(?:hid(?:e|es|ing|den)|clos(?:e|es|ed|ing)|collaps\w+|disappear\w*|remov\w+|dismiss\w*|not\s+(?:shown|displayed|visible))\b",
+     r"hid|clos|collaps|disappear|remov|dismiss|not visible|not shown|not displayed"),
+    ("shown", r"\b(?:display(?:s|ed|ing)?|shows?|shown|showing|appears?|reveal\w*|opens?|visible)\b",
+     r"display|show|shown|appear|reveal|open|visible|text|heading|contain"),
+)
+_OTHER = re.compile(r"\b(?:previous|prior|other|another|earlier|last|first)\b", re.I)
+
+
+def _assertion_hay(a: Assertion) -> str:
+    return " ".join(str(x or "") for x in (a.kind, "not" if a.negate else "", _expected_str(a.expected) if a.expected is not None else "",
+                                           a.attribute, a.says, a.target)).lower()
+
+
+def clause_gaps(r: Any, cases: Sequence[TestCase], reasons: str) -> List[Dict[str, Any]]:
+    """Outcomes of a requirement's clauses that no assertion of its cases checks: `marks it as active` (an assertion about
+    the active / selected / expanded state), `displays its content` (something shown), `hides the previous content` (a
+    hidden / negated-visible check, and when the clause says previous / other / another, a case that clicks two different
+    elements first). A `not_covered` reason of the requirement that names the concept explains it."""
+    gaps: List[Dict[str, Any]] = []
+    text = f"{r.text}"
+    seen = set()
+    asserts = [(c, a) for c in cases for a in c.assertions]
+    for clause in (c.strip() for c in _CLAUSE_SPLIT.split(text) if c and c.strip()):
+        for name, rx, holds in _CONCEPTS:
+            if not re.search(rx, clause, re.I) or (name, clause) in seen:
+                continue
+            seen.add((name, clause))
+            two_elements = bool(_OTHER.search(clause)) and name == "hidden"
+            ok = False
+            for c, a in asserts:
+                hay = _assertion_hay(a)
+                if name == "hidden":
+                    good = a.kind == "hidden" or (a.negate and a.kind in {"visible", "text_contains"}) or re.search(holds, hay)
+                elif name == "shown":
+                    good = (a.kind in {"visible", "text_contains", "text_equals", "count"} and not a.negate) or re.search(holds, hay)
+                else:
+                    good = re.search(holds, hay)
+                if not good:
+                    continue
+                if two_elements:  # the previous one hidden needs a second element clicked in the case
+                    clicks = {(s.target or s.locator or "").strip().lower() for s in c.steps if s.action == "click"}
+                    if len([x for x in clicks if x]) < 2:
+                        continue
+                ok = True
+                break
+            if ok or name in reasons or (two_elements and re.search(r"only one|one tab|single|several|multiple|second|more than one", reasons)):
+                continue
+            how = {"active": "an assertion of the active / selected / expanded state (aria-selected, aria-expanded, an icon or "
+                             "text that changes), not only that something is visible",
+                   "hidden": "a hidden check" + (" in a case that first clicks two different elements (open one, then the other), "
+                                                 "so the previous one can be seen to close" if two_elements else ""),
+                   "shown": "an assertion that it is shown"}[name]
+            gaps.append({"requirement_id": r.id, "code": "clause_unchecked", "value": name,
+                         "detail": f"{r.id} says {clause!r}, but no case of {', '.join(c.id for c in cases)} checks it: add "
+                                   f"{how}; or say in `not_covered` why this page cannot show it (for example: it has only "
+                                   "one such element)"})
+    return gaps
+
+
 def requirement_gaps(cs: CaseSet, cx: "_Ctx") -> List[Dict[str, Any]]:
     """What a requirement's cases leave unchecked, found by code (the judge missed both in live runs, also with thinking on):
 
@@ -1506,6 +1628,9 @@ def requirement_gaps(cs: CaseSet, cx: "_Ctx") -> List[Dict[str, Any]]:
                          "detail": f"{r.id} says the page should show {v!r} ({r.text!r}), but no assertion of "
                                    f"{', '.join(c.id for c in cases)} checks it: add one (its text, an attribute such as "
                                    f"class, or a locator holding it), or say in `not_covered` why {v!r} cannot be checked"})
+        said = " ".join(str(g.get("value")) for g in gaps if g["requirement_id"] == r.id)  # already asked for by value
+        gaps.extend(g for g in clause_gaps(r, cases, reasons)
+                    if not (said and re.search(dict((n, rx) for n, rx, _ in _CONCEPTS)[g["value"]], said, re.I)))
         covers = {oid for c in cases for oid in c.covers}
         for o in cx.obligations:
             if o.requirement_id != r.id or o.id not in covers:
