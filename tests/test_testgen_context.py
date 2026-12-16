@@ -13,6 +13,7 @@ from src.qa_gen.agentic import change_context as cc
 from src.qa_gen.agentic import researcher as rs
 from src.qa_gen.agentic.context_checks import (
     RepoAtCommit,
+    catalogue_row_self_specified,
     check_citation,
     classify_url,
     issues_for_revision,
@@ -153,6 +154,34 @@ def test_validate_brief_drops_bad_citations_marks_unclear_and_flags_invented_and
     b2 = validate_brief(_brief([Requirement(id="R1", text="n", task_quote="needs a name",
                                             code=[f"dev/tests/integration/ContactTest.php:1-2@{C}"], pages=["/contact/"])]), repo, ledger)
     assert b2.validation["only_test_code_cited"] == ["R1"] and any("only test code" in i for i in issues_for_revision(b2))
+
+
+def test_a_catalogue_rows_own_pass_wording_stays_cited_without_code(repo: RepoAtCommit):
+    """Run 20261216-112335: 19 of 43 cases were pointless "Clarification needed" questions - [TC001]/[TC009]/[MAG-CMS-001]
+    etc, whose own text already says what passes, were downgraded to `unclear` for want of a code citation they never
+    needed. They must stay `cited` with no code, while an ordinary task-mode requirement without one still goes `unclear`."""
+    assert catalogue_row_self_specified(
+        Requirement(id="[TC001]", text="[TC001] Open the page URL. Pass: The page loads successfully.",
+                    task_quote="[TC001] Open the page URL. Pass: The page loads successfully.", source="task"))
+    assert catalogue_row_self_specified(
+        Requirement(id="R16", text="Favicon loads correctly",
+                    task_quote="[TC009] Check the favicon. Pass: The favicon loads correctly.", source="task"))
+    assert not catalogue_row_self_specified(  # not bracketed as a catalogue id: an ordinary task sentence
+        Requirement(id="R2", text="email invalid", task_quote="an invalid email address is rejected", source="task"))
+    assert not catalogue_row_self_specified(  # bracketed but not from the task (code mode / a live finding)
+        Requirement(id="[TC001]", text="[TC001] Open the page URL. Pass: The page loads successfully.",
+                    task_quote="[TC001] Open the page URL. Pass: The page loads successfully.", source="code"))
+
+    reqs = [
+        Requirement(id="[TC001]", text="[TC001] Open the page URL. Pass: The page loads successfully.",
+                    task_quote="[TC001] Open the page URL. Pass: The page loads successfully.", pages=["/"]),
+        Requirement(id="R2", text="email invalid", task_quote="an invalid email address is rejected", pages=["/contact/"]),
+    ]
+    b = validate_brief(_brief(reqs, task="[TC001] Open the page URL. Pass: The page loads successfully. "
+                                         "an invalid email address is rejected", urls=["/", "/contact/"]), repo, EvidenceLedger())
+    assert b.requirements[0].status == "cited" and b.requirements[0].code == [] and b.requirements[0].unclear_reason is None
+    assert b.requirements[1].status == "unclear"  # unchanged: still needs code or a person's answer
+    assert b.done_when["every_requirement_cited_or_unclear"] is True  # self-specified without code, or unclear: both ok
 
 
 def test_candidate_urls_are_resolved_with_routes_and_controllers(repo: RepoAtCommit):

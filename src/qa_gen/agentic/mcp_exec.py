@@ -4,9 +4,13 @@ from __future__ import annotations
 
 For every approved case code starts a FRESH Playwright MCP server (its own in-memory browser, so one case's login, cart or
 permissions never reach the next) and an ADK agent (`testgen_executor`, providers.yaml `testgen_stages.executor`) that gets:
-the case's steps, data and checks in words, the Playwright MCP tools (an allowlist: no code evaluation, no uploads, no tabs),
-and four local tools to report with (`record_step`, `record_check`, `record_observation`, `finish_case`). It never decides a bug:
-the expected results come from the case (task or code); the page only shows what happens.
+a preamble (`global_preamble`, once per run, in front of every case's prompt) with the site's description, the rules that bind
+every case and defects already known about: first the intro of the original task-mode checklist itself (`task_preamble`, the
+text before its first numbered section, carried from `ContextBrief.task` into `CaseSet.task`, i.e. the output of the stage
+before this one), then `testgen.yaml execute.site_description` / `scope_rules` / `known_issues`, then a fixed severity rubric;
+then the case's steps, data and checks in words (`case_prompt`); the Playwright MCP tools (an allowlist: no code evaluation, no
+uploads, no tabs); and four local tools to report with (`record_step`, `record_check`, `record_observation`, `finish_case`).
+It never decides a bug: the expected results come from the case (task or code); the page only shows what happens.
 
 Harness, in code, around the agent:
   * every MCP call is recorded in order (`mcp_evidence.CallRecord`: page URL, page snapshot after the call, output) under
@@ -138,6 +142,9 @@ ACT_TOOLS = ("browser_click", "browser_hover", "browser_type", "browser_select_o
 _NOT_ACTIONABLE = re.compile(r"outside of the viewport|not visible|is not enabled|intercepts pointer|waiting for locator\('aria-ref", re.I)
 REPEAT_FAILS = 2  # the same action on the same target that failed this often in a row is refused
 _REF_TARGET = re.compile(r"^(?:f\d+)?e\d+$")
+# a ref written the way the snapshot prints it (`ref=e30`, `[ref=e30]`): the server reads it as a selector with an unknown
+# engine and fails (seen live: 3 of 16 explorer calls lost to it)
+_REF_WRITTEN = re.compile(r"^\[?\s*ref\s*=\s*((?:f\d+)?e\d+)\s*\]?$")
 # One element by ref: is it on screen? When it is not, is there exactly one SHOWN element of the same tag with the same label (text or
 # aria-label)? That one is tagged `data-qa-pick` so the next click can name it by selector. (Playwright counts an opacity:0 link as
 # clickable, so a click on the hidden mobile / register copy "works" and does nothing the case means.)
@@ -1032,6 +1039,10 @@ def wrap_tool(tool: Any, recorder: CaseRecorder) -> Any:
 
     async def run_async(*, args: Dict[str, Any], tool_context: Any = None) -> Any:
         name = getattr(tool, "name", "tool")
+        for key in ("target", "ref"):
+            m = _REF_WRITTEN.match(str(args.get(key) or "").strip())
+            if m:
+                args = {**args, key: m.group(1)}
         if name == "browser_click" and recorder.deny:
             label = ref_label(recorder.last_snapshot, args.get("target") or args.get("ref"))
             hit = deny_hit([label, str(args.get("element") or ""), str(args.get("target") or "")], recorder.deny)
@@ -1172,11 +1183,76 @@ def _target_hint(case_step: Any, targets: Dict[str, Any]) -> str:
     return f"the {nm}" if nm else ""
 
 
+SEVERITY_RUBRIC = (
+    "## Severity, when you note a defect (record_observation)\n"
+    "- critical: blocks a core action (buying, signing in, checkout) or breaks the page\n"
+    "- high: a feature customers use is broken\n"
+    "- medium: a visible defect or wrong content\n"
+    "- low: cosmetic, or a minor accessibility issue\n"
+    "Say the severity word in the observation text."
+)
+# A task-mode checklist's first numbered section, e.g. "1. Homepage Rendering" or "# 1. Page Basics": where its own
+# site-description / scope-rules / known-issues intro ends and its per-section detail (already distilled into the cases
+# themselves) begins.
+_FIRST_SECTION = re.compile(r"^\s*(?:#{1,3}\s*)?1\.\s+\S", re.M)
+TASK_PREAMBLE_CHARS = 4000  # the intro is site context and rules, not a case's own steps; it need not be large
+
+
+def task_preamble(task: Optional[str]) -> str:
+    """The part of a task-mode checklist that comes before its first numbered section: the site's own description, the
+    rules that bind every section and defects it already names as known -- written once by whoever gave the task (see
+    `cmd_testgen --task`), carried verbatim from `ContextBrief.task` into `CaseSet.task` (`cases.json`), and from there into
+    every case's exec prompt by `global_preamble`, the way a human checklist states them once instead of inside each
+    numbered section. Empty when the task has no text before a first numbered section (a short one-line goal, or no
+    checklist at all)."""
+    text = str(task or "").strip()
+    if not text:
+        return ""
+    m = _FIRST_SECTION.search(text)
+    intro = text[: m.start()].strip() if m else ""
+    if not intro:
+        return ""
+    if len(intro) > TASK_PREAMBLE_CHARS:
+        intro = intro[:TASK_PREAMBLE_CHARS] + f"\n... [the task's intro is cut here: {TASK_PREAMBLE_CHARS} of {len(intro)} characters]"
+    return intro
+
+
+def global_preamble(settings: Any, task: Optional[str] = None) -> str:
+    """What every case's prompt opens with, once, instead of inside every case: the kind of preface a human checklist gives
+    before its numbered sections. First the task's own intro (`task_preamble`, from `CaseSet.task`: the output of the stage
+    before this one), then `testgen.yaml execute.site_description` / `scope_rules` / `known_issues` (a project may add to, or
+    stand in for, what the task said), then the fixed severity rubric. Empty string when none of these four has anything to
+    say (the severity rubric alone is not worth repeating on every case otherwise)."""
+    intro = task_preamble(task)
+    desc = str(getattr(settings, "site_description", None) or "").strip()
+    rules = list(getattr(settings, "scope_rules", None) or [])
+    known = list(getattr(settings, "known_issues", None) or [])
+    if not (intro or desc or rules or known):
+        return ""
+    parts: List[str] = []
+    if intro:
+        parts.append("## About this site and its rules (from the task)\n" + intro)
+    if desc:
+        parts.append("## About this site\n" + desc)
+    if rules:
+        parts.append("## Scope rules for every case\n" + "\n".join(f"- {r}" for r in rules))
+    if known:
+        parts.append("## Known issues (report these as \"known issue\", not as a new finding, unless they got worse)\n"
+                     + "\n".join(f"- {k}" for k in known))
+    parts.append(SEVERITY_RUBRIC)
+    return "\n\n".join(parts)
+
+
 def case_prompt(case: Any, *, base_url: str, data: Dict[str, str], unique: str, run_id: str, targets: Dict[str, Any],
-                writes_allowed: bool) -> Tuple[str, bool]:
-    """The task for one case (text) and whether it uses a secret."""
+                writes_allowed: bool, preamble: str = "") -> Tuple[str, bool]:
+    """The task for one case (text) and whether it uses a secret. `preamble` (from `global_preamble`) is the site context and
+    rules that apply to every case; it goes in front, once, the way a human checklist states them before its numbered
+    sections rather than inside each one."""
     uses_secret = False
-    L: List[str] = [f"# Case {case.id}: {case.title}", f"Type: {case.type}; priority: {case.priority}", f"Site: {base_url}", ""]
+    L: List[str] = []
+    if preamble:
+        L += [preamble, ""]
+    L += [f"# Case {case.id}: {case.title}", f"Type: {case.type}; priority: {case.priority}", f"Site: {base_url}", ""]
 
     def fill(text: Any) -> str:
         nonlocal uses_secret
@@ -1298,7 +1374,7 @@ async def _open_real(launch: Launch, recorder: CaseRecorder) -> Tuple[Dict[str, 
 
 
 def build_agent(case: Any, recorder: CaseRecorder, toolset: Any, log: Any, *, provider_name: Optional[str] = None,
-                model_name: Optional[str] = None) -> Any:
+                model_name: Optional[str] = None, skill: str = "testgen-executor") -> Any:
     from google.adk.agents import LlmAgent
 
     from src.providers.registry import get_provider_registry
@@ -1309,7 +1385,7 @@ def build_agent(case: Any, recorder: CaseRecorder, toolset: Any, log: Any, *, pr
 
     # provider_name / model_name are already resolved by `models_to_try` (stage config or the provider's default)
     model = bound_model(get_provider_registry().get_adk_model(provider_name=provider_name, model_name=model_name), stage=STAGE)
-    instruction = load_skill("testgen-executor", fallback="Run the case in the browser and record every step and check.")
+    instruction = load_skill(skill, fallback="Run the case in the browser and record every step and check.")
     instruction += f"\n\n{SOURCE_DATA_RULE}"
     budget = run_budget(tool_budget())
     callbacks = executor_callbacks(log, budget)
@@ -1354,8 +1430,8 @@ NUDGE = ("You have not finished. Missing results: steps {steps}; checks {checks}
 
 async def run_case(case: Any, recorder: CaseRecorder, launch: Launch, prompt: str, *, driver: Optional[Driver] = None,
                    tool_factory: Optional[Callable[..., Any]] = None, provider_name: Optional[str] = None,
-                   model_name: Optional[str] = None, seconds: Optional[int] = None) -> Dict[str, Any]:
-    """Run one case's session. Returns `{"stop_reason", "agent": {...stats}}`. Never raises for an agent or server failure: the
+                   model_name: Optional[str] = None, seconds: Optional[int] = None, skill: str = "testgen-executor") -> Dict[str, Any]:
+    """Run one case's session (`skill`: the agent's instructions; the page explorer of catalogue mode passes its own). Returns `{"stop_reason", "agent": {...stats}}`. Never raises for an agent or server failure: the
     reason is returned and the verdict is decided from what was recorded."""
     info: Dict[str, Any] = {"stop_reason": None, "agent": {}}
     close: Callable[[], Awaitable[None]] = _noop
@@ -1373,7 +1449,8 @@ async def run_case(case: Any, recorder: CaseRecorder, launch: Launch, prompt: st
         if driver is not None:
             await driver(CaseHandle(case, recorder, tools))
         else:
-            await _run_agent(case, recorder, toolset, prompt, info, provider_name=provider_name, model_name=model_name, seconds=seconds)
+            await _run_agent(case, recorder, toolset, prompt, info, provider_name=provider_name, model_name=model_name, seconds=seconds,
+                             skill=skill)
         await _harness_evidence(recorder, tools)
     except Exception as exc:  # noqa: BLE001
         info["stop_reason"] = info["stop_reason"] or f"{type(exc).__name__}: {str(exc)[:300]}"
@@ -1441,7 +1518,7 @@ def models_to_try(provider_name: Optional[str], model_name: Optional[str]) -> Li
 
 
 async def _run_agent(case: Any, recorder: CaseRecorder, toolset: Any, prompt: str, info: Dict[str, Any], *, provider_name: Optional[str],
-                     model_name: Optional[str], seconds: Optional[int]) -> None:
+                     model_name: Optional[str], seconds: Optional[int], skill: str = "testgen-executor") -> None:
     from src.qa_gen.agentic.researcher import CallLog, Deadline, _run, grant_calls, run_bounded
 
     attempts = models_to_try(provider_name, model_name)
@@ -1450,7 +1527,7 @@ async def _run_agent(case: Any, recorder: CaseRecorder, toolset: Any, prompt: st
         log = CallLog(label=f"executor {case.id}")
         info["model"] = f"{prov or 'default'}:{model or 'default'}"
         try:
-            agent = build_agent(case, recorder, toolset, log, provider_name=prov, model_name=model)
+            agent = build_agent(case, recorder, toolset, log, provider_name=prov, model_name=model, skill=skill)
         except Exception as exc:  # noqa: BLE001 - no key, unknown provider: the case is blocked with the reason
             info["stop_reason"] = f"the executor model could not be set up: {type(exc).__name__}: {str(exc)[:300]}"
             return
@@ -1748,6 +1825,7 @@ def execute_mcp(run_dir: Path, case_set: Any, *, settings: Any, base: str, allow
     totals = {"tool_calls": 0, "cases_run": 0}
     run_ctx = es._fc().RunContext.from_ui_map(es._read_json(run_dir / "ui_map.json") or {})
     inputs = es.run_inputs(run_dir, case_set)
+    preamble = global_preamble(settings, task=case_set.task)
     rows: List[Dict[str, Any]] = []
     for c in cases:
         dec = decisions[c.id]
@@ -1763,7 +1841,7 @@ def execute_mcp(run_dir: Path, case_set: Any, *, settings: Any, base: str, allow
                                 exec_data=exec_data, ed=ed, redact=redact, unique=unique, run_id=case_set.run_id, targets=targets,
                                 storage=(run_dir / storage_rel) if profile and login_ok else None, headed=headed, timeouts=timeouts,
                                 driver=driver, tool_factory=tool_factory, provider_name=provider_name, model_name=model_name,
-                                seconds=seconds, progress=progress, totals=totals, es=es)
+                                seconds=seconds, progress=progress, totals=totals, es=es, preamble=preamble)
         else:
             case_row = _row(c, dec, run_dir=run_dir)
         case_row["case_hash"] = inputs["case_hashes"].get(c.id)
@@ -1847,7 +1925,7 @@ def _run_one(case: Any, run_dir: Path, *, base: str, hosts: List[str], allow_wri
              exec_data: Any, ed: Any, redact: Callable[[str], str], unique: str, run_id: str, targets: Dict[str, Any],
              storage: Optional[Path], headed: bool, timeouts: Dict[str, int], driver: Optional[Driver],
              tool_factory: Optional[Callable[..., Any]], provider_name: Optional[str], model_name: Optional[str], seconds: Optional[int],
-             progress: bool, totals: Dict[str, int], es: Any) -> Dict[str, Any]:
+             progress: bool, totals: Dict[str, int], es: Any, preamble: str = "") -> Dict[str, Any]:
     """One case: a fresh session, the agent, the evidence files, the verdict row."""
     name = es.safe_name(case.id)
     case_dir = run_dir / "artifacts" / name
@@ -1859,7 +1937,7 @@ def _run_one(case: Any, run_dir: Path, *, base: str, hosts: List[str], allow_wri
     guard_file = work / "guard.ts"
     guard_file.write_text(render_guard(hosts=hosts, allow_writes=allow_writes, write_paths=write_paths, log_file=str(guard_log)), encoding="utf-8")
     prompt, _uses_secret = case_prompt(case, base_url=base, data=dict(exec_data.data), unique=unique, run_id=run_id, targets=targets,
-                                       writes_allowed=allow_writes)
+                                       writes_allowed=allow_writes, preamble=preamble)
     secrets = _secrets_used(case, exec_data)
     secrets_file = None
     if secrets:

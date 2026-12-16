@@ -148,7 +148,7 @@ BLOCKING = ("unknown_requirement_ids", "no_requirement", "bad_type", "bad_action
             "citation_invalid", "literal_not_in_source", "derived_invalid", "setting_precondition_missing",
             "nothing_checked", "writes_without_cleanup", "duplicate_case", "data_dependency_unstated", "fact_invalid",
             "obligation_not_covered", "no_entry_page", "ui_state_not_set_up", "tautological_assertion",
-            "contradictory_assertions", "after_step_out_of_range")
+            "contradictory_assertions", "after_step_out_of_range", "expects_defect", "url_already_matches")
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -316,7 +316,7 @@ def task_span(quote: Optional[str], task: Optional[str]) -> Optional[str]:
         return None
     for i in range(len(words) - n + 1):
         if [w.group(0) for w in words[i:i + n]] == q:
-            return (task or "")[words[i].start():words[i + n - 1].end()]
+            return (task or "")[words[i].start():_span_end(task or "", words[i + n - 1].end())]
     # the same words with an article dropped or added ("navigates to login page" for "navigates to the login page"):
     # articles never change what the task says, and a designer that kept failing this check lost a correct case. The
     # span returned is the task's own text, so values are still checked against it.
@@ -327,8 +327,16 @@ def task_span(quote: Optional[str], task: Optional[str]) -> Optional[str]:
     kept = [w for w in words if w.group(0) not in _ARTICLES]
     for i in range(len(kept) - k + 1):
         if [w.group(0) for w in kept[i:i + k]] == content:
-            return (task or "")[kept[i].start():kept[i + k - 1].end()]
+            return (task or "")[kept[i].start():_span_end(task or "", kept[i + k - 1].end())]
     return None
+
+
+def _span_end(task: str, end: int) -> int:
+    """The span's end with the punctuation right after its last word: the quote's words end at "cart", but the task's
+    text is "cart." and an expected value "... shopping cart." is written there, full stop included."""
+    while end < len(task) and task[end] in ".,;:!?…)]\"'”’»":
+        end += 1
+    return end
 
 
 _ARTICLES = {"the", "a", "an"}
@@ -782,10 +790,100 @@ def _locator_names(locator: Optional[str]) -> List[str]:
 def _tautological(a: Assertion, locator: Optional[str]) -> bool:
     """A text check whose expected text the locator already requires (`getByRole('link', {name: 'Login'})` + contains
     'Login'): it passes whenever the element is found, so it checks that the element exists, not what the case is about."""
+    if a.kind == "accessible_name" and not a.negate and a.expected in (None, ""):
+        # "a name exists" on an element found by its name (getByRole('link', {name: 'All Products'})): always true
+        return any(n.strip() for n in _locator_names(locator))
     if a.kind not in TEXT_ON_ELEMENT_KINDS or a.negate or a.derived is not None:
         return False
     exp = _norm_word(_expected_str(a.expected)) if a.expected not in (None, "") else ""
     return bool(exp) and any(exp in n for n in _locator_names(locator))
+
+
+# a case written to confirm a defect ("Close nav button has no accessible name (defect)"): it passes while the defect is there
+_DEFECT_WORDS = re.compile(r"\b(defects?|bugs?|wcag\s+[\d.]+\s+(?:failure|violation))\b", re.I)
+
+
+def expects_defect(case: TestCase) -> List[Tuple[str, str]]:
+    """(item, why) for each part of the case that asks for the defect instead of the right behaviour: an `accessible_name` check
+    negated with no expected text ("has no name"), or a title / expected result that calls the outcome a defect or a bug. A
+    test checks what the page should do, so it FAILS while the defect is there."""
+    out: List[Tuple[str, str]] = []
+    if _DEFECT_WORDS.search(case.title or ""):
+        out.append(("case", f"the title {case.title!r} names a defect"))
+    for a in case.assertions:
+        if a.kind == "accessible_name" and a.negate and a.expected in (None, ""):
+            out.append((a.id, "it asks that the element has NO accessible name"))
+        elif _DEFECT_WORDS.search(a.says or ""):
+            out.append((a.id, f"its expected result {a.says!r} names a defect"))
+    return out
+
+
+def _goto_before(case: TestCase, step_no: int) -> Tuple[Optional[str], bool]:
+    """(the URL of the last `goto` at or before step `step_no`, whether an action follows that goto up to `step_no`)."""
+    url, acted = None, False
+    for s in case.steps[:step_no]:
+        if s.action == "goto":
+            url, acted = (s.url or "").strip(), False
+        else:
+            acted = True
+    return url, acted
+
+
+def url_already_matches(case: TestCase) -> List[Tuple[str, str]]:
+    """(assertion id, why) for `url_contains` checks that hold before the case's action: "/" (every URL has it), or a part
+    of the page the case opened itself when every check of the case is a URL check. Such a case passes when the click does
+    nothing (seen live: "clicking the logo goes to the homepage" opened the homepage, clicked the logo that is not a link, and
+    checked that the URL contains "/")."""
+    out: List[Tuple[str, str]] = []
+    url_only = all(a.kind == "url_contains" for a in case.assertions)
+    for a in case.assertions:
+        if a.kind != "url_contains" or a.negate or a.expected is None:
+            continue
+        exp = _expected_str(a.expected).strip()
+        if exp in ("", "/"):
+            out.append((a.id, f"url_contains {exp!r} holds on every page"))
+            continue
+        start, acted = _goto_before(case, a.after_step or len(case.steps))
+        if url_only and acted and start and exp.rstrip("/") and exp.rstrip("/") in start:
+            out.append((a.id, f"url_contains {exp!r} already holds on {start!r}, the page the case opens before its action"))
+    return out
+
+
+_STEP_STOP = {"the", "and", "click", "clicks", "button", "link", "on", "of", "in", "a", "an", "to", "its", "with", "page", "open",
+              "opens", "item", "first", "for", "from", "that", "this"}
+
+
+def _words(text: Any) -> set:
+    return {w for w in re.findall(r"[a-z0-9]+", str(text or "").lower()) if len(w) > 2 and w not in _STEP_STOP}
+
+
+def live_differs(case: TestCase, cx: "_Ctx") -> List[Tuple[str, str]]:
+    """(assertion id, what the live page did) for URL checks after a click whose element the live browse clicked and saw lead
+    elsewhere (or nowhere). Not blocking: the requirement may be right and the site wrong; the reviewer is told the case is
+    expected to fail."""
+    seen = [(rid, r.live) for rid, r in cx.req.items() if r.live and str(r.live.get("action") or "").lower().startswith("click")]
+    if not seen:
+        return []
+    out: List[Tuple[str, str]] = []
+    for n, s in enumerate(case.steps, 1):
+        if s.action != "click":
+            continue
+        t = cx.idx.targets.get(str(s.target or "").strip())
+        step_text = f"{s.target or ''} {getattr(t, 'name', '') if t else ''}"
+        for rid, live in seen:
+            el = str(live.get("element") or "")
+            hit = (el and el.lower() in step_text.lower()) or len(_words(step_text) & _words(f"{el} {live.get('result')}")) >= 2
+            if not hit:
+                continue
+            went = str(live.get("url") or "")
+            nowhere = bool(re.search(r"not a link|no navigation|remains on|stays on|does not navigate", str(live.get("result")), re.I))
+            for a in case.assertions:
+                if a.kind != "url_contains" or a.negate or (a.after_step and a.after_step < n):
+                    continue
+                exp = _expected_str(a.expected).strip()
+                if nowhere or (exp and went and exp not in went):
+                    out.append((a.id, f"{rid}: the live page, on a click of {el!r}: {str(live.get('result'))[:200]}"))
+    return out
 
 
 def contradicting_pairs(case: TestCase) -> List[Tuple[Assertion, Assertion]]:
@@ -1013,6 +1111,19 @@ def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
             out["problems"].append(_problem(case, "after_step_out_of_range", a.id,
                                             f"after_step {a.after_step}: the case has steps 1..{len(case.steps)}"))
             a.after_step = None
+    for item, why in expects_defect(case):
+        out["problems"].append(_problem(case, "expects_defect", item,
+                                        f"{why}. A case checks what the page SHOULD do and fails while the defect is there: write it "
+                                        "the right way round (e.g. 'the button has an accessible name', with the title saying what "
+                                        "is checked, not 'defect')"))
+    for aid, why in url_already_matches(case):
+        out["problems"].append(_problem(case, "url_already_matches", aid,
+                                        f"{why}, so the check passes even when the action does nothing. Start on another page "
+                                        "(the requirement's Given), or check what the action changes"))
+    for aid, why in live_differs(case, cx):
+        out["warnings"].append(_problem(case, "live_page_differs", aid,
+                                        f"expected to fail: {why}. Keep the case if the requirement is right (the site is then "
+                                        "wrong)"))
     for x, y in contradicting_pairs(case):
         out["problems"].append(_problem(case, "contradictory_assertions", y.id,
                                         f"{x.id} and {y.id} ask for opposite states of {x.target or x.locator} at the same moment "

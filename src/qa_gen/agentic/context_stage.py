@@ -64,7 +64,7 @@ def _brief_from_output(out: ResearcherOutput, *, run_id: str, project_id: str, t
     return ContextBrief(
         run_id=run_id, project=project_id, mode="task", task=task, url=url,
         kb={"snapshot": kb["snapshot"], "commit": kb["commit"], "theme": kb.get("theme")}, stage=stage,
-        requirements=[r.model_copy(deep=True) for r in out.requirements],
+        requirements=[r.model_copy(deep=True, update={"live": None}) for r in out.requirements],  # `live` is set by code only
         candidate_urls=list(out.candidate_urls),
         not_ui_testable=[n.model_copy(deep=True) for n in out.not_ui_testable],
     )

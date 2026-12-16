@@ -59,12 +59,14 @@ def run_task_pipeline(project_id: str, url: str, task: str, expected: str = "", 
                       theme: Optional[str] = None,
                       report: Optional[Callable[[str, Dict[str, Any]], None]] = None,
                       execute: bool = False, auth: Optional[str] = None, allow_hosts: Sequence[str] = (),
-                      probe: bool = True) -> Dict[str, Any]:
+                      probe: bool = True,
+                      after_context: Optional[Callable[[Path, Any], None]] = None) -> Dict[str, Any]:
     """Run stages 1-4 one after another (and stage 5 when `execute`, against `url`, with the login profile `auth` and the
     extra hosts `allow_hosts`). Between explore and design the live probe (read-only: it loads the pages, never clicks a
     submit) checks the UI map on the site, also without `execute`: the designer needs what it finds (hidden elements, live
     validation rules, script-made messages); `probe=False` skips it and the map records that it is unchecked.
-    `report(stage, result)` is called after each stage (stage = context, explore, probe, design, execute). Returns the results and the run folder. A stage that failed (no answer) or left nothing to build on (no
+    `after_context(run_dir, brief)` may change the Context brief in place before the next stage (catalogue mode adds the live
+    findings); the brief is then written again. `report(stage, result)` is called after each stage (stage = context, explore, probe, design, execute). Returns the results and the run folder. A stage that failed (no answer) or left nothing to build on (no
     requirements, no UI targets) stops the chain: the result then holds `stopped_after` (the stage) and `stop_reason`,
     and the later stages are not run (they would spend model time on an empty input).
 
@@ -85,7 +87,19 @@ def run_task_pipeline(project_id: str, url: str, task: str, expected: str = "", 
     url = check_url(url)
     text = compose_task(task, expected)
     done: Dict[str, Any] = {}
-    n_stages = 5 if execute else 4
+    # Count every stage that will actually run (context + explore + design always; probe and execute only when asked),
+    # so the "Stage N/M" lines in the log match what the UI's own progress strip shows - `probe` used to run silently,
+    # with no such line, which left the log one stage short of the UI (5 shown there, "Stage 1/4" in the log).
+    n_stages = 3 + (1 if probe else 0) + (1 if execute else 0)
+    stage_no = {"context": 1, "explore": 2}
+    next_no = 3
+    if probe:
+        stage_no["probe"] = next_no
+        next_no += 1
+    stage_no["design"] = next_no
+    next_no += 1
+    if execute:
+        stage_no["execute"] = next_no
 
     tally = TokenTally()
     tally.install()
@@ -95,16 +109,21 @@ def run_task_pipeline(project_id: str, url: str, task: str, expected: str = "", 
             if report:
                 report(name, res)
 
-        with stage_logger("context", 1, n_stages, tally=tally):
+        with stage_logger("context", stage_no["context"], n_stages, tally=tally):
             step("context", run_task_context(project_id, text, url, run_id, out_base,
                                              stage_provider("context", provider_name),
                                              stage_model("context", model_name), theme))
         d = Path(done["context"]["run_dir"])
+        if after_context and done["context"].get("brief") is not None and not (done["context"]["brief"].stage or {}).get("failed"):
+            from src.qa_gen.agentic.context_stage import write_brief
+
+            after_context(d, done["context"]["brief"])
+            write_brief(done["context"]["brief"], d)
         why = stage_stop_reason("context", done["context"])
         if why:
             return _result(done, d, tally, stopped_after="context", stop_reason=why)
 
-        with stage_logger("explore", 2, n_stages, tally=tally):
+        with stage_logger("explore", stage_no["explore"], n_stages, tally=tally):
             step("explore", run_explore(d, stage_provider("explorer", provider_name),
                                         stage_model("explorer", model_name)))
         why = stage_stop_reason("explore", done["explore"])
@@ -114,14 +133,15 @@ def run_task_pipeline(project_id: str, url: str, task: str, expected: str = "", 
         if probe:  # one read-only visit of the live pages: which targets are hidden on load, and what opens them
             from src.qa_gen.agentic.live_probe import record_probe_failure, run_probe
 
-            try:
-                done["probe"] = run_probe(d, url, tuple(allow_hosts or ()))
-            except Exception as exc:  # the probe only helps the designer; a failure never stops the run, but is recorded
-                done["probe"] = record_probe_failure(d, f"{type(exc).__name__}: {exc}"[:300])
+            with stage_logger("probe", stage_no["probe"], n_stages, tally=tally):
+                try:
+                    done["probe"] = run_probe(d, url, tuple(allow_hosts or ()))
+                except Exception as exc:  # the probe only helps the designer; a failure never stops the run, but is recorded
+                    done["probe"] = record_probe_failure(d, f"{type(exc).__name__}: {exc}"[:300])
             if report:
                 report("probe", done["probe"])
 
-        with stage_logger("design", 3, n_stages, tally=tally):
+        with stage_logger("design", stage_no["design"], n_stages, tally=tally):
             step("design", run_design(d, test_data,
                                       stage_provider("designer", provider_name),
                                       stage_model("designer", model_name),
@@ -135,7 +155,7 @@ def run_task_pipeline(project_id: str, url: str, task: str, expected: str = "", 
                 return _result(done, d, tally, stopped_after="design", stop_reason=why)
             from src.qa_gen.agentic.execute_stage import run_execute
 
-            with stage_logger("execute", 4, n_stages, tally=tally):
+            with stage_logger("execute", stage_no["execute"], n_stages, tally=tally):
                 step("execute", run_execute(d, base_url=_origin(url), test_data=test_data, auth=auth,
                                             allow_hosts=tuple(allow_hosts or ()), project=project_id))
 

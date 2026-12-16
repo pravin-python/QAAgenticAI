@@ -94,6 +94,13 @@ class ExecSettings:
     # that posts and changes no store data. The login URLs of the test data's auth profiles are always added.
     write_paths: List[str] = field(default_factory=list)
     timeouts: Dict[str, int] = field(default_factory=lambda: dict(DEFAULT_TIMEOUTS_MS))  # keys of DEFAULT_TIMEOUTS_MS
+    # What every case's prompt opens with (`mcp_exec.global_preamble`), the way a human checklist states the site and its
+    # rules once instead of inside every numbered section: a short "what this site is" paragraph, the rules that bind
+    # every case (desktop only, don't check out, ...), and defects already known about (reported as "known issue", not
+    # as a new finding, unless they got worse).
+    site_description: Optional[str] = None
+    scope_rules: List[str] = field(default_factory=list)
+    known_issues: List[str] = field(default_factory=list)
 
 
 # ======================================================================================================================
@@ -314,7 +321,7 @@ def load_exec_settings(project_id: str, path: Optional[Path] = None) -> ExecSett
     if not isinstance(block, dict):
         raise ValueError(f"testgen.yaml projects.{project_id}.execute must be a map")
     known = {"base_url", "allowed_hosts", "destructive_actions", "deny_click_text", "allow_writes", "auth", "timeouts",
-             "write_paths"}
+             "write_paths", "site_description", "scope_rules", "known_issues"}
     unknown = sorted(str(k) for k in block if k not in known)
     if unknown:
         raise ValueError(f"testgen.yaml execute: unknown key(s) {', '.join(unknown)} (allowed: {', '.join(sorted(known))})")
@@ -351,6 +358,12 @@ def load_exec_settings(project_id: str, path: Optional[Path] = None) -> ExecSett
             if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
                 raise ValueError(f"testgen.yaml execute.timeouts.{k} must be a positive number of milliseconds")
             s.timeouts[k] = v
+    if block.get("site_description") is not None:
+        if not isinstance(block["site_description"], str) or not block["site_description"].strip():
+            raise ValueError("testgen.yaml execute.site_description must be non-empty text")
+        s.site_description = block["site_description"].strip()
+    s.scope_rules = _text_list(block.get("scope_rules"), "scope_rules")
+    s.known_issues = _text_list(block.get("known_issues"), "known_issues")
     return s
 
 

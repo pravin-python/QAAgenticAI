@@ -56,6 +56,10 @@ class Requirement(BaseModel):
     page_should: PageShould = Field(default_factory=PageShould)
     pages: List[str] = Field(default_factory=list)  # candidate URL paths for this requirement
     unclear_reason: Optional[str] = None
+    # catalogue mode: what the live page showed for this requirement (set by code from the live exploration, never by the
+    # model): {"by": "browse", "behaviour" | "feature": ..., "element", "result", "call", "url"}. A requirement with `live` is a
+    # fact seen on the site: it needs no code citation to be tested.
+    live: Optional[Dict[str, Any]] = None
     # change mode only
     changed: Optional[Dict[str, Any]] = None  # file, symbol, kind, lines, diff excerpt
     trace: List[str] = Field(default_factory=list)  # how a page was reached from the change (graph path)
