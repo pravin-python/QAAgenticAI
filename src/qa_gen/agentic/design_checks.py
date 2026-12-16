@@ -1031,6 +1031,18 @@ def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
     case.trace.ui_target_ids = used_targets
 
     if case.needs_clarification:
+        from src.qa_gen.agentic.obligations import _shown_live
+
+        for rid in case.requirement_ids:
+            rt = [t for t in cx.m.targets if rid in t.requirement_ids]
+            live = [t.id for t in rt if "found by the live probe from the text" in (t.note or "")]
+            if live and _shown_live(rt):
+                out["problems"].append(_problem(case, "clarification_but_live_confirmed", "case",
+                                                f"{rid}: the live page shows the text the task quotes (target {', '.join(live)}), so there "
+                                                "is something to check against the task's own words: write an ordinary case on that target "
+                                                "(`source: task`, the quote as `ref`) instead of asking; the code's doubt is about the KB, "
+                                                "not about this site"))
+                break
         case.automatable = False
     elif not case.assertions:
         out["problems"].append(_problem(case, "nothing_checked", "case", "no assertion and no needs_clarification question"))

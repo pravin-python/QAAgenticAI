@@ -1716,7 +1716,8 @@ def execute_mcp(run_dir: Path, case_set: Any, *, settings: Any, base: str, allow
     cases = list(case_set.cases)
     missing = ed.missing_for_cases(cases, exec_data)
     decisions = es.decide_cases(cases, only=only, allow_writes=allow_writes, missing=missing, login_missing=login_missing)
-    runnable = [c.id for c in cases if decisions[c.id].get("state") == "runnable"]
+    # only an approved case is ever run: `decide_cases` already skips the rest (also with --only); this is the second lock
+    runnable = [c.id for c in cases if decisions[c.id].get("state") == "runnable" and (c.review or {}).get("status") == "approved"]
     by_case = {c.id: c for c in cases}
     previous = es._read_json(run_dir / "execution.json") if only else None
     es._clean_previous(run_dir, runnable if only else [c.id for c in cases])
