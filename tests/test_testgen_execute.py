@@ -318,3 +318,13 @@ def test_requests_the_host_allow_list_blocked_are_one_line_not_a_wall_of_observa
     md = render_report(cs, {"cases": [{"id": "C1", "title": c1.title, "verdict": "pass", "reason": "ok", "requirement_ids": ["R1"],
                                        "observations": obs}]})
     assert md.count("host_not_allowed") == 0 and "5 request(s) to other sites (fonts.example)" in md and "a real console error" in md
+
+
+def test_only_approved_cases_are_ever_runnable_whatever_else_is_asked():
+    cases = [mk_case("C1"), mk_case("C2", status="revise"), mk_case("C3", status="rejected_by_checks"), mk_case("C4", status="rejected_by_judge"),
+             mk_case("C5", status="not_judged"), mk_case("C6", status="needs_clarification", needs_clarification="which?")]
+    for only in (None, ["C1", "C2", "C3", "C4", "C5", "C6"]):  # naming a case with --only does not approve it
+        d = ex.decide_cases(cases, only=only, allow_writes=True, missing={})
+        assert [c for c, v in d.items() if v.get("state") == "runnable"] == ["C1"]
+        assert all(d[c]["verdict"] in ("skipped", "blocked") for c in ("C2", "C3", "C4", "C5", "C6"))
+    assert "not approved" in ex.decide_cases(cases, only=None, allow_writes=True, missing={})["C2"]["reason"]

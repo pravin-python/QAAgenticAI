@@ -975,3 +975,23 @@ def test_a_per_row_check_needs_a_whole_number_and_a_target_and_takes_the_aliases
     codes = [(c, a, k) for c, a, k in _codes(cs, skip=()) if c == "C2"]
     assert ("C2", "A1", "assertion_incomplete") in codes
     assert not any(c == "C1" and k == "assertion_incomplete" for c, _a, k in _codes(cs, skip=()))
+
+
+def test_a_clarification_for_a_requirement_the_live_page_confirms_is_sent_back(repo):
+    from src.qa_gen.agentic.design_checks import validate_cases
+    from src.qa_gen.agentic.models import DesignerOutput
+    from src.qa_gen.agentic.design_stage import set_from_output
+
+    brief, m = _brief(), _map()
+    t = m.targets[0]
+    t.requirement_ids = ["R2"]
+    t.note = 'found by the live probe from the text "Load More" the task quotes: 1 shown (link)'
+    t.live = {"visible": True}
+    out = DesignerOutput.model_validate({"cases": [_case("C1", reqs=("R2",), assertions=[], needs_clarification="is Load More wanted?")]})
+    cs = set_from_output(out, brief, m, {}, None)
+    validate_cases(cs, brief, m, repo, _ledger(brief, m), None)
+    assert ("C1", "case", "clarification_but_live_confirmed") in _codes(cs, skip=())
+    t.note, t.live = None, {}
+    cs2 = set_from_output(out, brief, m, {}, None)
+    validate_cases(cs2, brief, m, repo, _ledger(brief, m), None)
+    assert "clarification_but_live_confirmed" not in [c for *_x, c in _codes(cs2, skip=())]
