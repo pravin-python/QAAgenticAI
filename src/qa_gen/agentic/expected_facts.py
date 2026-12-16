@@ -2082,7 +2082,7 @@ def _conditions(rs: _Resolver, c: Dict[str, Any]) -> List[str]:
 
 def _label_facts(rs: _Resolver, targets: List[Any]) -> List[Dict[str, Any]]:
     """The accessible name of each mapped field / button / link target, read from the live template; a target whose
-    element has no name source at all gets a `label` fact with value 'missing' (an a11y defect to report)."""
+    element has no name source at all gets a `label` fact with value 'missing' (an accessibility defect to report)."""
     from src.qa_gen.agentic.ui_scan import scan_file
 
     out = []

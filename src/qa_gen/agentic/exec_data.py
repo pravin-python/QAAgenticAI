@@ -35,7 +35,7 @@ DEFAULT_DENY_CLICK_TEXT: Tuple[str, ...] = (
     "place order", "pay now", "pay", "delete", "remove account", "cancel order", "confirm purchase", "submit order",
 )
 # the executor reads action_ms and login_ms; expect_ms and test_ms are accepted so older testgen.yaml files load
-DEFAULT_TIMEOUTS_MS: Dict[str, int] = {"action_ms": 10000, "expect_ms": 5000, "test_ms": 60000, "login_ms": 15000}
+DEFAULT_TIMEOUTS_MS: Dict[str, int] = {"action_ms": 6000, "expect_ms": 5000, "test_ms": 60000, "login_ms": 15000}
 SECRET_ENV_PREFIX = "TESTGEN_SECRET_"
 MIN_SECRET_LEN = 4  # shorter values are redacted as whole words only
 COMMON_SHORT_TOKENS = frozenset({"0", "1", "true", "false", "yes", "no", "on", "off", "null", "none", "nil", "y", "n"})

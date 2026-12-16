@@ -202,11 +202,13 @@ class UiMap(BaseModel):
 # Stage 3 (Designer) and stage 4 (Judge): the test cases and the judge's report, both in `cases.json` (key `judge`).
 # The expected result of every check comes from the task or the KB code (`source` + `ref`), never from the live site.
 # ----------------------------------------------------------------------------------------------------------------------
-CaseType = Literal["functional", "negative", "boundary", "regression", "ui", "a11y"]
+CaseType = Literal["functional", "negative", "boundary", "regression", "ui"]
 ASSERTION_KINDS = ("visible", "hidden", "text_contains", "text_equals", "url_contains", "count", "enabled", "disabled",
                    "attribute", "value", "response_status",
-                   # every repeated item's text matches (a filter really filters), and the a11y checks
-                   "each_text_matches", "accessible_name", "focused", "role")
+                   # every repeated item's text matches (a filter really filters), and the accessibility checks
+                   "each_text_matches", "accessible_name", "focused", "role",
+                   # layout, measured by code in the real page: how many repeated items stand side by side in one row
+                   "per_row")
 EACH_MATCH_MODES = ("contains", "starts_with", "ends_with", "equals")  # Assertion.match of `each_text_matches`
 STEP_ACTIONS = ("goto", "click", "fill", "select", "check", "uncheck", "press", "hover", "wait_for", "go_back", "reload")
 
@@ -266,7 +268,7 @@ class Assertion(BaseModel):
     locator: Optional[str] = None  # filled by code
     attribute: Optional[str] = None  # kind attribute
     expected: Optional[Any] = None  # literal: text, number, URL part, status code
-    count_op: Optional[str] = None  # kind count: eq (default) | gte | lte | gt | lt
+    count_op: Optional[str] = None  # kind count and per_row: eq (default) | gte | lte | gt | lt
     negate: bool = False  # "does NOT contain", "is NOT visible"
     derived: Optional[DerivedValue] = None
     source: str = ""  # task | kb (anything else is rejected: observations are never a source)

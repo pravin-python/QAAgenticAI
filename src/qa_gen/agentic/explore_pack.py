@@ -1117,6 +1117,37 @@ def _page_of(url: Optional[str]) -> Optional[str]:
 # ----------------------------------------------------------------------------------------------------------------------
 # the pack
 # ----------------------------------------------------------------------------------------------------------------------
+_CMS_DIRECTIVE = re.compile(r"\{\{(?:block|widget)\b([^}]*)\}\}")
+_CMS_ATTR = re.compile(r"""(\w+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+
+
+def cms_block_templates(path: str, a: int, b: int, repo: RepoAtCommit) -> List[Tuple[str, str]]:
+    """Template ids (module, template) of the `{{block class="Vendor\\Module\\Block\\X" template="dir/x.phtml"}}` and
+    `{{widget ...}}` directives on lines a..b of a CMS content file (e.g. a theme's `data/.../homes/home_classic.xml`). Such a
+    file holds the page's content, not a template: what the page draws from it is the template a directive names, which the
+    module of the directive's class owns (`MGS\\Mpanel\\Block\\Products\\Attributes` -> `MGS_Mpanel`). A template ref
+    written `Vendor_Module::dir/x.phtml` names its module itself."""
+    lines = repo.lines(path) or []
+    text = "\n".join(lines[max(a - 1, 0):max(b, a)])
+    out: List[Tuple[str, str]] = []
+    for m in _CMS_DIRECTIVE.finditer(text):
+        attrs = {k: (v1 or v2) for k, v1, v2 in _CMS_ATTR.findall(m.group(1))}
+        tpl = (attrs.get("template") or "").strip()
+        if not tpl.endswith(".phtml"):
+            continue
+        tid = _MODULE_REF.match(tpl)
+        if tid:
+            tid = (tid.group(1), tid.group(2))
+        else:
+            parts = [x for x in (attrs.get("class") or "").replace("\\\\", "\\").strip("\\").split("\\") if x]
+            if len(parts) < 2:
+                continue
+            tid = (f"{parts[0]}_{parts[1]}", tpl)
+        if tid not in out:
+            out.append(tid)
+    return out
+
+
 def _cited(r: Any) -> List[Tuple[str, int, int]]:
     out = []
     for c in r.code:
@@ -1251,6 +1282,15 @@ class _PackBuilder:
                 handles.append(h)
                 cited_handles.setdefault(h, []).append(path)
                 self.add_file(path)
+            elif path.endswith(".xml") and "/data/" in path:
+                # CMS content (a theme's demo pages): the templates its {{block}} / {{widget}} directives draw are what
+                # the page renders from it, so their elements go in the pack (seen live: a pack of unrelated popups, no
+                # element of the cited product grid, and a model that invented the file paths)
+                self.add_file(path)
+                for tid in cms_block_templates(path, a, b, repo):
+                    for f in _tid_files(tid, repo, themes):
+                        templates.append((f, "cited"))
+                        self.add_file(f)
             elif path.endswith(".php"):
                 ch = _controller_handle(path, repo)
                 if ch:

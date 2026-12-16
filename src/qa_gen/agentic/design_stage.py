@@ -31,7 +31,7 @@ from src.qa_gen.agentic.explore_stage import load_brief
 from src.qa_gen.agentic.models import CaseSet, ContextBrief, DesignerOutput, NotCovered, TestCase, UiMap
 
 STAGE_GOAL = ("Write test cases for every requirement and every planned test obligation (functional, negative, boundary, "
-              "regression, ui and a11y where the code shows the signal) whose expected results come only from the task "
+              "regression and ui (incl. accessible names, keyboard) where the code shows the signal) whose expected results come only from the task "
               "or the code; auto-fix what code can, check them by code gates and a fresh-context critic")
 EXCERPT_MAX_LINES = 600  # all excerpts of the design prompt together
 EXCERPT_PAD = 3  # lines around each cited range: a value is often a few lines from the line stage 1 or 2 cited

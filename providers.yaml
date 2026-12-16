@@ -139,3 +139,7 @@ testgen_stages:
     # tool calling over many browser turns needs the large model; nemotron-3.5-bolt-e4b answers "DEGRADED function cannot
     # be invoked" at NVIDIA, so every run lost its first call to the fallback (mcp_exec.models_to_try)
     model: nvidia/nemotron-3.5-super-vl-120b-a12b
+    # Thinking stays ON for the executor. Measured on the header-panel task (same page, same model): thinking off cut a case from
+    # ~400 s to ~60 s, but it picked the wrong one of two lookalike buttons (the mobile menu, 2 of 2 runs) and the case failed; thinking on
+    # picked the account button each time. The cap stops a runaway answer (the default is 65536 tokens, 100+ s).
+    max_output_tokens: 16384

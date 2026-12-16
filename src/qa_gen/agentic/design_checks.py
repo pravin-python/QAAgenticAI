@@ -50,7 +50,7 @@ from src.qa_gen.agentic.models import (ASSERTION_KINDS, EACH_MATCH_MODES, STEP_A
 from src.qa_gen.agentic.ui_scan import match_locator, scan_file
 from src.retrieval.evidence import EvidenceLedger
 
-CASE_TYPES = ("functional", "negative", "boundary", "regression", "ui", "a11y")
+CASE_TYPES = ("functional", "negative", "boundary", "regression", "ui")
 PRIORITIES = ("high", "medium", "low")
 _PRIORITY_ALIASES = {"p1": "high", "p2": "medium", "p3": "low", "critical": "high", "normal": "medium", "minor": "low"}
 ELEMENT_ACTIONS = {"click", "fill", "select", "check", "uncheck", "hover"}
@@ -64,7 +64,7 @@ TEXT_ON_ELEMENT_KINDS = {"text_contains", "text_equals"}
 # names the model uses for the vocabulary (seen in live runs and in other test tools); normalised by autofix_cases
 TYPE_ALIASES = {"positive": "functional", "happy_path": "functional", "happy": "functional", "smoke": "functional",
                 "validation": "negative", "error": "negative", "invalid": "negative", "edge": "boundary",
-                "edge_case": "boundary", "limit": "boundary", "limits": "boundary", "accessibility": "a11y",
+                "edge_case": "boundary", "limit": "boundary", "limits": "boundary", "accessibility": "ui",
                 "visual": "ui", "layout": "ui", "display": "ui", "change": "regression"}
 ACTION_ALIASES = {"navigate": "goto", "open": "goto", "visit": "goto", "go": "goto", "go_to": "goto", "load": "goto",
                   "open_url": "goto", "type": "fill", "enter": "fill", "input": "fill", "enter_text": "fill",
@@ -79,7 +79,8 @@ KIND_ALIASES = {"contains": "text_contains", "has_text": "text_contains", "conta
                 "is_visible": "visible", "shown": "visible", "absent": "hidden", "not_visible": "hidden",
                 "is_hidden": "hidden", "not_present": "hidden", "status": "response_status", "http_status": "response_status",
                 "input_value": "value", "has_value": "value", "has_attribute": "attribute", "attr": "attribute",
-                "has_count": "count", "count_of": "count", "each_contains": "each_text_matches",
+                "has_count": "count", "count_of": "count", "items_per_row": "per_row", "per_line": "per_row",
+                "items_per_line": "per_row", "columns": "per_row", "column_count": "per_row", "row_count": "per_row", "each_contains": "each_text_matches",
                 "all_contain": "each_text_matches", "all_match": "each_text_matches", "every_item_matches": "each_text_matches",
                 "focus": "focused", "is_focused": "focused", "has_focus": "focused", "name": "accessible_name",
                 "has_accessible_name": "accessible_name", "aria_name": "accessible_name", "has_role": "role"}
@@ -538,7 +539,7 @@ def _check_source(a: Assertion, case: TestCase, cx: _Ctx, out: Dict[str, List[An
                                             f"role {expected!r} is neither written (role=\"{expected}\") nor implied by an "
                                             f"element on {a.ref!r}; cite the element's line"))
         return
-    if a.kind not in VALUE_KINDS and a.kind != "count":
+    if a.kind not in VALUE_KINDS and a.kind not in ("count", "per_row"):
         return
     present: List[str] = []
     missing: List[str] = []
@@ -841,8 +842,12 @@ def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
             # A `type="hidden"` field (CSRF token, product id, ...) is invisible by design on every load: no click
             # ever reveals it, so this is not the "flyout/menu hidden until opened" case the gate exists for.
             return
-        how = (live.get("reveal") or {}).get("label") or "its opener"
-        out["warnings"].append(_problem(case, "hidden_on_load", item,
+        rv = live.get("reveal") or {}
+        how = rv.get("label") or "its opener"
+        # When the probe CLICKED an opener and the element then showed, the case is wrong without that click (seen live: 10 product-search
+        # cases filled a search box the page hides until its icon is clicked; the warning was ignored and 9 of 10 cases could not run).
+        # Without a verified opener it stays a hint: the probe's view of the page is not the executor's.
+        out["problems" if rv.get("verified") else "warnings"].append(_problem(case, "hidden_on_load", item,
                                         f"{t.id} is on the page but hidden when it loads ({live.get('hidden_by') or 'not visible'}): "
                                         f"add a click step on {how} before this one, then wait for / use {t.id}"))
 
@@ -969,7 +974,7 @@ def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
             a.match = (a.match or "contains").strip().lower().replace(" ", "_")
             if a.match not in EACH_MATCH_MODES:
                 need.append(f"match in {list(EACH_MATCH_MODES)}")
-        if a.kind == "count":
+        if a.kind in ("count", "per_row"):
             a.count_op = (a.count_op or "eq").lower()
             if a.count_op not in COUNT_OPS or not re.fullmatch(r"\d+", _expected_str(a.expected) if a.expected is not None else ""):
                 need.append(f"a whole-number expected and count_op in {list(COUNT_OPS)}")
@@ -1067,7 +1072,7 @@ def _data_target(ref: Optional[str], cx: _Ctx) -> Optional[UiTarget]:
 def expects_items(a: Assertion, cx: _Ctx) -> bool:
     """The assertion holds only when the store has matching data: a count of at least one, or a list (a target of kind
     list, or one the template renders only for a non-empty collection) that is visible or holds a text."""
-    if a.kind == "count" and not a.negate:
+    if a.kind in ("count", "per_row") and not a.negate:
         v = _expected_str(a.expected) if a.expected is not None else ""
         if not re.fullmatch(r"\d+", v):
             return False
@@ -1129,6 +1134,7 @@ def _say(a: Assertion) -> str:
     words = {"visible": f"{what} is{neg} visible", "hidden": f"{what} is{neg} hidden",
              "text_contains": f"{what} does{neg} contain {val!r}", "text_equals": f"{what} text is{neg} {val!r}",
              "url_contains": f"the URL does{neg} contain {val!r}", "count": f"{what} count {a.count_op or 'eq'} {val}",
+             "per_row": f"{what} items per row {a.count_op or 'eq'} {val}",
              "enabled": f"{what} is{neg} enabled", "disabled": f"{what} is{neg} disabled",
              "attribute": f"{what} [{a.attribute}] is{neg} {val!r}", "value": f"{what} value is{neg} {val!r}",
              "response_status": f"the page answers{neg} {val}",
@@ -1194,7 +1200,7 @@ def _fill_fact(a: Assertion, case: TestCase, cx: _Ctx) -> Optional[str]:
     if not a.target and a.kind not in NO_TARGET_KINDS and len(f.target_ids) == 1:
         a.target = f.target_ids[0]
     if a.kind in {"accessible_name", "each_text_matches", "role", "visible", "hidden", "focused", "enabled", "disabled",
-                  "count"}:
+                  "count", "per_row"}:
         a.source, a.ref = "kb", f.cite
         if a.kind == "accessible_name" and a.expected in (None, "") and f.kind in TEXT_KINDS and f.text:
             a.expected = cut_at_placeholder(f.text) or None

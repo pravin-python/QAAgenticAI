@@ -69,12 +69,13 @@ class CallRecord:
     file: Optional[str] = None  # relative path of the saved call record
     network: Optional[str] = None  # the page's requests right after an action (`browser_network_requests` output), taken by code
     states: Optional[Dict[str, Any]] = None  # `{assertion id: {shown, why}}` read by code right after an action (visible / hidden checks)
+    layouts: Optional[Dict[str, Any]] = None  # `{assertion id: {total, shown, rows, width}}` measured by code right after an action (count / per_row)
 
     def to_json(self, snapshot_chars: int = 200_000) -> Dict[str, Any]:
         return {"n": self.n, "tool": self.tool, "args": self.args, "ok": self.ok, "url": self.url, "title": self.title,
                 "error": self.error, "elapsed_ms": self.elapsed_ms, "text": self.text[:20_000],
                 "snapshot": (self.snapshot or "")[:snapshot_chars] or None, "network": (self.network or "")[:20_000] or None,
-                **({"states": self.states} if self.states else {})}
+                **({"states": self.states} if self.states else {}), **({"layouts": self.layouts} if self.layouts else {})}
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -332,6 +333,34 @@ def evaluate_check(assertion: Any, claim: Dict[str, Any], calls: Sequence[CallRe
         if not held:
             row["error"] = f"the element is {seen}, the check expects it {'shown' if want_shown else 'not shown'}"
         return row
+    layout = claim.get("layout")
+    if kind in LAYOUT_KINDS and isinstance(layout, dict) and layout_value(kind, layout) is not None:
+        # code measured the page itself (items shown, items standing side by side in a row): the snapshot has no positions at all
+        got, op = layout_value(kind, layout), str(_g(assertion, "count_op") or "eq").lower()
+        want = _int(expected)
+        rows_ = [int(x) for x in layout.get("rows") or []]
+        if kind == "per_row" and len(rows_) == 1 and got <= (want or 0) and op in ("eq", "gte", "gt"):
+            # every item fits in one row: fewer items than the expected columns cannot show how many columns there are
+            row.update(status="unverified", basis="none", actual=describe_layout(kind, layout),
+                       error=f"only {got} item(s), all in one row: too few to tell how many fit side by side ({row['actual'] if row.get('actual') else describe_layout(kind, layout)})")
+            return row
+        if want is not None and op in _OPS:
+            held = _OPS[op](got, want) != negate
+            row["actual"] = describe_layout(kind, layout)
+            if (said == "verified") != held:
+                row.update(status="unverified", ok=None, basis="none", code_says="verified" if held else "mismatch",
+                           error=f"the executor said {said}, but code measured the page: {row['actual']}")
+                return row
+            row.update(status=said, ok=held, basis="dom")
+            if not held:
+                row["error"] = f"measured {row['actual']}; the check expects {_OP_WORDS[op]} {want}" + (" (negated)" if negate else "")
+            return row
+    if kind == "per_row":
+        # nothing in the snapshot says where items stand: only code's measurement can decide it
+        row.update(status="unverified", basis="none",
+                   error="code could not measure the items on the page (no plain CSS locator and no `ref` of one item), and a snapshot "
+                         "has no positions to read a row count from")
+        return row
     if kind == "accessible_name" and expected is None and snap:
         # "has a name" / "has none": code reads the element's block in the snapshot (the executor points at it with `ref`)
         named = named_in_snapshot(snap, claim.get("ref"))
@@ -370,6 +399,43 @@ def evaluate_check(assertion: Any, claim: Dict[str, Any], calls: Sequence[CallRe
             return row
     row.update(status=said, ok=(said == "verified"), basis="quote")
     return row
+
+
+LAYOUT_KINDS = ("count", "per_row")
+_OPS = {"eq": lambda a, b: a == b, "gte": lambda a, b: a >= b, "lte": lambda a, b: a <= b, "gt": lambda a, b: a > b,
+        "lt": lambda a, b: a < b}
+_OP_WORDS = {"eq": "exactly", "gte": "at least", "lte": "at most", "gt": "more than", "lt": "fewer than"}
+
+
+def _int(v: Any) -> Optional[int]:
+    try:
+        return int(str(v).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def layout_value(kind: str, layout: Dict[str, Any]) -> Optional[int]:
+    """The number a measured layout gives for a check kind: `count` = items a visitor sees; `per_row` = the most items in one
+    row (a last, partly filled row is no sign of fewer columns). None when nothing was measured (no item shown for a per-row
+    reading: a row count of an empty list says nothing)."""
+    rows = [int(x) for x in layout.get("rows") or [] if isinstance(x, (int, float))]
+    if kind == "count":
+        n = layout.get("shown")
+        return int(n) if isinstance(n, (int, float)) else None
+    # one item is not a layout (the locator reached a wrapper, or a list with one entry): nothing to read a row from
+    return max(rows) if rows and sum(rows) >= 2 else None
+
+
+def describe_layout(kind: str, layout: Dict[str, Any]) -> str:
+    rows = [int(x) for x in layout.get("rows") or []]
+    shown, total, width = layout.get("shown"), layout.get("total"), layout.get("width")
+    base = f"{shown} item(s) shown" + (f" of {total} in the page" if total not in (None, shown) else "")
+    if kind == "per_row" or rows:
+        shape = ", ".join(str(r) for r in rows[:12]) + (" ..." if len(rows) > 12 else "")
+        base += f", in {len(rows)} row(s) of {shape}" if rows else ""
+        if kind == "per_row" and rows:
+            base = f"{max(rows)} per row ({base})"
+    return base + (f" in a {width}px window" if width else "")
 
 
 def _decide(row: Dict[str, Any], said: str, held: bool, basis: str, call: CallRecord, where: str) -> Dict[str, Any]:

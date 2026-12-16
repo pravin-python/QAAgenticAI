@@ -202,7 +202,7 @@ def test_blocked_verdicts_environment_host_writes_executor_and_steps():
 
 
 def test_a_page_s_own_bot_check_or_analytics_post_does_not_make_a_read_only_case_blocked_writes():
-    # seen live: Cloudflare's challenge script POSTs to /cdn-cgi/ on every page load, a read-only a11y case came back
+    # seen live: Cloudflare's challenge script POSTs to /cdn-cgi/ on every page load, a read-only accessible-name case came back
     # "blocked: writes" and its real result was hidden
     case = mk_case(assertions=[A(kind="visible", expected=None, target="T1")])
     infra = [{"reason": "write_blocked", "method": "POST", "navigation": False,
@@ -1049,3 +1049,424 @@ def test_a_case_whose_elements_a_setting_decides_is_blocked_when_the_probe_found
     why = mx.setting_off_reason(_setting_case(tmp_path, absent, dep=False, when=["if $this->helper(Cookie::class)->isCookieRestrictionModeEnabled()"]), tmp_path)
     assert "isCookieRestrictionModeEnabled" in why and "cookie notice banner" in why
     assert mx.setting_off_reason(_setting_case(tmp_path, {}), tmp_path) is None  # not probed: no evidence
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# what the model is given, and a text wait that stops at a hidden copy
+# ----------------------------------------------------------------------------------------------------------------------
+def test_the_model_gets_no_screenshot_console_or_network_tool_but_the_harness_keeps_them(tmp_path, monkeypatch):
+    from google.adk.tools.mcp_tool import McpToolset
+
+    r = mx.CaseRecorder(mk_case(), workspace=tmp_path, case_dir=tmp_path / "c", redact=lambda t: t)
+    names = ["browser_navigate", "browser_snapshot", "browser_take_screenshot", "browser_console_messages", "browser_network_requests",
+             "browser_evaluate"]
+
+    async def fake_get_tools(self, readonly_context=None):
+        return [FakeTool(n, lambda a: {"content": [{"type": "text", "text": "ok"}]}) for n in names]
+
+    monkeypatch.setattr(McpToolset, "get_tools", fake_get_tools)
+    ts = object.__new__(mx.recording_toolset_class())
+    ts._recorder = r
+    given = [t.name for t in asyncio.run(ts.get_tools())]
+    assert given == ["browser_navigate", "browser_snapshot"]
+    assert set(r.hidden_tools) == set(mx.EVIDENCE_TOOLS)  # the harness still collects them after the case
+
+
+def _wait_recorder(tmp_path, wait_error, visible):
+    r = mx.CaseRecorder(mk_case(), workspace=tmp_path, case_dir=tmp_path / "c", redact=lambda t: t)
+    seen = {"js": []}
+
+    def wait_for(a):
+        return {"content": [{"type": "text", "text": "### Error\nTimeoutError: waiting for getByText('Close').first() to be visible\n"
+                                                      "23 x locator resolved to hidden <a class=\"closed-login\">Close</a>"}], "isError": True}
+
+    def evaluate(a):
+        seen["js"].append(a["function"])
+        return {"content": [{"type": "text", "text": "### Result\n\"%s\"\n" % ("yes" if visible else "no")}], "isError": False}
+
+    def snapshot(a):
+        return {"content": [{"type": "text", "text": "### Page\n- Page URL: https://x.test/\n### Snapshot r2\n```yaml\n- link \"Close\" [ref=e9]\n```"}],
+                "isError": False}
+
+    tools = {n: mx.wrap_tool(FakeTool(n, h), r) for n, h in (("browser_wait_for", wait_for), ("browser_evaluate", evaluate),
+                                                              ("browser_snapshot", snapshot))}
+    return r, tools, seen
+
+
+def test_a_text_wait_that_stopped_at_a_hidden_copy_succeeds_when_another_copy_is_visible(tmp_path):
+    r, tools, seen = _wait_recorder(tmp_path, True, visible=True)
+    out = asyncio.run(tools["browser_wait_for"].run_async(args={"text": "Close"}, tool_context=None))
+    text = out["content"][0]["text"]
+    assert not out["isError"] and "visible copy" in text and "ref=e9" in text
+    assert r.calls[-1].tool == "browser_wait_for" and r.calls[-1].ok  # recorded as the call the agent made, now answered
+    assert "'close'" in seen["js"][0] or '"close"' in seen["js"][0]  # the text is matched without case, as the plain wait does
+
+
+def test_a_text_wait_stays_a_failure_when_no_copy_of_the_text_is_visible(tmp_path, monkeypatch):
+    monkeypatch.setattr(mx, "WAIT_VISIBLE_SECONDS", 0.0)
+    r, tools, _ = _wait_recorder(tmp_path, True, visible=False)
+    out = asyncio.run(tools["browser_wait_for"].run_async(args={"text": "Close"}, tool_context=None))
+    assert out["isError"] and not r.calls[-1].ok
+
+
+def _act_recorder(tmp_path, click):
+    r = mx.CaseRecorder(mk_case(), workspace=tmp_path, case_dir=tmp_path / "c", redact=lambda t: t)
+    r.ui_targets = {
+        "T3": {"id": "T3", "kind": "button", "name": "header account button", "locator": "page.locator('div.header-placeholder').locator('button.toogle-login')",
+               "live": {"count": 2}},
+        "T4": {"id": "T4", "kind": "link", "name": "Close link", "locator": "page.locator('a.closed-login')", "live": {"count": 2}},
+    }
+    return r, {"browser_click": mx.wrap_tool(FakeTool("browser_click", click), r)}
+
+
+HIDDEN_COPY = {"content": [{"type": "text", "text": "### Error\nTimeoutError: waiting for locator('aria-ref=e62')\n- locator resolved to <button class=\"close-nav-button\">\n"
+                                                    "2 x element is outside of the viewport"}], "isError": True}
+OK_CLICK = {"content": [{"type": "text", "text": "### Page\n- Page URL: https://x.test/\n### Snapshot r2\n```yaml\n- generic [ref=e1]\n```"}], "isError": False}
+
+
+def test_a_click_on_a_hidden_copy_is_redone_on_the_copy_the_page_shows_when_the_step_names_one_known_control(tmp_path):
+    seen = []
+
+    def click(a):
+        seen.append(a["target"])
+        return OK_CLICK if a["target"].endswith(":visible") else HIDDEN_COPY
+
+    r, tools = _act_recorder(tmp_path, click)
+    out = asyncio.run(tools["browser_click"].run_async(
+        args={"element": "icon-only account button in the top-right of the header", "target": "e62"}, tool_context=None))
+    assert not out["isError"]
+    assert seen == ["e62", "div.header-placeholder button.toogle-login:visible"]
+    assert r.calls[-1].ok and r.calls[-1].args["recovered_from"] == "e62"  # the evidence says what was really clicked
+
+
+def test_a_failed_click_is_not_redone_when_the_words_do_not_single_out_one_control(tmp_path):
+    seen = []
+
+    def click(a):
+        seen.append(a["target"])
+        return HIDDEN_COPY
+
+    r, tools = _act_recorder(tmp_path, click)
+    out = asyncio.run(tools["browser_click"].run_async(args={"element": "the thing", "target": "e62"}, tool_context=None))
+    assert out["isError"] and seen == ["e62"]
+
+
+def test_the_same_failing_action_is_refused_after_two_tries(tmp_path):
+    n = {"calls": 0}
+
+    def click(a):
+        n["calls"] += 1
+        return HIDDEN_COPY
+
+    r, tools = _act_recorder(tmp_path, click)
+    args = {"element": "the thing", "target": "e62"}
+    for _ in range(2):
+        asyncio.run(tools["browser_click"].run_async(args=args, tool_context=None))
+    third = asyncio.run(tools["browser_click"].run_async(args=args, tool_context=None))
+    assert third["isError"] and "already failed 2 times" in third["content"][0]["text"] and n["calls"] == 2
+    assert r.refused[-1]["reason"] == "repeated_failing_action"
+    other = asyncio.run(tools["browser_click"].run_async(args={"element": "x", "target": "e70"}, tool_context=None))
+    assert n["calls"] == 3  # another target is still tried
+
+
+def _pick_recorder(tmp_path, click, pick_answer):
+    r = mx.CaseRecorder(mk_case(), workspace=tmp_path, case_dir=tmp_path / "c", redact=lambda t: t)
+    seen_js = []
+
+    def evaluate(a):
+        seen_js.append(a)
+        return {"content": [{"type": "text", "text": "### Result\n" + json.dumps(json.dumps(pick_answer))}], "isError": False}
+
+    tools = {"browser_click": mx.wrap_tool(FakeTool("browser_click", click), r), "browser_evaluate": mx.wrap_tool(FakeTool("browser_evaluate", evaluate), r)}
+    return r, tools, seen_js
+
+
+def test_a_click_on_a_hidden_link_that_the_page_shows_a_twin_of_goes_to_the_twin(tmp_path):
+    clicked = []
+
+    def click(a):
+        clicked.append(a["target"])
+        return OK_CLICK
+
+    r, tools, js = _pick_recorder(tmp_path, click, {"shown": False, "pick": True, "why": "opacity:0 on <div>"})
+    out = asyncio.run(tools["browser_click"].run_async(args={"element": "Close link in the open panel", "target": "e24"}, tool_context=None))
+    assert clicked == [mx.PICK_SELECTOR]  # the model's e24 is the hidden Register copy; the shown one is clicked
+    assert js and js[0]["target"] == "e24"
+    assert "not shown on the page" in out["content"][0]["text"]
+    assert r.calls[-1].args["recovered_from"] == "e24" and "recovered_from" not in str(clicked)
+
+
+def test_a_click_on_a_shown_element_is_left_alone(tmp_path):
+    clicked = []
+
+    def click(a):
+        clicked.append(a)
+        return OK_CLICK
+
+    r, tools, _ = _pick_recorder(tmp_path, click, {"shown": True, "pick": False})
+    asyncio.run(tools["browser_click"].run_async(args={"element": "Close", "target": "e24"}, tool_context=None))
+    assert clicked == [{"element": "Close", "target": "e24"}]
+
+
+def test_a_click_on_a_selector_target_is_not_checked(tmp_path):
+    clicked = []
+    r, tools, js = _pick_recorder(tmp_path, lambda a: clicked.append(a) or OK_CLICK, {"shown": False, "pick": True})
+    asyncio.run(tools["browser_click"].run_async(args={"element": "x", "target": "div.a button"}, tool_context=None))
+    assert not js and clicked[0]["target"] == "div.a button"
+
+
+def test_a_hidden_check_holds_when_nothing_on_the_page_matches_it_whatever_ref_the_agent_cites(tmp_path):
+    # seen live (forgot-password, valid email): "no validation error is shown" named #email_address-error, which a valid email never
+    # creates. The agent cited the email FIELD as its evidence; code read the field (shown) and failed a correct case.
+    loc = "page.locator('#email_address-error')"
+    case = mk_case(steps=[Step(action="goto", url="/"), Step(action="click", target="the button")],
+                   assertions=[A(kind="hidden", locator=loc, expected=None, after_step=2)])
+    r = mx.CaseRecorder(case, workspace=tmp_path, case_dir=tmp_path / "c", redact=lambda t: t)
+
+    async def evaluate(*, args, tool_context=None):
+        assert "target" not in args
+        return {"content": [{"type": "text", "text": "### Result\n" + json.dumps(json.dumps({"#email_address-error": None}))}]}
+
+    r.raw["browser_evaluate"] = evaluate
+
+    async def scenario():
+        rec = r.add_call("browser_click", {}, {"content": [{"type": "text", "text": "### Page\n- Page URL: https://x.test/"}]})
+        await r.sample_states(rec)
+        r.record_check("A1", "verified", 1, ref="e74")
+        return await r.read_state("A1")
+
+    st = asyncio.run(scenario())
+    assert st["shown"] is False and "no element" in st["why"]
+    row = me.evaluate_check(case.assertions[0], r.check_claims["A1"], r.calls)
+    assert row["status"] == "verified"
+
+
+def test_a_visible_check_is_not_helped_by_a_selector_that_matches_nothing(tmp_path):
+    loc = "page.locator('#nope')"
+    case = mk_case(steps=[Step(action="goto", url="/")], assertions=[A(kind="visible", locator=loc, expected=None, after_step=1)])
+    r = mx.CaseRecorder(case, workspace=tmp_path, case_dir=tmp_path / "c", redact=lambda t: t)
+
+    async def evaluate(*, args, tool_context=None):
+        return {"content": [{"type": "text", "text": "### Result\n" + json.dumps(json.dumps({"#nope": None}))}]}
+
+    r.raw["browser_evaluate"] = evaluate
+    rec = r.add_call("browser_navigate", {}, {"content": [{"type": "text", "text": "### Page\n- Page URL: https://x.test/"}]})
+    asyncio.run(r.sample_states(rec))
+    assert not rec.states
+
+
+NAV_PENDING = {"content": [{"type": "text", "text": "### Error\nTimeoutError: browserBackend.callTool: Timeout 10000ms exceeded.\nCall log:\n"
+                            "  - waiting for locator('aria-ref=e374')\n  - attempting click action\n    - performing click action\n    - click action done\n"
+                            "    - waiting for scheduled navigations to finish"}], "isError": True}
+SNAP_OK = {"content": [{"type": "text", "text": "### Page\n- Page URL: https://x.test/search?q=a\n### Snapshot\n```yaml\n- heading \"Results\" [ref=e1]\n```"}], "isError": False}
+SNAP_TIMEOUT = {"content": [{"type": "text", "text": "### Error\nTimeoutError: browserBackend.callTool: Timeout 30000ms exceeded."}], "isError": True}
+
+
+def _slow_site_recorder(tmp_path, monkeypatch, click, snapshot):
+    async def no_sleep(_s):
+        return None
+
+    monkeypatch.setattr(mx.asyncio, "sleep", no_sleep)
+    r = mx.CaseRecorder(mk_case(), workspace=tmp_path, case_dir=tmp_path / "c", redact=lambda t: t)
+    return r, {"browser_click": mx.wrap_tool(FakeTool("browser_click", click), r), "browser_snapshot": mx.wrap_tool(FakeTool("browser_snapshot", snapshot), r)}
+
+
+def test_a_click_whose_page_was_still_loading_is_answered_with_the_loaded_page_not_as_a_failed_click(tmp_path, monkeypatch):
+    snaps = iter([SNAP_TIMEOUT, SNAP_OK])  # the page is still busy at the first try
+    r, tools = _slow_site_recorder(tmp_path, monkeypatch, lambda a: NAV_PENDING, lambda a: next(snaps))
+    out = asyncio.run(tools["browser_click"].run_async(args={"element": "search", "target": "e374"}, tool_context=None))
+    assert not out["isError"] and "took longer than 10 s" in out["content"][0]["text"] and 'heading "Results"' in out["content"][0]["text"]
+    assert r.calls[-1].tool == "browser_click" and r.calls[-1].ok
+    assert r.failed_acts[("browser_click", "e374")] == 0
+
+
+def test_a_click_whose_page_never_loads_stays_an_error_but_says_the_click_was_done(tmp_path, monkeypatch):
+    monkeypatch.setattr(mx, "NAV_SETTLE_SECONDS", 0.0)
+    r, tools = _slow_site_recorder(tmp_path, monkeypatch, lambda a: NAV_PENDING, lambda a: SNAP_TIMEOUT)
+    out = asyncio.run(tools["browser_click"].run_async(args={"element": "search", "target": "e374"}, tool_context=None))
+    assert out["isError"] and "click itself was done" in out["content"][0]["text"] and "Do not click again" in out["content"][0]["text"]
+
+
+def test_a_snapshot_that_timed_out_is_tried_once_more(tmp_path, monkeypatch):
+    seen = []
+
+    def snap(a):
+        seen.append(1)
+        return SNAP_TIMEOUT if len(seen) == 1 else SNAP_OK
+
+    r, tools = _slow_site_recorder(tmp_path, monkeypatch, lambda a: OK_CLICK, snap)
+    out = asyncio.run(tools["browser_snapshot"].run_async(args={}, tool_context=None))
+    assert not out["isError"] and len(seen) == 2 and r.calls[-1].ok
+
+
+def test_a_click_covered_by_an_open_panel_says_which_element_covers_it(tmp_path, monkeypatch):
+    covered = {"content": [{"type": "text", "text": "### Error\nTimeoutError: Timeout 10000ms exceeded.\nCall log:\n  - attempting click action\n"
+                            "      - <div class=\"hidden-md sidebar-menu megamenu-content mgs-menu\">…</div> intercepts pointer events\n"}], "isError": True}
+    r, tools = _slow_site_recorder(tmp_path, monkeypatch, lambda a: covered, lambda a: SNAP_OK)
+    out = asyncio.run(tools["browser_click"].run_async(args={"element": "search icon", "target": "e49"}, tool_context=None))
+    text = out["content"][0]["text"]
+    assert out["isError"] and "sidebar-menu megamenu-content" in text.split("### Hint")[1] and "Close that panel first" in text
+
+
+NAV_TIMEOUT = {"content": [{"type": "text", "text": "### Error\nTimeoutError: browserBackend.callTool: Timeout 90000ms exceeded.\nCall log:\n  - navigating to \"https://x.test/s?q=a\""}],
+               "isError": True}
+
+
+def test_opening_an_address_that_timed_out_twice_is_refused_the_third_time(tmp_path):
+    n = {"calls": 0}
+
+    def nav(a):
+        n["calls"] += 1
+        return NAV_TIMEOUT
+
+    r = mx.CaseRecorder(mk_case(), workspace=tmp_path, case_dir=tmp_path / "c", redact=lambda t: t)
+    tools = {"browser_navigate": mx.wrap_tool(FakeTool("browser_navigate", nav), r)}
+    args = {"url": "https://x.test/s?q=a"}
+    for _ in range(2):
+        asyncio.run(tools["browser_navigate"].run_async(args=args, tool_context=None))
+    third = asyncio.run(tools["browser_navigate"].run_async(args=args, tool_context=None))
+    assert third["isError"] and "not answering for this address" in third["content"][0]["text"] and n["calls"] == 2
+    assert r.refused[-1]["reason"] == "repeated_failing_navigation"
+    asyncio.run(tools["browser_navigate"].run_async(args={"url": "https://x.test/other"}, tool_context=None))
+    assert n["calls"] == 3  # another address is still tried
+
+
+def test_the_harness_stops_taking_screenshots_after_two_that_timed_out(tmp_path, monkeypatch):
+    monkeypatch.setitem(mx._SHOT_FAILS, "n", 0)
+    shots = []
+
+    def shot(a):
+        shots.append(1)
+        return {"content": [{"type": "text", "text": "### Error\nTimeoutError: waiting for fonts"}], "isError": True}
+
+    for _ in range(4):
+        r = mx.CaseRecorder(mk_case(), workspace=tmp_path, case_dir=tmp_path / "c", redact=lambda t: t)
+        r.add_call("browser_navigate", {}, {"content": [{"type": "text", "text": "### Page\n- Page URL: https://x.test/"}]})
+        asyncio.run(mx._harness_evidence(r, {"browser_take_screenshot": mx.wrap_tool(FakeTool("browser_take_screenshot", shot), r)}))
+    assert len(shots) == 2
+    monkeypatch.setitem(mx._SHOT_FAILS, "n", 0)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# count / per_row: code measures the items in the real page (a snapshot has no positions)
+# ----------------------------------------------------------------------------------------------------------------------
+def _layout_result(sel, shown, rows, total=None, width=1280):
+    return {"content": [{"type": "text", "text": "### Result\n" + json.dumps(json.dumps(
+        {sel: {"total": total or shown, "shown": shown, "rows": rows, "width": width}}))}], "isError": False}
+
+
+def _per_row_case(expected="4", op="eq"):
+    return mk_case(steps=[Step(action="goto", url="/")],
+                   assertions=[A(kind="per_row", locator="page.locator('li.product-item')", expected=expected, count_op=op, after_step=1)])
+
+
+def test_per_row_is_measured_by_code_and_a_two_row_grid_of_four_holds(tmp_path):
+    # seen live: the executor counted the 8 items of a 2-row grid and reported a mismatch for "4 items per row"
+    case = _per_row_case()
+    r = mx.CaseRecorder(case, workspace=tmp_path, case_dir=tmp_path / "c", redact=lambda t: t)
+
+    async def evaluate(*, args, tool_context=None):
+        assert "target" not in args and "li.product-item" in args["function"]
+        return _layout_result("li.product-item", 8, [4, 4])
+
+    r.raw["browser_evaluate"] = evaluate
+    rec = r.add_call("browser_navigate", {}, {"content": [{"type": "text", "text": "### Page\n- Page URL: https://x.test/"}]})
+    asyncio.run(r.sample_layouts(rec))
+    assert rec.layouts == {"A1": {"total": 8, "shown": 8, "rows": [4, 4], "width": 1280}}
+    r.record_check("A1", "mismatch", 1, quote="8 products")  # the model's wrong reading
+    assert asyncio.run(r.read_layout("A1"))["rows"] == [4, 4]
+    row = me.evaluate_check(case.assertions[0], r.check_claims["A1"], r.calls)
+    assert row["status"] == "unverified" and "code measured the page" in row["error"] and "4 per row" in row["actual"]
+    r.record_check("A1", "verified", 1)
+    asyncio.run(r.read_layout("A1"))
+    row = me.evaluate_check(case.assertions[0], r.check_claims["A1"], r.calls)
+    assert row["status"] == "verified" and row["basis"] == "dom"
+
+
+def test_per_row_that_the_page_does_not_have_is_a_mismatch_with_the_measurement_in_the_reason():
+    case = _per_row_case("4")
+    claim = {"assertion": "A1", "status": "mismatch", "call": 1, "layout": {"total": 9, "shown": 9, "rows": [3, 3, 3], "width": 1280}}
+    call = me.CallRecord(n=1, tool="browser_navigate", url="https://x.test/", snapshot="- heading \"x\"")
+    row = me.evaluate_check(case.assertions[0], claim, [call])
+    assert row["status"] == "mismatch" and row["basis"] == "dom"
+    assert "3 per row" in row["error"] and "exactly 4" in row["error"] and "1280px" in row["error"]
+
+
+def test_a_last_partly_filled_row_does_not_lower_the_per_row_number():
+    assert me.layout_value("per_row", {"rows": [4, 4, 1]}) == 4
+    assert me.layout_value("per_row", {"rows": []}) is None and me.layout_value("count", {"shown": 7, "rows": []}) == 7
+
+
+def test_per_row_with_no_measurement_is_never_decided_from_the_snapshot():
+    case = _per_row_case()
+    claim = {"assertion": "A1", "status": "verified", "call": 1, "quote": 'listitem "x"'}
+    call = me.CallRecord(n=1, tool="browser_navigate", url="https://x.test/", snapshot='- listitem "x" [ref=e1]')
+    row = me.evaluate_check(case.assertions[0], claim, [call])
+    assert row["status"] == "unverified" and "measure" in row["error"]
+
+
+def test_count_is_decided_by_the_items_code_sees_and_honours_count_op():
+    case = mk_case(steps=[Step(action="goto", url="/")],
+                   assertions=[A(kind="count", locator="page.locator('li.p')", expected="1", count_op="gte", after_step=1)])
+    call = me.CallRecord(n=1, tool="browser_navigate", url="https://x.test/", snapshot='- list [ref=e1]')
+    ok = me.evaluate_check(case.assertions[0], {"assertion": "A1", "status": "verified", "call": 1,
+                                                "layout": {"total": 3, "shown": 3, "rows": [3], "width": 1280}}, [call])
+    assert ok["status"] == "verified" and ok["basis"] == "dom"
+    none = me.evaluate_check(case.assertions[0], {"assertion": "A1", "status": "verified", "call": 1,
+                                                  "layout": {"total": 3, "shown": 0, "rows": [], "width": 1280}}, [call])
+    assert none["status"] == "unverified"  # the executor said "at least 1", code sees none shown
+
+
+def test_the_layout_of_one_item_is_read_through_its_ref_when_no_selector_is_known(tmp_path):
+    case = mk_case(steps=[Step(action="goto", url="/")], assertions=[A(kind="per_row", target="the product card", expected="4", after_step=1)])
+    r = mx.CaseRecorder(case, workspace=tmp_path, case_dir=tmp_path / "c", redact=lambda t: t)
+    seen = []
+
+    async def evaluate(*, args, tool_context=None):
+        seen.append(args)
+        return {"content": [{"type": "text", "text": "### Result\n" + json.dumps(json.dumps({"total": 8, "shown": 8, "rows": [4, 4], "width": 1280}))}]}
+
+    r.raw["browser_evaluate"] = evaluate
+    r.add_call("browser_navigate", {}, {"content": [{"type": "text", "text": "### Page\n- Page URL: https://x.test/"}]})
+    r.record_check("A1", "verified", 1, ref="e62")
+    lay = asyncio.run(r.read_layout("A1"))
+    assert seen[0]["target"] == "e62" and lay["rows"] == [4, 4] and lay["ref"] == "e62"
+    assert me.evaluate_check(case.assertions[0], r.check_claims["A1"], r.calls)["status"] == "verified"
+
+
+def test_the_case_prompt_tells_the_agent_to_give_a_ref_for_a_per_row_check():
+    case = mk_case(steps=[Step(action="goto", url="/")], assertions=[A(kind="per_row", target="T1", expected="4", count_op="eq")])
+    text, _ = mx.case_prompt(case, base_url="https://shop.test", data={}, unique="u", run_id="r", targets={}, writes_allowed=False)
+    assert "side by side in ONE row" in text and "ONE repeated item" in text and "code measures the real page" in text
+
+
+def test_per_row_is_not_decided_from_one_item_or_from_too_few_items_in_one_row():
+    # seen live: the check's target matched ONE wrapper; code measured "1 per row" and reported an app bug for "4 per row"
+    case = _per_row_case("4")
+    call = me.CallRecord(n=1, tool="browser_navigate", url="https://x.test/", snapshot="- list [ref=e1]")
+    one = me.evaluate_check(case.assertions[0], {"assertion": "A1", "status": "mismatch", "call": 1,
+                                                 "layout": {"total": 1, "shown": 1, "rows": [1], "width": 1280}}, [call])
+    assert one["status"] == "unverified"
+    few = me.evaluate_check(case.assertions[0], {"assertion": "A1", "status": "mismatch", "call": 1,
+                                                 "layout": {"total": 3, "shown": 3, "rows": [3], "width": 1280}}, [call])
+    assert few["status"] == "unverified" and "too few" in few["error"]
+    # more per row than expected is conclusive even in one row
+    more = me.evaluate_check(case.assertions[0], {"assertion": "A1", "status": "mismatch", "call": 1,
+                                                  "layout": {"total": 5, "shown": 5, "rows": [5], "width": 1280}}, [call])
+    assert more["status"] == "mismatch" and more["basis"] == "dom"
+
+
+def test_a_count_is_never_measured_through_the_siblings_of_one_ref(tmp_path):
+    # seen live: five "Shop Now" slides, the agent cited one button's ref, and its siblings numbered one
+    case = mk_case(steps=[Step(action="goto", url="/")], assertions=[A(kind="count", target="the Shop Now button", expected="5", after_step=1)])
+    r = mx.CaseRecorder(case, workspace=tmp_path, case_dir=tmp_path / "c", redact=lambda t: t)
+    called = []
+
+    async def evaluate(*, args, tool_context=None):
+        called.append(args)
+        return {"content": [{"type": "text", "text": "### Result\n{}"}]}
+
+    r.raw["browser_evaluate"] = evaluate
+    r.add_call("browser_navigate", {}, {"content": [{"type": "text", "text": "### Page\n- Page URL: https://x.test/"}]})
+    r.record_check("A1", "verified", 1, ref="e9", quote='button "Shop Now"')
+    assert asyncio.run(r.read_layout("A1")) is None and not called

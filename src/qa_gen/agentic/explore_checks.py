@@ -1785,6 +1785,30 @@ def _normalize_citations(t: UiTarget, repo: RepoAtCommit, changes: List[Dict[str
     t.code = out
 
 
+def _repair_missing_file(t: UiTarget, req_by_id: Dict[str, Any], repo: RepoAtCommit, changes: List[Dict[str, Any]]) -> None:
+    """A citation whose file does not exist, but whose file NAME is that of one file the target's own requirements cite
+    (the model kept the name and invented the folder: `app/design/.../Magento_Theme/templates/home_slider.xml` for the
+    cited `app/code/MGS/Mpanel/data/themes/unero/homes/home_slider.xml`, seen live: both targets dropped, twice) -> the file
+    the requirement cites, with the model's lines. Nothing changes when the name fits no file or several."""
+    if repo.repo_dir is None:
+        return
+    out: List[str] = []
+    for c in t.code:
+        got = _CITE_PARTS.match(c.strip().strip("[]`"))
+        new = c
+        if got and not repo.exists(got.group("path")):
+            name = got.group("path").rsplit("/", 1)[-1]
+            known = sorted({m2.group("path") for rid in t.requirement_ids for x in getattr(req_by_id.get(rid), "code", None) or []
+                            for m2 in [_CITE_PARTS.match(x.strip().strip("[]`"))] if m2 and m2.group("path").rsplit("/", 1)[-1] == name
+                            and repo.exists(m2.group("path"))})
+            if len(known) == 1:
+                new = c.replace(got.group("path"), known[0], 1)
+                changes.append({"target": t.id, "fix": "citation_file_repaired", "from": got.group("path"), "to": known[0]})
+        if new not in out:
+            out.append(new)
+    t.code = out
+
+
 def _resolve_eid(eid: str, repo: RepoAtCommit) -> Optional[Dict[str, Any]]:
     """The element record of an eid the pack does not hold (ui_scan of a template outside the pack, or no pack at all):
     that file is scanned the way ui_scan and the pack scan it, so the eid names the same element."""
@@ -1855,6 +1879,7 @@ def autofix_map(m: UiMap, brief: ContextBrief, pack: Optional[Dict[str, Any]], r
 
     for t in m.targets:
         _normalize_citations(t, repo, changes)
+        _repair_missing_file(t, req_by_id, repo, changes)
         if t.eid:
             got = _PREPROCESSED.match(t.eid)
             if got:

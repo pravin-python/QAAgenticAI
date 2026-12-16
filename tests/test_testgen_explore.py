@@ -408,7 +408,7 @@ def test_stage_runner_writes_ui_map_next_to_requirements(repo, tmp_path, monkeyp
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# scanner: attributes for negative / boundary / a11y cases, and the translated-text regex
+# scanner: attributes for negative / boundary / accessibility cases, and the translated-text regex
 # ----------------------------------------------------------------------------------------------------------------------
 def test_translated_text_never_swallows_markup_across_php_chunks():
     raw = """<form id="news" action="<?php /* @escapeNotVerified */ echo $block->getFormActionUrl() ?>" method="post">
@@ -867,3 +867,68 @@ def test_explorer_round_is_bounded_by_active_time_not_by_wall_time(monkeypatch):
     import pytest
     with pytest.raises(asyncio.TimeoutError):
         asyncio.run(ex._bounded(object(), None, Deadline(0.05, hard_factor=1.0), log))
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# CMS content files (a theme's demo pages): the templates their {{block}} directives draw, and invented folders
+# ----------------------------------------------------------------------------------------------------------------------
+CMS = "app/code/Acme/Brand/data/themes/x/homes/home.xml"
+CMS_TEXT = """<blocks>
+<block><setting><![CDATA[{"loadmore":0}]]></setting>
+<block_content><![CDATA[{{block class="Acme\\Brand\\Block\\Products\\Grid" limit="4" template="products/grid.phtml" perrow="4"}}]]></block_content>
+</block>
+<block><block_content><![CDATA[<div class="item-content"><a href="#">Furnitures</a></div>]]></block_content></block>
+</blocks>
+"""
+GRID = "app/code/Acme/Brand/view/frontend/templates/products/grid.phtml"
+
+
+def _cms_repo(repo):
+    _w(Path(repo.repo_dir), CMS, CMS_TEXT)
+    _w(Path(repo.repo_dir), GRID, '<div class="products"><a class="more" href="#">View More</a></div>\n')
+    from src.qa_gen.agentic import explore_pack as ep
+
+    ep.clear_caches()
+    return repo
+
+
+def test_a_cms_content_file_names_the_template_its_block_directive_draws(repo):
+    from src.qa_gen.agentic import explore_pack as ep
+
+    _cms_repo(repo)
+    assert ep.cms_block_templates(CMS, 2, 3, repo) == [("Acme_Brand", "products/grid.phtml")]
+    assert ep.cms_block_templates(CMS, 4, 5, repo) == []  # static HTML only: nothing to resolve
+
+
+def test_the_pack_holds_the_elements_of_a_template_a_cited_cms_block_draws(repo):
+    from src.qa_gen.agentic import explore_pack as ep
+
+    _cms_repo(repo)
+    brief = _brief([Requirement(id="R1", text="a more link under the products", task_quote="more", pages=["/brands"],
+                                code=[f"{CMS}:2-3@{C}"])])
+    pack = ep.build_pack(brief, repo, ["V/child"], "V/child")
+    assert any(e.startswith(f"{GRID}:") for e in pack["elements"]), sorted(pack["elements"])
+    assert GRID in pack["files"] and CMS in pack["files"]
+
+
+def test_a_citation_with_an_invented_folder_goes_back_to_the_file_the_requirement_cites(repo):
+    _cms_repo(repo)
+    brief = _brief([Requirement(id="R1", text="slider", task_quote="slider", pages=["/brands"], code=[f"{CMS}:4-5@{C}"])])
+    out = ExplorerOutput.model_validate({"targets": [
+        {"id": "T1", "requirement_ids": ["R1"], "page": "/brands", "kind": "element",
+         "code": [f"app/design/frontend/V/child/Magento_Theme/templates/home.xml:4-5@{C}"]}]})
+    m = validate_ui_map(map_from_output(out, brief, {}), brief, repo, None, ["V/child"])
+    (t,) = m.targets
+    assert t.code == [f"{CMS}:4-5@{C}"]
+    assert not m.validation["citations_dropped"] and not m.validation["targets_rejected"]
+    assert any(x["fix"] == "citation_file_repaired" for x in m.validation["autofixed"])
+
+
+def test_a_missing_file_whose_name_fits_no_cited_file_stays_a_dropped_citation(repo):
+    _cms_repo(repo)
+    brief = _brief([Requirement(id="R1", text="slider", task_quote="slider", pages=["/brands"], code=[f"{CMS}:4-5@{C}"])])
+    out = ExplorerOutput.model_validate({"targets": [
+        {"id": "T1", "requirement_ids": ["R1"], "page": "/brands", "kind": "element",
+         "code": [f"app/design/frontend/V/child/Magento_Theme/templates/other.xml:4-5@{C}"]}]})
+    m = validate_ui_map(map_from_output(out, brief, {}), brief, repo, None, ["V/child"])
+    assert m.validation["targets_rejected"] and not m.targets
