@@ -205,7 +205,13 @@ def _requirement_for_prompt(r: Any, m: UiMap) -> Dict[str, Any]:
     d = {"id": r.id, "text": r.text, "task_quote": r.task_quote, "status": r.status, "code": r.code,
          "page_should": r.page_should.model_dump(), "pages": r.pages, "unclear_reason": r.unclear_reason}
     rt = [t for t in m.targets if r.id in t.requirement_ids]
-    if r.status == "unclear" and _shown_live(rt):
+    if r.live:  # catalogue mode: seen on the live page by the browsing agent (checked by code against the browser's results)
+        d.update(status="live_observed", unclear_reason=None, seen_on_live_page=r.live,
+                 live_note="The live page was seen doing this (the browsing agent's record, checked against the browser's results). "
+                           "Write an ordinary case from the requirement's own words in the task (`source: \"task\"`, the quote as "
+                           "`ref`), naming elements as the live page names them; assert only what the line says. No code citation "
+                           "is needed and no question is asked.")
+    elif r.status == "unclear" and _shown_live(rt):
         live = [t.id for t in rt if "found by the live probe from the text" in (t.note or "")]
         d.update(status="live_confirmed", unclear_reason=None,
                  live_note=f"The code did not say what happens, but the live page shows the text the task quotes (target {', '.join(live)}). "

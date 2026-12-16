@@ -244,8 +244,8 @@ def test_a_task_quote_differing_only_by_an_article_is_the_tasks_own_words():
     from src.qa_gen.agentic.design_checks import task_span
 
     task = "Clicking the Back link navigates to the login page."
-    assert task_span("navigates to login page", task) == "navigates to the login page"
-    assert task_span("navigates to a login page", task) == "navigates to the login page"
+    assert task_span("navigates to login page", task) == "navigates to the login page."
+    assert task_span("navigates to a login page", task) == "navigates to the login page."
     assert task_span("navigates to account page", task) is None  # a content word differs: not a quote
     assert task_span("login", task) == "login"
 

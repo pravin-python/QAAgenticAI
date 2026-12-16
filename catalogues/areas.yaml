@@ -1,0 +1,72 @@
+# Pages / functionalities a catalogue run can target (qa_kb.py testgen-catalogue --area <id>, or the UI "Catalogue" page).
+#   label    shown in the UI
+#   path     default page path on the site (relative to the site URL); null: the user must give the page URL
+#   explore  what the live explorer (Playwright MCP) looks at on that page
+#   kb       words the KB researcher uses to find the related code
+# Catalogue rows say which areas they apply to (`areas:`); `any` means every area.
+areas:
+  homepage:
+    label: Homepage
+    path: /
+    explore: hero banner / slider and its buttons, promotional blocks, product widgets and their cards, header links, footer links
+    kb: homepage cms blocks, sliders, product widgets, header and footer templates
+  navigation:
+    label: Header navigation and menus
+    path: /
+    explore: top menu, dropdown / mega menu (hover), category links, breadcrumbs, logo link
+    kb: top menu / mega menu templates and their js
+  category:
+    label: Category / product listing page
+    path: null
+    explore: product grid, product cards (image, name, price), toolbar (sort, limiter, grid/list), layered filters, pagination
+    kb: catalog category view, product list toolbar, layered navigation
+  product:
+    label: Product page
+    path: null
+    explore: title, price, stock, SKU, gallery thumbnails, tabs (description, reviews), qty input, option swatches, add to cart button (do not click it)
+    kb: catalog product view templates, add-to-cart form, gallery, product options
+  search:
+    label: Search
+    path: /
+    explore: search box, autocomplete suggestions while typing, the results page (/catalogsearch/result/?q=...), its sort and filters, the no-results message
+    kb: catalog search form, autocomplete, search results page
+  cart:
+    label: Cart page and mini cart
+    path: /checkout/cart/
+    explore: cart page as loaded (empty or not), its messages, links (continue shopping), summary block, the header cart icon and the mini cart it opens
+    kb: checkout cart page, mini cart, cart totals, coupon block
+  checkout:
+    label: Checkout
+    path: /checkout/
+    explore: where /checkout/ leads with an empty cart, the shipping step fields if shown, validation messages
+    kb: checkout layout, shipping step, payment step, checkout validation
+  account:
+    label: Customer login and registration
+    path: /customer/account/login/
+    explore: login form (fields, labels, required markers, forgot password link), the create-account link and form, validation messages on empty submit (no submit with data)
+    kb: customer login form, registration form, forgot password, customer account dashboard
+  wishlist:
+    label: Wishlist
+    path: /wishlist/
+    explore: what /wishlist/ shows to a guest (login redirect), add-to-wishlist links on product cards
+    kb: wishlist controller, wishlist templates
+  compare:
+    label: Product comparison
+    path: /catalog/product_compare/
+    explore: the compare page as loaded, the compare links on product cards and in the header
+    kb: product compare templates and sidebar block
+  contact:
+    label: Contact us
+    path: /contact/
+    explore: contact form fields, labels, required markers, store information, validation messages on empty submit
+    kb: contact form template and controller
+  newsletter:
+    label: Newsletter (footer)
+    path: /
+    explore: footer newsletter block, its email field, button, validation on an invalid email
+    kb: newsletter subscribe block and controller
+  cms:
+    label: CMS pages (About, Privacy ...)
+    path: null
+    explore: page heading, content blocks, links in the content, unrendered widget directives ({{...}})
+    kb: cms page templates and widgets

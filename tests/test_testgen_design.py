@@ -427,7 +427,9 @@ def test_literals_match_like_the_page_shows_them(repo):
     assert not has_value("Free shipping over $50", "$5") and has_value("Free shipping over $50.", "$50")
     assert not has_value("1500 items", "50") and has_value("min 3 chars", "3")
     assert quote_in_task("Нет брендов", "Показать сообщение Нет брендов")
-    assert task_span("over 50", "Orders over €50! get free") == "over €50"
+    assert task_span("over 50", "Orders over €50! get free") == "over €50!"  # the punctuation after the last word is kept
+    assert task_span('message "You have no items in your cart."', 'shows the message "You have no items in your cart." then') \
+        == 'message "You have no items in your cart."'  # so an expected value ending in a full stop is found
     cs = _gate(repo, [_case("C1", reqs=("R1",), assertions=[
         {"kind": "text_contains", "target": "T3", "expected": "filters brands by name!", "source": "task",
          "ref": "the brand search box filters brands by name!"}])])

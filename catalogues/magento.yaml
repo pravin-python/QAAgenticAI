@@ -1,0 +1,1507 @@
+# Magento Storefront QA Knowledge Base & Task Catalogue (v1.0, 2026-12-02), generic Magento 2.x storefront.
+# Fields as in universal.yaml, plus preconditions and action. Safety: sandbox_only rows (place order, registration ...)
+# are never generated against production; state_mutating rows only with --allow-writes on a test environment.
+name: magento
+title: Magento Storefront QA catalogue
+version: '1.0'
+items:
+- id: MAG-HOME-001
+  section: A
+  areas:
+  - homepage
+  name: Homepage loading
+  priority: high
+  preconditions: Storefront URL accessible.
+  action: Navigate to base URL.
+  pass: HTTP 200 status; no console errors or blank layout.
+- id: MAG-HOME-002
+  section: A
+  areas:
+  - homepage
+  - navigation
+  name: Logo navigation
+  priority: high
+  preconditions: On any non-homepage URL.
+  action: Click header brand logo.
+  pass: Redirects to base homepage URL without errors.
+- id: MAG-HOME-003
+  section: A
+  areas:
+  - homepage
+  - navigation
+  name: Header navigation
+  priority: high
+  preconditions: Homepage loaded.
+  action: Click each visible top-level header link (Account, Cart, Search, Store links).
+  pass: All links resolve to HTTP 200 pages.
+- id: MAG-HOME-004
+  section: A
+  areas:
+  - homepage
+  name: Main banner
+  conditional: true
+  priority: high
+  preconditions: Hero banner present.
+  action: Inspect hero image (rendered, naturalWidth greater than 0); click CTA/banner link.
+  pass: Image renders cleanly and navigates to target landing/category page.
+- id: MAG-HOME-005
+  section: A
+  areas:
+  - homepage
+  name: Promotional sections
+  conditional: true
+  priority: medium
+  preconditions: Promo blocks present on page.
+  action: Click featured promotional banners/links.
+  pass: Navigates to valid category, product, or CMS offer page without 404.
+- id: MAG-HOME-006
+  section: A
+  areas:
+  - homepage
+  name: Footer navigation
+  priority: medium
+  preconditions: Homepage scrolled to footer.
+  action: Verify all footer links (Privacy, Terms, About, Customer Service).
+  pass: All internal links return HTTP 200; external links open valid targets.
+- id: MAG-HOME-007
+  section: A
+  areas:
+  - homepage
+  name: Homepage product cards
+  conditional: true
+  priority: high
+  preconditions: Featured/Bestseller widget present.
+  action: Inspect product tiles on homepage.
+  pass: Each card displays valid image, title, formatted price, and clickable link to PDP.
+- id: MAG-HOME-008
+  section: A
+  areas:
+  - homepage
+  name: Responsive homepage
+  checks_with:
+  - viewport
+  priority: low
+  preconditions: Viewport set to Desktop (1440px), Tablet (768px), Mobile (375px).
+  action: Resize viewport across breakpoints.
+  pass: Layout adapts without clipped elements or horizontal overflow.
+- id: MAG-NAV-001
+  section: B
+  areas:
+  - navigation
+  - homepage
+  name: Main menu navigation
+  priority: high
+  preconditions: Top navigation bar visible.
+  action: Click a top-level category link.
+  pass: Loads corresponding category page URL with matching header title.
+- id: MAG-NAV-002
+  section: B
+  areas:
+  - navigation
+  name: Dropdown menu
+  conditional: true
+  priority: medium
+  preconditions: Category with child items exists.
+  action: Hover (desktop) or tap (mobile) parent menu item.
+  pass: Submenu expands smoothly and collapses when focus leaves.
+- id: MAG-NAV-003
+  section: B
+  areas:
+  - navigation
+  name: Mega menu
+  conditional: true
+  priority: medium
+  preconditions: Store uses multi-column mega menu.
+  action: Open mega menu and click a nested subcategory/promo link.
+  pass: Opens target listing page cleanly.
+- id: MAG-NAV-004
+  section: B
+  areas:
+  - category
+  name: Category page loading
+  priority: high
+  preconditions: Valid category URL.
+  action: Load category page.
+  pass: Page renders product grid/list, layered navigation, and toolbar without PHP/JS exceptions.
+- id: MAG-NAV-005
+  section: B
+  areas:
+  - category
+  - navigation
+  name: Subcategory navigation
+  conditional: true
+  priority: medium
+  preconditions: Parent category has subcategories.
+  action: Select subcategory via menu or sidebar filter.
+  pass: URL updates and listing narrows to subcategory items.
+- id: MAG-NAV-006
+  section: B
+  areas:
+  - category
+  - product
+  name: Breadcrumb navigation
+  priority: medium
+  preconditions: On subcategory or PDP.
+  action: Click parent category link in breadcrumb trail.
+  pass: Navigates back to the exact parent category page.
+- id: MAG-NAV-007
+  section: B
+  areas:
+  - category
+  name: Category pagination
+  conditional: true
+  priority: medium
+  preconditions: Category has more items than page limit.
+  action: Click Page 2, Next, and Previous controls.
+  pass: URL query (?p=2) updates and a distinct set of products loads.
+- id: MAG-NAV-008
+  section: B
+  areas:
+  - category
+  name: Category product count
+  priority: medium
+  preconditions: Category toolbar shows item count.
+  action: Compare toolbar total count against rendered items/pagination math.
+  pass: Displayed count matches actual listing count.
+- id: MAG-PLP-001
+  section: C
+  areas:
+  - category
+  name: Product listing
+  priority: high
+  preconditions: Non-empty category loaded.
+  action: Inspect product wrapper container.
+  pass: Product items render in structured grid/list rows.
+- id: MAG-PLP-002
+  section: C
+  areas:
+  - category
+  name: Product image
+  priority: high
+  preconditions: Products visible on PLP.
+  action: Check img tags on product cards.
+  pass: No broken placeholder thumbnails; images rendered (naturalWidth greater than 0).
+- id: MAG-PLP-003
+  section: C
+  areas:
+  - category
+  name: Product name
+  priority: high
+  preconditions: Products visible on PLP.
+  action: Inspect product title elements.
+  pass: Non-empty text rendered without raw HTML tags or truncation errors.
+- id: MAG-PLP-004
+  section: C
+  areas:
+  - category
+  name: Product price
+  priority: high
+  preconditions: Products visible on PLP.
+  action: Inspect price box elements.
+  pass: Currency symbol and numeric price display properly (including special/regular prices).
+- id: MAG-PLP-005
+  section: C
+  areas:
+  - category
+  name: Product details navigation
+  priority: high
+  preconditions: Products visible on PLP.
+  action: Click product title or image.
+  pass: Redirects to matching Product Detail Page (PDP).
+- id: MAG-PLP-006
+  section: C
+  areas:
+  - category
+  name: Sort by price
+  priority: medium
+  preconditions: Sort dropdown has Price option.
+  action: Select "Price" and toggle Ascending/Descending arrow.
+  pass: Products reorder strictly from lowest-to-highest or highest-to-lowest price.
+- id: MAG-PLP-007
+  section: C
+  areas:
+  - category
+  name: Sort by name
+  conditional: true
+  priority: medium
+  preconditions: Sort dropdown has Product Name option.
+  action: Select "Product Name" sort.
+  pass: Products reorder alphabetically (A-Z / Z-A).
+- id: MAG-PLP-008
+  section: C
+  areas:
+  - category
+  - search
+  name: Sort by relevance
+  conditional: true
+  priority: low
+  preconditions: On search results or Position sort.
+  action: Select "Relevance" or "Position".
+  pass: Listing updates without error.
+- id: MAG-PLP-009
+  section: C
+  areas:
+  - category
+  name: Product filters
+  priority: medium
+  preconditions: Layered navigation filters exist.
+  action: Click a single attribute filter (e.g., Color, Price range).
+  pass: Active filter badge appears and product count/grid updates.
+- id: MAG-PLP-010
+  section: C
+  areas:
+  - category
+  name: Multiple filters
+  priority: medium
+  preconditions: Multiple filter attributes exist.
+  action: Apply 2+ filters sequentially (e.g., Size + Price).
+  pass: Listing satisfies both conditions simultaneously.
+- id: MAG-PLP-011
+  section: C
+  areas:
+  - category
+  name: Clear filters
+  priority: medium
+  preconditions: 1+ filters currently active.
+  action: Click "Clear All" or remove active filter tags.
+  pass: Filter parameters clear from URL and full product list restores.
+- id: MAG-PLP-012
+  section: C
+  areas:
+  - category
+  name: Grid/list view
+  conditional: true
+  priority: medium
+  preconditions: View mode switcher visible.
+  action: Toggle between Grid and List icons.
+  pass: Layout changes between grid and list view without losing active filters.
+- id: MAG-PLP-013
+  section: C
+  areas:
+  - category
+  name: Out-of-stock products
+  conditional: true
+  priority: low
+  preconditions: Out-of-stock item displayed on PLP.
+  action: Inspect out-of-stock card.
+  pass: Shows "Out of stock" label and hides/disables "Add to Cart" button.
+- id: MAG-PLP-014
+  section: C
+  areas:
+  - category
+  name: Add to cart from listing
+  mode: state_mutating
+  conditional: true
+  priority: medium
+  preconditions: Simple in-stock item with Add button on PLP.
+  action: Click "Add to Cart" on PLP card.
+  pass: Success message appears and mini-cart counter increments by 1.
+- id: MAG-PDP-001
+  section: D
+  areas:
+  - product
+  name: Product detail loading
+  priority: high
+  preconditions: Valid product URL.
+  action: Load PDP.
+  pass: HTTP 200; main product info, media gallery, and action box render completely.
+- id: MAG-PDP-002
+  section: D
+  areas:
+  - product
+  name: Product information
+  priority: high
+  preconditions: PDP loaded.
+  action: Verify title, SKU, price, and description tabs/sections.
+  pass: All configured fields display non-empty values.
+- id: MAG-PDP-003
+  section: D
+  areas:
+  - product
+  name: Product image gallery
+  conditional: true
+  priority: medium
+  preconditions: Product has multiple images.
+  action: Click gallery thumbnails or next/prev arrows.
+  pass: Main stage image updates to match selected thumbnail.
+- id: MAG-PDP-004
+  section: D
+  areas:
+  - product
+  name: Image zoom
+  conditional: true
+  priority: low
+  preconditions: Store enables Fotorama/gallery zoom.
+  action: Click or hover over main product image.
+  pass: High-res zoom/lightbox modal opens and closes cleanly.
+- id: MAG-PDP-005
+  section: D
+  areas:
+  - product
+  name: Quantity selection
+  priority: medium
+  preconditions: Quantity input visible.
+  action: Change quantity input from 1 to 2.
+  pass: Input accepts valid positive integers.
+- id: MAG-PDP-006
+  section: D
+  areas:
+  - product
+  name: Minimum quantity
+  priority: medium
+  preconditions: Product has min qty rule (default 1).
+  action: Enter 0 or -1 and trigger validation/add.
+  pass: Validation error prevents adding less than minimum allowed quantity.
+- id: MAG-PDP-007
+  section: D
+  areas:
+  - product
+  name: Maximum quantity
+  conditional: true
+  priority: low
+  preconditions: Product has max qty limit configured.
+  action: Enter value exceeding max allowed qty and click Add to Cart.
+  pass: Magento displays max qty validation error; item is not added.
+- id: MAG-PDP-008
+  section: D
+  areas:
+  - product
+  name: Add to cart
+  mode: state_mutating
+  priority: high
+  preconditions: In-stock product; all required options set.
+  action: Click "Add to Cart".
+  pass: Success notification displays and mini-cart updates count and subtotal.
+- id: MAG-PDP-009
+  section: D
+  areas:
+  - product
+  name: Required options
+  conditional: true
+  priority: medium
+  preconditions: Configurable, Bundle, or Custom Option product.
+  action: Click "Add to Cart" without selecting required swatches/options.
+  pass: Inline "This is a required field" validation blocks submission.
+- id: MAG-PDP-010
+  section: D
+  areas:
+  - product
+  name: Price updates
+  conditional: true
+  priority: low
+  preconditions: Variant/Bundle/Custom options have tier/distinct prices.
+  action: Select options with different pricing.
+  pass: Displayed PDP price updates dynamically to reflect selection.
+- id: MAG-PDP-011
+  section: D
+  areas:
+  - product
+  name: Stock availability
+  priority: medium
+  preconditions: PDP loaded.
+  action: Inspect stock status indicator.
+  pass: Displays accurate "In stock" or "Out of stock" badge matching purchasability.
+- id: MAG-PDP-012
+  section: D
+  areas:
+  - product
+  name: Product SKU
+  conditional: true
+  priority: low
+  preconditions: Configurable product loaded.
+  action: Select specific variant combination (e.g., Size M, Blue).
+  pass: Displayed SKU updates to child variant SKU (if theme displays dynamic SKU).
+- id: MAG-PDP-013
+  section: D
+  areas:
+  - product
+  name: Simple product flow
+  mode: state_mutating
+  priority: medium
+  preconditions: Product type = simple.
+  action: Set qty = 1 and add to cart.
+  pass: Item added directly without variant prompts.
+- id: MAG-PDP-014
+  section: D
+  areas:
+  - product
+  name: Configurable product flow
+  mode: state_mutating
+  priority: medium
+  preconditions: Product type = configurable.
+  action: Select all required swatches (Size, Color) and add to cart.
+  pass: Selected variant options appear accurately in mini-cart/cart.
+- id: MAG-PDP-015
+  section: D
+  areas:
+  - product
+  name: Grouped product flow
+  mode: state_mutating
+  conditional: true
+  priority: low
+  preconditions: Product type = grouped.
+  action: Enter qty greater than 0 for 2 associated items and add to cart.
+  pass: Both child simple products appear as separate line items in cart.
+- id: MAG-PDP-016
+  section: D
+  areas:
+  - product
+  name: Bundle product flow
+  mode: state_mutating
+  conditional: true
+  priority: low
+  preconditions: Product type = bundle.
+  action: Click "Customize and Add to Cart", pick required bundle options, and submit.
+  pass: Bundle total calculates accurately and adds to cart.
+- id: MAG-PDP-017
+  section: D
+  areas:
+  - product
+  - checkout
+  name: Virtual product flow
+  mode: state_mutating
+  conditional: true
+  priority: low
+  preconditions: Product type = virtual.
+  action: Add virtual product to cart and proceed to checkout.
+  pass: Checkout skips shipping address/method steps and goes straight to billing/payment.
+- id: MAG-PDP-018
+  section: D
+  areas:
+  - product
+  - checkout
+  name: Downloadable product flow
+  mode: state_mutating
+  conditional: true
+  priority: low
+  preconditions: Product type = downloadable.
+  action: Select required sample/link options, add to cart, and verify checkout.
+  pass: Sample links download if public; checkout requires no physical shipping.
+- id: MAG-SEARCH-001
+  section: E
+  areas:
+  - search
+  name: Basic product search
+  priority: high
+  preconditions: Search bar accessible.
+  action: Enter a known product name or SKU and submit.
+  pass: Navigates to /catalogsearch/result/ displaying matching product(s).
+- id: MAG-SEARCH-002
+  section: E
+  areas:
+  - search
+  name: Partial search
+  priority: medium
+  preconditions: Known product keyword exists.
+  action: Enter first 3-4 characters of a valid product name and submit.
+  pass: Relevant products containing that substring appear.
+- id: MAG-SEARCH-003
+  section: E
+  areas:
+  - search
+  name: Search suggestions
+  conditional: true
+  priority: medium
+  preconditions: Autocomplete enabled on store.
+  action: Type 3+ characters into search input without pressing Enter.
+  pass: Dropdown popover displays suggested terms/products.
+- id: MAG-SEARCH-004
+  section: E
+  areas:
+  - search
+  name: Search result navigation
+  priority: medium
+  preconditions: Search results displayed.
+  action: Click a product card from search results.
+  pass: Opens the correct PDP.
+- id: MAG-SEARCH-005
+  section: E
+  areas:
+  - search
+  name: Invalid search
+  priority: high
+  preconditions: Search bar accessible.
+  action: Search gibberish string (e.g., xyz987noresult).
+  pass: Displays "Your search returned no results" message without system errors.
+- id: MAG-SEARCH-006
+  section: E
+  areas:
+  - search
+  name: Search filters
+  conditional: true
+  priority: medium
+  preconditions: Search results return multiple items with attributes.
+  action: Apply a sidebar attribute filter on the search results page.
+  pass: Results narrow down accurately.
+- id: MAG-SEARCH-007
+  section: E
+  areas:
+  - search
+  name: Search sorting
+  conditional: true
+  priority: medium
+  preconditions: Search results return multiple items.
+  action: Sort results by Price or Relevance.
+  pass: Order updates cleanly without resetting search query q.
+- id: MAG-SEARCH-008
+  section: E
+  areas:
+  - search
+  name: Search special characters
+  priority: medium
+  preconditions: Search bar accessible.
+  action: Search strings like test & "quote" <script> %.
+  pass: Characters are safely escaped; no XSS execution or HTTP 500 error.
+- id: MAG-CART-001
+  section: F
+  areas:
+  - cart
+  - product
+  name: Add product to cart
+  mode: state_mutating
+  priority: high
+  preconditions: In-stock item on PDP.
+  action: Add item to cart.
+  pass: Cart count increments and success alert renders.
+- id: MAG-CART-002
+  section: F
+  areas:
+  - cart
+  name: Mini cart
+  needs:
+  - cart_items
+  priority: high
+  preconditions: At least 1 item in cart.
+  action: Click header cart icon.
+  pass: Dropdown opens showing item thumbnail, name, selected options, qty, and subtotal.
+- id: MAG-CART-003
+  section: F
+  areas:
+  - cart
+  name: Cart page loading
+  needs:
+  - cart_items
+  priority: high
+  preconditions: At least 1 item in cart.
+  action: Navigate to /checkout/cart/.
+  pass: Full cart table, summary block, and "Proceed to Checkout" button load.
+- id: MAG-CART-004
+  section: F
+  areas:
+  - cart
+  name: Update quantity
+  mode: state_mutating
+  needs:
+  - cart_items
+  priority: high
+  preconditions: Cart page open with 1 item.
+  action: Change qty to 2 and click "Update Shopping Cart".
+  pass: Line item total and cart subtotal double accurately.
+- id: MAG-CART-005
+  section: F
+  areas:
+  - cart
+  name: Minimum quantity validation
+  mode: state_mutating
+  needs:
+  - cart_items
+  priority: medium
+  preconditions: Cart page open.
+  action: Enter 0 in cart qty input and click Update.
+  pass: Validation blocks 0 or prompts item removal cleanly.
+- id: MAG-CART-006
+  section: F
+  areas:
+  - cart
+  name: Remove product
+  mode: state_mutating
+  needs:
+  - cart_items
+  priority: high
+  preconditions: Cart page open with 1+ items.
+  action: Click trash/delete icon on line item.
+  pass: Item is removed; if last item, displays "You have no items in your shopping cart."
+- id: MAG-CART-007
+  section: F
+  areas:
+  - cart
+  name: Cart subtotal
+  needs:
+  - cart_items
+  priority: high
+  preconditions: Multiple items/quantities in cart.
+  action: Sum unit_price * qty across all rows.
+  pass: Equals displayed Cart Subtotal.
+- id: MAG-CART-008
+  section: F
+  areas:
+  - cart
+  name: Cart total
+  needs:
+  - cart_items
+  priority: high
+  preconditions: Cart summary loaded (with tax/shipping estimate).
+  action: Verify Subtotal - Discount + Shipping + Tax.
+  pass: Equals displayed Grand Total.
+- id: MAG-CART-009
+  section: F
+  areas:
+  - cart
+  name: Multiple products
+  mode: state_mutating
+  priority: medium
+  preconditions: 2 distinct SKUs available.
+  action: Add Product A and Product B to cart.
+  pass: Both distinct rows appear in cart with accurate combined totals.
+- id: MAG-CART-010
+  section: F
+  areas:
+  - cart
+  name: Cart persistence
+  needs:
+  - cart_items
+  priority: medium
+  preconditions: Items added to cart.
+  action: Reload page and navigate to Homepage then back to Cart.
+  pass: Cart items and quantities persist across navigation.
+- id: MAG-CART-011
+  section: F
+  areas:
+  - cart
+  name: Out-of-stock validation
+  conditional: true
+  needs:
+  - cart_items
+  priority: low
+  preconditions: Item becomes out of stock while in cart.
+  action: Reload /checkout/cart/.
+  pass: Warning banner flags out-of-stock item and disables "Proceed to Checkout".
+- id: MAG-CART-012
+  section: F
+  areas:
+  - cart
+  name: Continue shopping
+  conditional: true
+  priority: medium
+  preconditions: '"Continue Shopping" link present on cart page.'
+  action: Click "Continue Shopping".
+  pass: Redirects cleanly to previous category or homepage.
+- id: MAG-DISC-001
+  section: G
+  areas:
+  - cart
+  - checkout
+  name: Valid coupon
+  mode: state_mutating
+  conditional: true
+  needs:
+  - cart_items
+  - test_data
+  priority: medium
+  preconditions: Valid test promo code provided in KB.
+  action: Expand "Apply Discount Code" on cart/checkout, enter code, click Apply.
+  pass: Success message appears and Discount line deducts from total.
+- id: MAG-DISC-002
+  section: G
+  areas:
+  - cart
+  - checkout
+  name: Invalid coupon
+  mode: state_mutating
+  needs:
+  - cart_items
+  priority: medium
+  preconditions: Cart has 1+ items.
+  action: Enter INVALIDCODE999 and click Apply.
+  pass: Error message "The coupon code is not valid" displays; total unchanged.
+- id: MAG-DISC-003
+  section: G
+  areas:
+  - cart
+  - checkout
+  name: Expired coupon
+  mode: state_mutating
+  conditional: true
+  needs:
+  - cart_items
+  - test_data
+  priority: low
+  preconditions: Expired promo code provided in KB.
+  action: Enter expired coupon code and click Apply.
+  pass: Rejected with invalid coupon message; no discount applied.
+- id: MAG-DISC-004
+  section: G
+  areas:
+  - cart
+  - checkout
+  name: Remove coupon
+  mode: state_mutating
+  needs:
+  - cart_items
+  - test_data
+  priority: low
+  preconditions: Valid coupon currently applied.
+  action: Click "Cancel Coupon".
+  pass: Discount line disappears and Grand Total reverts to original amount.
+- id: MAG-DISC-005
+  section: G
+  areas:
+  - cart
+  - checkout
+  name: Discount calculation
+  conditional: true
+  needs:
+  - cart_items
+  - test_data
+  priority: low
+  preconditions: Percentage or fixed coupon applied.
+  action: Calculate expected discount based on rule definition.
+  pass: Displayed discount matches expected math to the cent.
+- id: MAG-DISC-006
+  section: G
+  areas:
+  - cart
+  - checkout
+  name: Coupon with multiple products
+  mode: state_mutating
+  conditional: true
+  needs:
+  - cart_items
+  - test_data
+  priority: low
+  preconditions: Category/SKU-specific coupon + eligible & ineligible items in cart.
+  action: Apply SKU-restricted coupon.
+  pass: Discount applies only to eligible item's price, not excluded items.
+- id: MAG-DISC-007
+  section: G
+  areas:
+  - cart
+  - checkout
+  name: Free shipping coupon
+  mode: state_mutating
+  conditional: true
+  needs:
+  - cart_items
+  - test_data
+  priority: low
+  preconditions: Free-shipping promo code provided in KB.
+  action: Apply free-shipping coupon and check shipping rates.
+  pass: Qualifying shipping method updates to 0.00.
+- id: MAG-CHK-001
+  section: H
+  areas:
+  - checkout
+  - cart
+  name: Checkout navigation
+  needs:
+  - cart_items
+  priority: high
+  preconditions: Cart has 1+ in-stock items.
+  action: Click "Proceed to Checkout".
+  pass: Loads /checkout/ step 1 (Shipping) without redirect loops.
+- id: MAG-CHK-002
+  section: H
+  areas:
+  - checkout
+  name: Guest checkout
+  conditional: true
+  needs:
+  - cart_items
+  priority: high
+  preconditions: User logged out; guest checkout enabled.
+  action: Enter guest email on checkout shipping step.
+  pass: Form accepts email without forcing login/registration.
+- id: MAG-CHK-003
+  section: H
+  areas:
+  - checkout
+  name: Customer checkout
+  needs:
+  - cart_items
+  - login
+  priority: medium
+  preconditions: User logged in with saved address.
+  action: Proceed to checkout.
+  pass: Pre-populates customer email and displays saved address cards.
+- id: MAG-CHK-004
+  section: H
+  areas:
+  - checkout
+  name: Email validation
+  needs:
+  - cart_items
+  priority: high
+  preconditions: On guest checkout shipping step.
+  action: Enter invalid-email@ and tab out.
+  pass: Inline validation error "Please enter a valid email address" appears.
+- id: MAG-CHK-005
+  section: H
+  areas:
+  - checkout
+  name: Shipping address
+  needs:
+  - cart_items
+  priority: medium
+  preconditions: On shipping step.
+  action: Fill valid Street, City, State/Region, Postal Code, Country, Phone.
+  pass: All fields accept input and trigger shipping rate recalculation.
+- id: MAG-CHK-006
+  section: H
+  areas:
+  - checkout
+  name: Required fields
+  needs:
+  - cart_items
+  priority: high
+  preconditions: Mandatory address fields left blank.
+  action: Click "Next" to proceed to payment step.
+  pass: Validation highlights missing required fields and blocks progression.
+- id: MAG-CHK-007
+  section: H
+  areas:
+  - checkout
+  name: Shipping methods
+  needs:
+  - cart_items
+  priority: medium
+  preconditions: Valid shipping address entered.
+  action: Inspect Shipping Methods block.
+  pass: At least one configured carrier/method radio button renders.
+- id: MAG-CHK-008
+  section: H
+  areas:
+  - checkout
+  name: Shipping cost
+  needs:
+  - cart_items
+  priority: medium
+  preconditions: Shipping method selected.
+  action: Select shipping method and click "Next".
+  pass: Selected shipping fee reflects accurately in Payment step Order Summary.
+- id: MAG-CHK-009
+  section: H
+  areas:
+  - checkout
+  name: Payment methods
+  needs:
+  - cart_items
+  priority: medium
+  preconditions: On Checkout Payment step.
+  action: Inspect available payment options.
+  pass: Configured payment gateways render cleanly without JS console errors.
+- id: MAG-CHK-010
+  section: H
+  areas:
+  - checkout
+  name: Payment validation
+  conditional: true
+  needs:
+  - cart_items
+  - test_data
+  priority: low
+  preconditions: Sandbox card form available.
+  action: Enter invalid card number / expired date and attempt submit.
+  pass: Gateway displays inline validation error; order not placed.
+- id: MAG-CHK-011
+  section: H
+  areas:
+  - checkout
+  name: Order summary
+  needs:
+  - cart_items
+  priority: medium
+  preconditions: On Payment step.
+  action: Expand Order Summary sidebar.
+  pass: Items, quantities, shipping address, shipping method, tax, and Grand Total match previous steps.
+- id: MAG-CHK-012
+  section: H
+  areas:
+  - checkout
+  name: Place order
+  mode: sandbox_only
+  needs:
+  - cart_items
+  priority: high
+  preconditions: Sandbox payment / Check-Money Order selected.
+  action: Click "Place Order".
+  pass: Request completes without 500 error and redirects to /checkout/onepage/success/.
+- id: MAG-CHK-013
+  section: H
+  areas:
+  - checkout
+  name: Order confirmation
+  mode: sandbox_only
+  needs:
+  - orders
+  priority: medium
+  preconditions: Order just placed.
+  action: Inspect success page.
+  pass: Displays "Thank you for your purchase!" and a generated Order ID number; mini-cart resets to 0.
+- id: MAG-CHK-014
+  section: H
+  areas:
+  - checkout
+  name: Duplicate order prevention
+  mode: sandbox_only
+  needs:
+  - cart_items
+  priority: medium
+  preconditions: On Payment step ready to submit.
+  action: Double-click "Place Order" rapidly.
+  pass: Button disables after first click; only 1 order is created.
+- id: MAG-CHK-015
+  section: H
+  areas:
+  - checkout
+  name: Billing vs. shipping address
+  needs:
+  - cart_items
+  priority: low
+  preconditions: On Payment step.
+  action: Uncheck "My billing and shipping address are the same".
+  pass: Separate billing address form expands and validates fields.
+- id: MAG-CHK-016
+  section: H
+  areas:
+  - checkout
+  name: Payment failure recovery
+  mode: sandbox_only
+  needs:
+  - cart_items
+  - test_data
+  priority: low
+  preconditions: Sandbox decline card token available.
+  action: Submit order with declined test card.
+  pass: Error alert displays and cart items remain intact for retry.
+- id: MAG-ACC-001
+  section: I
+  areas:
+  - account
+  name: Customer registration
+  mode: sandbox_only
+  priority: medium
+  preconditions: Logged out; unique test email generated.
+  action: Navigate to /customer/account/create/, fill form, submit.
+  pass: Account created and redirects to /customer/account/ dashboard.
+- id: MAG-ACC-002
+  section: I
+  areas:
+  - account
+  name: Required registration fields
+  priority: high
+  preconditions: On registration page.
+  action: Submit empty form.
+  pass: Validation errors appear under First Name, Last Name, Email, and Password.
+- id: MAG-ACC-003
+  section: I
+  areas:
+  - account
+  name: Duplicate registration
+  needs:
+  - test_data
+  priority: medium
+  preconditions: Known registered email available.
+  action: Attempt registration using existing email.
+  pass: Displays "There is already an account with this email address."
+- id: MAG-ACC-004
+  section: I
+  areas:
+  - account
+  name: Customer login
+  needs:
+  - login
+  priority: high
+  preconditions: Valid test account credentials.
+  action: Navigate to /customer/account/login/, enter credentials, sign in.
+  pass: Redirects to account dashboard; header shows welcome message.
+- id: MAG-ACC-005
+  section: I
+  areas:
+  - account
+  name: Invalid login
+  priority: high
+  preconditions: On login page.
+  action: Submit valid email with wrong password.
+  pass: Displays "The account sign-in was incorrect" error message.
+- id: MAG-ACC-006
+  section: I
+  areas:
+  - account
+  name: Logout
+  needs:
+  - login
+  priority: medium
+  preconditions: Customer currently logged in.
+  action: Click account menu -> "Sign Out".
+  pass: Redirects to logout confirmation and clears authenticated session.
+- id: MAG-ACC-007
+  section: I
+  areas:
+  - account
+  name: Forgot password
+  mode: state_mutating
+  priority: medium
+  preconditions: On login page.
+  action: Click "Forgot Your Password?", enter test email, submit.
+  pass: Displays confirmation notice that reset link was sent.
+- id: MAG-ACC-008
+  section: I
+  areas:
+  - account
+  name: Account dashboard
+  needs:
+  - login
+  priority: medium
+  preconditions: Customer logged in.
+  action: Load /customer/account/.
+  pass: Displays Contact Information, Newsletters, Default Billing/Shipping Addresses, and Recent Orders.
+- id: MAG-ACC-009
+  section: I
+  areas:
+  - account
+  name: Edit account
+  mode: sandbox_only
+  needs:
+  - login
+  priority: low
+  preconditions: Customer logged in.
+  action: Navigate to Account Information, update First/Last Name, save.
+  pass: Success message appears and updated name persists.
+- id: MAG-ACC-010
+  section: I
+  areas:
+  - account
+  name: Address book
+  mode: sandbox_only
+  needs:
+  - login
+  priority: low
+  preconditions: Customer logged in.
+  action: Go to Address Book -> Add New Address, save, then edit/delete it.
+  pass: Address CRUD operations save and reflect accurately.
+- id: MAG-ACC-011
+  section: I
+  areas:
+  - account
+  name: Order history
+  needs:
+  - login
+  - orders
+  priority: medium
+  preconditions: Customer has 1+ past orders.
+  action: Navigate to "My Orders" (/sales/order/history/).
+  pass: 'Table lists Order #, Date, Ship To, Order Total, and Status.'
+- id: MAG-ACC-012
+  section: I
+  areas:
+  - account
+  name: Order details
+  needs:
+  - login
+  - orders
+  priority: low
+  preconditions: Customer has 1+ past orders.
+  action: Click "View Order" on an order row.
+  pass: Opens order detail page showing line items, pricing breakdown, shipping, and payment info.
+- id: MAG-WISH-001
+  section: J
+  areas:
+  - wishlist
+  - product
+  - category
+  name: Add to wishlist
+  mode: state_mutating
+  conditional: true
+  needs:
+  - login
+  priority: medium
+  preconditions: Wishlist enabled; customer logged in.
+  action: Click "Add to Wish List" on PDP/PLP.
+  pass: Redirects to /wishlist/ with success notification.
+- id: MAG-WISH-002
+  section: J
+  areas:
+  - wishlist
+  name: Wishlist display
+  conditional: true
+  needs:
+  - login
+  - wishlist_items
+  priority: medium
+  preconditions: Wishlist has 1+ items.
+  action: Inspect /wishlist/.
+  pass: Product image, title, price, and quantity input render properly.
+- id: MAG-WISH-003
+  section: J
+  areas:
+  - wishlist
+  name: Remove wishlist item
+  mode: state_mutating
+  conditional: true
+  needs:
+  - login
+  - wishlist_items
+  priority: low
+  preconditions: Wishlist has 1+ items.
+  action: Click remove/trash icon on wishlist item.
+  pass: Item is deleted from wishlist.
+- id: MAG-WISH-004
+  section: J
+  areas:
+  - wishlist
+  name: Move to cart
+  mode: state_mutating
+  conditional: true
+  needs:
+  - login
+  - wishlist_items
+  priority: low
+  preconditions: In-stock item in wishlist.
+  action: Click "Add to Cart" from wishlist.
+  pass: Item moves to shopping cart and mini-cart updates.
+- id: MAG-COMP-001
+  section: J
+  areas:
+  - compare
+  - category
+  - product
+  name: Add to comparison
+  mode: state_mutating
+  conditional: true
+  priority: medium
+  preconditions: Product Compare enabled on store.
+  action: Click "Add to Compare" on 2 products.
+  pass: Success alert displays and header "Compare Products (2)" link appears.
+- id: MAG-COMP-002
+  section: J
+  areas:
+  - compare
+  name: Compare products
+  conditional: true
+  needs:
+  - compare_items
+  priority: medium
+  preconditions: 2+ items in compare list.
+  action: Click "Compare Products" link.
+  pass: Loads /catalog/product_compare/ showing side-by-side attribute matrix.
+- id: MAG-COMP-003
+  section: J
+  areas:
+  - compare
+  name: Remove comparison item
+  mode: state_mutating
+  conditional: true
+  needs:
+  - compare_items
+  priority: low
+  preconditions: On compare page with 2+ items.
+  action: Click "X" remove icon on one product column.
+  pass: Column is removed cleanly.
+- id: MAG-COMP-004
+  section: J
+  areas:
+  - compare
+  name: Clear comparison
+  mode: state_mutating
+  conditional: true
+  needs:
+  - compare_items
+  priority: low
+  preconditions: 1+ items in compare list.
+  action: Click "Clear All" in sidebar Compare block and confirm.
+  pass: Compare list empties completely.
+- id: MAG-CMS-001
+  section: K
+  areas:
+  - cms
+  - homepage
+  name: About Us / CMS pages
+  priority: medium
+  preconditions: Standard CMS links in footer/header.
+  action: Navigate to CMS pages (About Us, Privacy Policy).
+  pass: Content renders cleanly without broken shortcodes ({{widget...}}).
+- id: MAG-CMS-002
+  section: K
+  areas:
+  - contact
+  name: Contact Us page
+  priority: high
+  preconditions: Contact Us link present.
+  action: Navigate to /contact/.
+  pass: Contact form fields (Name, Email, Phone, Comment) and store info load.
+- id: MAG-CMS-003
+  section: K
+  areas:
+  - contact
+  name: Contact form validation
+  priority: high
+  preconditions: On /contact/.
+  action: Submit empty form or invalid email.
+  pass: Required field validation blocks submission.
+- id: MAG-CMS-004
+  section: K
+  areas:
+  - contact
+  name: Contact form submission
+  mode: sandbox_only
+  priority: low
+  preconditions: On /contact/ in test environment.
+  action: Fill valid test details and submit.
+  pass: Displays "Thanks for contacting us" confirmation alert.
+- id: MAG-NEWS-001
+  section: K
+  areas:
+  - newsletter
+  name: Newsletter subscription
+  mode: state_mutating
+  conditional: true
+  priority: low
+  preconditions: Footer newsletter block present; logged out.
+  action: Enter unique test email and click Subscribe.
+  pass: Displays "Thank you for your subscription."
+- id: MAG-NEWS-002
+  section: K
+  areas:
+  - newsletter
+  name: Newsletter validation
+  conditional: true
+  priority: medium
+  preconditions: Footer newsletter block present.
+  action: Enter invalid email format and submit.
+  pass: Validation error blocks submission.
+- id: MAG-NEWS-003
+  section: K
+  areas:
+  - newsletter
+  name: Duplicate subscription
+  mode: state_mutating
+  conditional: true
+  needs:
+  - test_data
+  priority: low
+  preconditions: Already-subscribed email used.
+  action: Submit existing subscribed email.
+  pass: Displays "This email address is already assigned to another user."
+- id: MAG-LOC-001
+  section: K
+  areas:
+  - homepage
+  - navigation
+  name: Store view / language switcher
+  conditional: true
+  priority: low
+  preconditions: Multi-store/language switcher in header/footer.
+  action: Switch store view.
+  pass: Page reloads in target language/store code without 404s.
+- id: MAG-LOC-002
+  section: K
+  areas:
+  - homepage
+  - navigation
+  - category
+  name: Currency switcher
+  conditional: true
+  priority: low
+  preconditions: Currency dropdown enabled.
+  action: Switch currency (e.g., USD to EUR/INR).
+  pass: Product prices and cart totals update currency symbol and converted amount.
+- id: MAG-CACHE-001
+  section: K
+  areas:
+  - cart
+  name: Private content (customer-data)
+  mode: state_mutating
+  priority: medium
+  preconditions: Full Page Cache / Varnish enabled.
+  action: Add item to cart, then navigate to a cached CMS/Category page.
+  pass: Header mini-cart count still shows updated quantity (no stale cache).
+- id: MAG-COMP-005
+  section: K
+  areas:
+  - homepage
+  name: Cookie consent & GDPR
+  conditional: true
+  priority: low
+  preconditions: Cookie restriction mode enabled.
+  action: Open fresh incognito session.
+  pass: Cookie notice banner renders and dismisses upon clicking Allow/Accept.
+- id: MAG-SEO-001
+  section: K
+  areas:
+  - homepage
+  - category
+  - product
+  name: Page title
+  priority: medium
+  preconditions: Home, Category, and PDP pages.
+  action: Inspect <title> tag in DOM head.
+  pass: Unique, descriptive page title present (not default/empty).
+- id: MAG-SEO-002
+  section: K
+  areas:
+  - category
+  - product
+  name: Canonical URL
+  checks_with:
+  - headers
+  priority: low
+  preconditions: Filtered PLP or PDP.
+  action: Inspect <link rel="canonical"> tag.
+  pass: Points to clean base category/product URL without tracking/sort query params.
+- id: MAG-SEO-003
+  section: K
+  areas:
+  - homepage
+  - category
+  name: Broken links
+  checks_with:
+  - crawl
+  priority: low
+  preconditions: Homepage and main category pages.
+  action: Crawl all internal <a href> links on page.
+  pass: Zero internal links return HTTP 404 or 500.
+- id: MAG-SEO-004
+  section: K
+  areas:
+  - any
+  name: Broken resources
+  priority: medium
+  preconditions: Core storefront pages.
+  action: Monitor browser network tab during page load.
+  pass: Zero failed (4xx/5xx) CSS, JS, font, or image asset requests.
+- id: MAG-UI-001
+  section: L
+  areas:
+  - any
+  name: Desktop layout
+  checks_with:
+  - viewport
+  priority: low
+  preconditions: Viewport 1440x900.
+  action: Render Home, PLP, PDP, Cart, Checkout.
+  pass: Multi-column grids, sidebars, and headers align cleanly.
+- id: MAG-UI-002
+  section: L
+  areas:
+  - any
+  name: Tablet layout
+  checks_with:
+  - viewport
+  priority: low
+  preconditions: Viewport 768x1024.
+  action: Render core pages.
+  pass: Columns reflow gracefully without overlapping text or clipped cards.
+- id: MAG-UI-003
+  section: L
+  areas:
+  - any
+  name: Mobile layout
+  checks_with:
+  - viewport
+  priority: low
+  preconditions: Viewport 375x812.
+  action: Render core pages.
+  pass: Single/two-column mobile layout renders with readable font sizes (>= 12px).
+- id: MAG-UI-004
+  section: L
+  areas:
+  - navigation
+  name: Header responsiveness
+  checks_with:
+  - viewport
+  priority: low
+  preconditions: Mobile viewport (375px).
+  action: Tap hamburger menu toggle and search icon.
+  pass: Mobile slide-out navigation drawer opens, navigates categories, and closes cleanly.
+- id: MAG-UI-005
+  section: L
+  areas:
+  - category
+  - homepage
+  name: Product grid responsiveness
+  checks_with:
+  - viewport
+  priority: low
+  preconditions: PLP across Desktop/Tablet/Mobile.
+  action: Measure bounding boxes of product cards.
+  pass: Cards stay strictly inside viewport width with uniform row alignment.
+- id: MAG-UI-006
+  section: L
+  areas:
+  - any
+  name: Image scaling
+  checks_with:
+  - viewport
+  - measure
+  priority: low
+  preconditions: Banners and product images across viewports.
+  action: Compare rendered aspect ratio vs. natural aspect ratio.
+  pass: No stretched, squished, or container-overflowing images.
+- id: MAG-UI-007
+  section: L
+  areas:
+  - any
+  name: Text overflow
+  checks_with:
+  - measure
+  priority: low
+  preconditions: Long product titles, prices, and buttons.
+  action: Check element scrollWidth vs. clientWidth.
+  pass: Text wraps or truncates cleanly with ellipsis; never bleeds outside container.
+- id: MAG-UI-008
+  section: L
+  areas:
+  - product
+  - cart
+  - checkout
+  name: Button alignment
+  checks_with:
+  - measure
+  priority: low
+  preconditions: Primary CTAs (Add to Cart, Checkout, Place Order).
+  action: Inspect button bounding boxes and z-index.
+  pass: Buttons are fully visible, unobstructed by floating chat/cookie widgets, and clickable.
+- id: MAG-UI-009
+  section: L
+  areas:
+  - any
+  name: Modal responsiveness
+  checks_with:
+  - viewport
+  priority: low
+  preconditions: Popups (Mini-cart, Login modal, Size chart, Cookie notice).
+  action: Trigger modal on Mobile (375px).
+  pass: Modal fits within viewport height/width with accessible close (X) button.
+- id: MAG-UI-010
+  section: L
+  areas:
+  - any
+  name: Horizontal scrolling
+  checks_with:
+  - viewport
+  priority: low
+  preconditions: All pages at 375px and 768px.
+  action: Check document.documentElement.scrollWidth <= window.innerWidth.
+  pass: Zero unintended horizontal scrollbar across entire page.
+- id: MAG-UI-011
+  section: L
+  areas:
+  - any
+  name: Browser compatibility
+  checks_with:
+  - browsers
+  priority: low
+  preconditions: Chromium, Firefox, WebKit engines.
+  action: Run smoke suite (Home -> Search -> PDP -> Cart) across browsers.
+  pass: Identical functional behavior and zero engine-specific JS errors.
+- id: MAG-UI-012
+  section: L
+  areas:
+  - any
+  name: Visual consistency
+  checks_with:
+  - styles
+  priority: low
+  preconditions: Storefront theme baseline.
+  action: Compare computed font families, primary brand colors, and spacing tokens across pages.
+  pass: Consistent design system styling throughout.

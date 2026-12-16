@@ -227,7 +227,8 @@ def brief_for_prompt(brief: ContextBrief) -> Dict[str, Any]:
         "live_theme": (brief.kb or {}).get("theme"),
         "requirements": [
             {"id": r.id, "text": r.text, "status": r.status, "code": r.code, "pages": r.pages,
-             "page_should": r.page_should.model_dump(), "unclear_reason": r.unclear_reason}
+             "page_should": r.page_should.model_dump(), "unclear_reason": r.unclear_reason,
+             **({"seen_on_live_page": r.live} if r.live else {})}
             for r in brief.requirements
         ],
         "candidate_urls": brief.candidate_urls,

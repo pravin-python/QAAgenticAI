@@ -369,6 +369,7 @@ def test_settings_defaults_when_missing(tmp_path):
     s = load_exec_settings("car", tmp_path / "none.yaml")
     assert (s.base_url, s.allowed_hosts, s.destructive_actions, s.allow_writes, s.auth) == (None, [], "deny", False, None)
     assert s.deny_click_text == list(ed.DEFAULT_DENY_CLICK_TEXT) and s.timeouts == ed.DEFAULT_TIMEOUTS_MS
+    assert (s.site_description, s.scope_rules, s.known_issues) == (None, [], [])
     p = write(tmp_path, "projects:\n  car:\n    theme: A/b\n", "t.yaml")
     assert load_exec_settings("car", p) == s and load_exec_settings("other", p) == s
     assert "pay now" in ed.DEFAULT_DENY_CLICK_TEXT and "pay" in ed.DEFAULT_DENY_CLICK_TEXT
@@ -388,6 +389,9 @@ projects:
       allow_writes: true
       auth: customer
       timeouts: {action_ms: 2000, login_ms: 20000}
+      site_description: "A dealer storefront. Guests see no prices."
+      scope_rules: ["Desktop only.", "Do not log in."]
+      known_issues: ["No Product JSON-LD structured data."]
 """, "t.yaml")
     s = load_exec_settings("car", p)
     assert s.base_url == "https://staging.example.test"
@@ -395,6 +399,9 @@ projects:
     assert s.destructive_actions == "allow" and s.allow_writes is True and s.auth == "customer"
     assert s.deny_click_text == list(ed.DEFAULT_DENY_CLICK_TEXT) + ["Reset Password"]  # added; "delete" was already there
     assert s.timeouts == {"action_ms": 2000, "expect_ms": 5000, "test_ms": 60000, "login_ms": 20000}
+    assert s.site_description == "A dealer storefront. Guests see no prices."
+    assert s.scope_rules == ["Desktop only.", "Do not log in."]
+    assert s.known_issues == ["No Product JSON-LD structured data."]
 
 
 @pytest.mark.parametrize("block,needle", [
@@ -407,6 +414,10 @@ projects:
     ("timeouts: {speed: 1}", "unknown key 'speed'"),
     ("allowed_hosts: {a: b}", "list of text"),
     ("auth: 5", "name of an auth profile"),
+    ("site_description: ''", "non-empty text"),
+    ("site_description: [a, b]", "non-empty text"),
+    ("scope_rules: {a: b}", "list of text"),
+    ("known_issues: {a: b}", "list of text"),
 ])
 def test_settings_errors(tmp_path, block, needle):
     p = write(tmp_path, f"projects:\n  car:\n    execute:\n      {block}\n", "t.yaml")

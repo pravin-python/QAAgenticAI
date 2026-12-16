@@ -845,6 +845,81 @@ def test_the_case_prompt_tells_the_agent_to_find_elements_by_role_and_visible_na
 
 
 # ----------------------------------------------------------------------------------------------------------------------
+# the preamble: site context and rules stated once, in front of every case, not repeated inside each one
+# ----------------------------------------------------------------------------------------------------------------------
+def test_global_preamble_is_empty_with_no_site_context_configured():
+    settings = SimpleNamespace(site_description=None, scope_rules=[], known_issues=[])
+    assert mx.global_preamble(settings) == ""
+
+
+def test_task_preamble_is_the_text_before_the_first_numbered_section():
+    task = ("Kinsey's homepage checklist.\n\nScope rules:\n- Desktop only.\n\n"
+           "1. Homepage Rendering and Layout\nPage loads without errors.\n\n2. Header\nSearch works.")
+    assert mx.task_preamble(task) == "Kinsey's homepage checklist.\n\nScope rules:\n- Desktop only."
+
+
+def test_task_preamble_is_empty_with_no_numbered_section_or_no_task():
+    assert mx.task_preamble("just check the homepage loads") == ""
+    assert mx.task_preamble(None) == ""
+    assert mx.task_preamble("") == ""
+    assert mx.task_preamble("1. Homepage Rendering\nPage loads.") == ""  # nothing before the first section
+
+
+def test_task_preamble_is_cut_past_its_character_limit():
+    long_intro = "x" * (mx.TASK_PREAMBLE_CHARS + 500)
+    task = long_intro + "\n\n1. Section One\ndetail"
+    out = mx.task_preamble(task)
+    assert out.startswith("x" * 100) and "cut here" in out and len(out) < len(long_intro)
+
+
+def test_global_preamble_puts_the_task_intro_first_then_the_configured_sections():
+    task = "About this site: a dealer storefront.\n\n1. Homepage\ndetail"
+    settings = SimpleNamespace(site_description="A dealer storefront (configured).", scope_rules=["Desktop only."],
+                               known_issues=["No JSON-LD."])
+    text = mx.global_preamble(settings, task=task)
+    assert text.index("About this site and its rules (from the task)") < text.index("## About this site\n")
+    assert text.index("## About this site\n") < text.index("## Scope rules")
+    assert "a dealer storefront." in text and "A dealer storefront (configured)." in text
+
+
+def test_global_preamble_uses_only_the_task_intro_when_settings_give_nothing():
+    task = "Scope: desktop only.\n\n1. Homepage\ndetail"
+    settings = SimpleNamespace(site_description=None, scope_rules=[], known_issues=[])
+    text = mx.global_preamble(settings, task=task)
+    assert "Scope: desktop only." in text and "## Severity, when you note a defect" in text
+    assert "## About this site\n" not in text and "## Scope rules for every case" not in text
+
+
+def test_global_preamble_renders_the_configured_sections_and_the_fixed_severity_rubric():
+    settings = SimpleNamespace(site_description="A dealer storefront. Guests see no prices.",
+                               scope_rules=["Desktop only.", "Do not log in."],
+                               known_issues=["No Product JSON-LD structured data."])
+    text = mx.global_preamble(settings)
+    assert "## About this site" in text and "A dealer storefront. Guests see no prices." in text
+    assert "## Scope rules for every case" in text and "- Desktop only." in text and "- Do not log in." in text
+    assert ('## Known issues (report these as "known issue", not as a new finding, unless they got worse)' in text
+           and "- No Product JSON-LD structured data." in text)
+    assert "## Severity, when you note a defect" in text and "critical: blocks a core action" in text
+
+
+def test_global_preamble_omits_a_section_whose_setting_is_not_given():
+    settings = SimpleNamespace(site_description=None, scope_rules=["Desktop only."], known_issues=[])
+    text = mx.global_preamble(settings)
+    assert "## About this site" not in text and "## Known issues" not in text
+    assert "## Scope rules for every case" in text and "## Severity, when you note a defect" in text
+
+
+def test_the_case_prompt_puts_the_preamble_in_front_once():
+    case = mk_case(steps=[Step(action="goto", url="/")])
+    text, _ = mx.case_prompt(case, base_url="https://shop.test", data={}, unique="u", run_id="r", targets={}, writes_allowed=False,
+                             preamble="## About this site\nA dealer storefront.")
+    assert text.startswith("## About this site\nA dealer storefront.\n\n# Case")
+    assert text.count("## About this site") == 1
+    no_preamble, _ = mx.case_prompt(case, base_url="https://shop.test", data={}, unique="u", run_id="r", targets={}, writes_allowed=False)
+    assert no_preamble.startswith("# Case")
+
+
+# ----------------------------------------------------------------------------------------------------------------------
 # visible / hidden: code reads the element's real state (the snapshot lists an off-screen panel like an open one)
 # ----------------------------------------------------------------------------------------------------------------------
 def _state_result(shown, why):

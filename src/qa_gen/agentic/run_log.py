@@ -194,15 +194,17 @@ class TokenTally:
 
 _STAGE_LABELS: Dict[str, str] = {
     "context": "Context",
-    "explore": "Explorer",
+    "explore": "UI map",
+    "probe": "Live probe",
     "design": "Designer + Judge",
     "execute": "Executor",
 }
 
 _STAGE_DESC: Dict[str, str] = {
-    "context": "reading code for the task",
-    "explore": "mapping the UI without opening a browser",
-    "design": "designing test cases and judging them",
+    "context": "what the page must do, with code citations",
+    "explore": "the elements the cases need, from the templates (no browser)",
+    "probe": "one read-only visit of the live pages, to check the UI map against the site",
+    "design": "designing test cases, then checking them (and the AI review when on)",
     "execute": "running approved cases in a browser",
 }
 

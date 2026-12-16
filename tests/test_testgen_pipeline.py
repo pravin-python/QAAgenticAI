@@ -65,6 +65,40 @@ def test_pipeline_runs_the_stages_in_order_in_one_run_folder(tmp_path, monkeypat
     assert res["run_dir"] == str(tmp_path)
 
 
+def test_stage_numbering_in_the_log_counts_every_stage_that_actually_runs(tmp_path, monkeypatch):
+    """The log's "Stage N/M" lines must match the UI's progress strip, which shows 5 steps for a catalogue run (browse,
+    context, explore, probe, design): run 20261216-105602 showed "Stage 1/4" in the log while the UI listed 5 stages,
+    because the probe ran silently, with no "Stage N/M" line and not counted in the total."""
+    import src.qa_gen.agentic.context_stage as cs
+    import src.qa_gen.agentic.design_stage as ds
+    import src.qa_gen.agentic.explore_stage as es
+    import src.qa_gen.agentic.live_probe as lp
+    import src.qa_gen.agentic.run_log as rl
+
+    seen = []
+    orig = rl.stage_logger
+
+    def spy(name, num, total, **kw):
+        seen.append((name, num, total))
+        return orig(name, num, total, **kw)
+
+    monkeypatch.setattr(rl, "stage_logger", spy)
+    monkeypatch.setattr(lp, "run_probe", lambda d, url, hosts: {"ok": True})
+    monkeypatch.setattr(cs, "run_task_context", lambda *a, **k: {"run_dir": str(tmp_path),
+                                                                  "path": str(tmp_path / "requirements.json")})
+    monkeypatch.setattr(es, "run_explore", lambda d, p, m: {"run_dir": str(d)})
+    monkeypatch.setattr(ds, "run_design", lambda d, td, p, m, jp, jm, use_judge: {"run_dir": str(d)})
+
+    # probe on, no execute: 4 stages total (context, explore, probe, design) - matches the UI's catalogue strip
+    pl.run_task_pipeline("car", "mycarspares.co.uk", "Check search", "Shows results", use_judge=False)
+    assert seen == [("context", 1, 4), ("explore", 2, 4), ("probe", 3, 4), ("design", 4, 4)]
+
+    # probe off: 3 stages, design keeps the last slot (no gap left where probe would have been)
+    seen.clear()
+    pl.run_task_pipeline("car", "mycarspares.co.uk", "Check search", "Shows results", use_judge=False, probe=False)
+    assert seen == [("context", 1, 3), ("explore", 2, 3), ("design", 3, 3)]
+
+
 def test_cli_asks_for_url_task_and_expected_behaviour(monkeypatch):
     import src.cli_qa as cli
     from src.cli import app
@@ -135,3 +169,25 @@ def test_cli_reports_a_stopped_pipeline_and_refuses_an_empty_kb(monkeypatch):
     monkeypatch.setattr(cli, "tool_list_projects", lambda: {"projects": []})
     res = CliRunner().invoke(app, ["testgen", "--url", "https://shop.example"], input="car\ncar\n")
     assert res.exit_code == 2 and "No ingested projects" in res.output
+
+
+def test_after_context_changes_the_brief_before_the_next_stage_and_it_is_saved(tmp_path, monkeypatch):
+    import json
+
+    import src.qa_gen.agentic.context_stage as cs
+    import src.qa_gen.agentic.design_stage as ds
+    import src.qa_gen.agentic.explore_stage as es
+    from src.qa_gen.agentic.models import ContextBrief, Requirement
+
+    brief = ContextBrief(run_id="r", project="car", mode="task", task="t", kb={}, stage={}, requirements=[])
+    monkeypatch.setattr(cs, "run_task_context", lambda *a: {"run_dir": str(tmp_path), "brief": brief})
+    seen = []
+    monkeypatch.setattr(es, "run_explore", lambda d, p, m: seen.append(json.loads((d / "requirements.json").read_text())) or {"run_dir": str(d)})
+    monkeypatch.setattr(ds, "run_design", lambda *a, **k: {"run_dir": str(tmp_path)})
+
+    def hook(d, b):
+        b.requirements.append(Requirement(id="[OBS-1]", text="seen", live={"by": "browse"}))
+
+    res = pl.run_task_pipeline("car", "https://shop.example", "Check", probe=False, after_context=hook)
+    assert "stopped_after" not in res  # the hook's requirement keeps the chain going
+    assert [r["id"] for r in seen[0]["requirements"]] == ["[OBS-1]"] and seen[0]["requirements"][0]["live"] == {"by": "browse"}

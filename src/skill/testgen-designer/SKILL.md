@@ -229,7 +229,12 @@ A case for a list narrowed by a value checks the narrowing itself, not just the 
    loaded: do not write a case that needs it without a step that makes it appear.
 8. **Coverage.** Every requirement and every `must` obligation gets a case or a `not_covered` reason. A requirement with
    `status: unclear` gets a case with `needs_clarification` (the question for a person). `not_covered` is only for what
-   cannot be tested on the site (an email, a cron job, an admin-only screen); the judge checks each reason.
+   cannot be tested on the site (an email, a cron job, an admin-only screen); the judge checks each reason. A requirement
+   whose `id` is bracketed like `[TC001]` or `[MAG-HOME-001]` and whose `text` already ends in a plain "Pass: ..." clause is
+   a catalogue row: its `status` is `cited` even with `code: []`, because the row's own words are the whole pass condition
+   (a generic web check such as "the favicon loads" is not made less ambiguous by any amount of code). Write an ordinary
+   case straight from that wording (`source: "task"`); never `needs_clarification` for one of these just because `code` is
+   empty.
 
 ## Revisions
 

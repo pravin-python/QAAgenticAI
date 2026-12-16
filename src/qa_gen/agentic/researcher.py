@@ -23,7 +23,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from pydantic import ValidationError
 
-from src.qa_gen.agentic.models import ResearcherOutput
+from src.qa_gen.agentic.models import Requirement, ResearcherOutput
 from src.retrieval.evidence import code_citation, normalize_path
 
 AGENT_NAME = "testgen_researcher"
@@ -373,9 +373,71 @@ def _escape_inner_quotes(t: str) -> str:
     return "".join(out)
 
 
+_STATUSES = ("cited", "unclear")
+
+
+def _normalise_statuses(data: Any) -> Any:
+    """A requirement whose status is not `cited`/`unclear` must not throw away the whole answer (a 60-requirement reply was
+    lost to three `"status": "not_ui_testable"`). Such a requirement moves to `not_ui_testable` (once per item); any other
+    unknown status becomes `unclear` with the status as the reason."""
+    if not isinstance(data, dict) or not isinstance(data.get("requirements"), list):
+        return data
+    nut = data.get("not_ui_testable") if isinstance(data.get("not_ui_testable"), list) else []
+    listed = {str(n.get("item", "")).strip("[] ").upper() for n in nut if isinstance(n, dict)}
+    kept = []
+    for r in data["requirements"]:
+        status = str(r.get("status", "cited")).strip().lower() if isinstance(r, dict) else "cited"
+        if not isinstance(r, dict) or status in _STATUSES:
+            kept.append(r)
+            continue
+        if "not" in status and "ui" in status:
+            key = str(r.get("id", "")).strip("[] ").upper()
+            if key not in listed:
+                listed.add(key)
+                nut.append({"item": r.get("id", ""), "reason": r.get("unclear_reason") or r.get("reason")
+                            or "marked not UI-testable", "code": r.get("code") or []})
+            continue
+        kept.append({**r, "status": "unclear", "unclear_reason": r.get("unclear_reason") or f"status given: {status}"})
+    return {**data, "requirements": kept, "not_ui_testable": nut}
+
+
+def _salvage_requirement(r: Any, error: str) -> Dict[str, Any]:
+    """One requirement with a field pydantic will never accept (a status, source, or anything the model invents next time)
+    must not cost the whole 50+ item answer, as `not_ui_testable` status did on run 20261216-105602. Keep the parts that are
+    always safe (id/text/quote/code/pages) and force the rest to the safest value, so the item survives as `unclear` instead
+    of taking every other requirement down with it."""
+    if not isinstance(r, dict):
+        return {"id": "[unparsed]", "text": str(r)[:200], "status": "unclear", "unclear_reason": f"not an object: {error}"}
+    safe = {k: r[k] for k in ("id", "text", "task_quote", "code", "pages") if k in r}
+    safe.setdefault("id", r.get("id") or "[unparsed]")
+    safe.setdefault("text", r.get("text") or "")
+    safe["status"] = "unclear"
+    safe["unclear_reason"] = r.get("unclear_reason") or f"a field in this item was rejected: {error}"
+    return safe
+
+
+def _validate_requirements_one_by_one(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate each requirement on its own, so one item with an unexpected field value degrades to `unclear` instead of
+    making `ResearcherOutput.model_validate` reject the entire reply. Runs only after the whole-document validation already
+    failed once (the common case, every item valid, stays on the fast path with no per-item work)."""
+    fixed = []
+    for r in data.get("requirements") or []:
+        try:
+            Requirement.model_validate(r)
+        except ValidationError as exc:
+            r = _salvage_requirement(r, str(exc).splitlines()[0] if str(exc) else type(exc).__name__)
+        fixed.append(r)
+    return {**data, "requirements": fixed}
+
+
 def parse_output(text: str) -> ResearcherOutput:
-    data = extract_json(text)
-    return ResearcherOutput.model_validate(data)
+    data = _normalise_statuses(extract_json(text))
+    try:
+        return ResearcherOutput.model_validate(data)
+    except ValidationError:
+        # Known shapes (e.g. a bad status) are already fixed above; this catches anything else pydantic rejects -
+        # a bad `source`, a malformed `pages` entry, a future field the model invents - one requirement at a time.
+        return ResearcherOutput.model_validate(_validate_requirements_one_by_one(data))
 
 
 # ----------------------------------------------------------------------------------------------------------------------

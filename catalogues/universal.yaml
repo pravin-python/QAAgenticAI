@@ -1,0 +1,130 @@
+# Default QA checklist for any website (universal baseline). One row per check.
+#   areas        catalogues/areas.yaml ids the row applies to; `any` = every page
+#   mode         read_only | state_mutating (creates or changes data) | sandbox_only (never on production)
+#   conditional  true: only applies when the page has the feature
+#   needs        state the run must have before the check: login, cart_items, orders, test_data ...
+#   checks_with  what checking it takes that the Playwright MCP executor cannot do (viewport, browsers, metrics, headers,
+#                cookies, crawl, styles, measure): such rows are listed but not generated
+#   priority     high | medium | low (order of the default selection)
+name: universal
+title: Default QA checklist for any website
+version: "1.0"
+items:
+  # A. Website accessibility and availability
+  - {id: TC001, section: A, areas: [any], name: Open the page URL, priority: high, pass: The page loads successfully}
+  - {id: TC002, section: A, areas: [any], name: Verify the HTTP response, priority: medium, pass: The page answers with a valid HTTP status (2xx)}
+  - {id: TC003, section: A, areas: [any], name: Check the SSL certificate, priority: low, pass: HTTPS works without certificate errors}
+  - {id: TC004, section: A, areas: [any], name: Check broken links, priority: low, checks_with: [crawl], pass: No unexpected broken links}
+  - {id: TC005, section: A, areas: [any], name: Check the browser console, priority: high, pass: No critical JavaScript errors in the console}
+  - {id: TC006, section: A, areas: [any], name: Check page loading time, priority: low, checks_with: [metrics], pass: The page loads within an acceptable time}
+  - {id: TC007, section: A, areas: [any], name: Refresh the page, priority: medium, pass: The page reloads without errors}
+  - {id: TC008, section: A, areas: [any], name: Navigate with browser back / forward, priority: medium, pass: Back and forward navigation works correctly}
+  - {id: TC009, section: A, areas: [any], name: Check the favicon, priority: low, pass: The favicon loads correctly}
+  - {id: TC010, section: A, areas: [any], name: Check redirects, priority: low, pass: No unexpected redirect loops}
+  # B. UI and visual testing
+  - {id: TC011, section: B, areas: [any], name: Verify the website logo, priority: high, pass: The logo is visible}
+  - {id: TC012, section: B, areas: [any], name: Check the header, priority: high, pass: The header displays correctly}
+  - {id: TC013, section: B, areas: [any], name: Check the footer, priority: medium, pass: The footer displays correctly}
+  - {id: TC014, section: B, areas: [any], name: Verify the navigation menu, priority: medium, pass: All menu items are visible}
+  - {id: TC015, section: B, areas: [any], name: Check buttons, priority: low, checks_with: [measure], pass: Buttons are properly aligned}
+  - {id: TC016, section: B, areas: [any], name: Check images, priority: medium, pass: Images load correctly}
+  - {id: TC017, section: B, areas: [any], name: Check text overflow, priority: low, checks_with: [measure], pass: No unexpected text overflow}
+  - {id: TC018, section: B, areas: [any], name: Check overlapping elements, priority: low, checks_with: [measure], pass: No overlapping UI elements}
+  - {id: TC019, section: B, areas: [any], name: Check fonts, priority: low, checks_with: [styles], pass: Fonts render correctly}
+  - {id: TC020, section: B, areas: [any], name: Check spacing and alignment, priority: low, checks_with: [styles], pass: Consistent layout}
+  # C. Responsive testing (desktop 1440x900, laptop 1366x768, tablet 768x1024, mobile 390x844)
+  - {id: TC021, section: C, areas: [any], name: Desktop view, priority: medium, checks_with: [viewport], pass: Layout displays correctly at 1440x900}
+  - {id: TC022, section: C, areas: [any], name: Laptop view, priority: low, checks_with: [viewport], pass: Layout adapts correctly at 1366x768}
+  - {id: TC023, section: C, areas: [any], name: Tablet view, priority: low, checks_with: [viewport], pass: Responsive layout works at 768x1024}
+  - {id: TC024, section: C, areas: [any], name: Mobile view, priority: medium, checks_with: [viewport], pass: Mobile layout works at 390x844}
+  - {id: TC025, section: C, areas: [any], name: Mobile navigation, priority: medium, checks_with: [viewport], pass: The hamburger menu works}
+  - {id: TC026, section: C, areas: [any], name: Horizontal scrolling, priority: low, checks_with: [viewport], pass: No unintended horizontal scrolling}
+  - {id: TC027, section: C, areas: [any], name: Responsive images, priority: low, checks_with: [viewport], pass: Images resize correctly}
+  - {id: TC028, section: C, areas: [any], name: Responsive forms, priority: low, checks_with: [viewport], pass: Forms remain usable}
+  # D. Navigation and functionality
+  - {id: TC029, section: D, areas: [any], name: Click navigation links, priority: high, pass: The correct page opens}
+  - {id: TC030, section: D, areas: [any], name: Click CTA buttons, priority: high, pass: The correct action occurs}
+  - {id: TC031, section: D, areas: [any], name: Click internal links, priority: medium, pass: The correct destination opens}
+  - {id: TC032, section: D, areas: [homepage, cms], name: Click external links, priority: low, pass: The external website opens}
+  - {id: TC033, section: D, areas: [homepage, navigation], name: Check dropdown menus, conditional: true, priority: medium, pass: The dropdown opens and closes}
+  - {id: TC034, section: D, areas: [any], name: Check accordions, conditional: true, priority: low, pass: Expand / collapse works}
+  - {id: TC035, section: D, areas: [product, cms], name: Check tabs, conditional: true, priority: medium, pass: The correct content appears}
+  - {id: TC036, section: D, areas: [any], name: Check modals / popups, conditional: true, priority: medium, pass: The modal opens and closes correctly}
+  - {id: TC037, section: D, areas: [homepage], name: Check social links, conditional: true, priority: low, pass: The correct social page opens}
+  - {id: TC038, section: D, areas: [category, product], name: Check breadcrumbs, priority: medium, pass: The navigation hierarchy works}
+  # E. Form validation
+  - {id: TC039, section: E, areas: [account, contact, checkout, newsletter], name: Submit an empty form, priority: high, pass: Required field validation appears}
+  - {id: TC040, section: E, areas: [account, contact, checkout, newsletter], name: Enter valid data, priority: medium, pass: The form accepts valid input}
+  - {id: TC041, section: E, areas: [account, contact, checkout, newsletter], name: Enter an invalid email, priority: high, pass: Email validation appears}
+  - {id: TC042, section: E, areas: [contact, checkout], name: Enter an invalid phone, conditional: true, priority: medium, pass: Phone validation appears}
+  - {id: TC043, section: E, areas: [account, contact, checkout], name: Enter special characters, priority: low, pass: The input is handled correctly}
+  - {id: TC044, section: E, areas: [account, contact, checkout], name: Enter extremely long text, priority: low, pass: Length validation works}
+  - {id: TC045, section: E, areas: [account, contact, newsletter], name: Submit duplicate data, mode: state_mutating, priority: low, pass: Duplicate handling works}
+  - {id: TC046, section: E, areas: [account, contact, checkout], name: Check required fields, priority: high, pass: Required indicators appear}
+  - {id: TC047, section: E, areas: [account, contact, checkout, newsletter], name: Check error messages, priority: medium, pass: Clear error messages appear}
+  - {id: TC048, section: E, areas: [account, contact, checkout, newsletter], name: Submit a valid form, mode: state_mutating, priority: medium, pass: Successful submission}
+  - {id: TC049, section: E, areas: [account, contact, checkout], name: Double-click submit, mode: state_mutating, priority: low, pass: No unintended duplicate submission}
+  - {id: TC050, section: E, areas: [account, contact, checkout], name: Refresh after submission, mode: state_mutating, priority: low, pass: No unintended resubmission}
+  # F. Authentication
+  - {id: TC051, section: F, areas: [account], name: Register with valid details, mode: state_mutating, priority: medium, pass: The account is created}
+  - {id: TC052, section: F, areas: [account], name: Register with an existing email, mode: state_mutating, needs: [test_data], priority: medium, pass: Proper validation}
+  - {id: TC053, section: F, areas: [account], name: Login with valid credentials, needs: [login], priority: high, pass: Login successful}
+  - {id: TC054, section: F, areas: [account], name: Login with invalid credentials, priority: high, pass: A proper error appears}
+  - {id: TC055, section: F, areas: [account], name: Login with empty fields, priority: high, pass: Validation is displayed}
+  - {id: TC056, section: F, areas: [account], name: Forgot password, mode: state_mutating, priority: medium, pass: The reset flow works}
+  - {id: TC057, section: F, areas: [account], name: Logout, needs: [login], priority: medium, pass: The user is logged out}
+  - {id: TC058, section: F, areas: [account, wishlist], name: Access a protected page without login, priority: high, pass: Access is restricted (redirect to login)}
+  - {id: TC059, section: F, areas: [account], name: Session expiration, needs: [login], checks_with: [time], priority: low, pass: The user session is handled correctly}
+  - {id: TC060, section: F, areas: [account], name: Remember me, conditional: true, needs: [login], priority: low, pass: The preference works as expected}
+  # G. Search
+  - {id: TC061, section: G, areas: [search], name: Search a valid keyword, priority: high, pass: Relevant results appear}
+  - {id: TC062, section: G, areas: [search], name: Search an invalid keyword, priority: high, pass: A no-results message appears}
+  - {id: TC063, section: G, areas: [search], name: Search an empty value, priority: medium, pass: Proper validation}
+  - {id: TC064, section: G, areas: [search], name: Search special characters, priority: medium, pass: The application handles the input}
+  - {id: TC065, section: G, areas: [search], name: Search a partial keyword, priority: medium, pass: Relevant matching results}
+  - {id: TC066, section: G, areas: [search], name: Search with spaces, priority: low, pass: Results are handled correctly}
+  - {id: TC067, section: G, areas: [search], name: Search filters, conditional: true, priority: medium, pass: Filters work correctly}
+  - {id: TC068, section: G, areas: [search], name: Search sorting, conditional: true, priority: medium, pass: Sorting works correctly}
+  # H. Content
+  - {id: TC069, section: H, areas: [any], name: Check the page title, priority: high, pass: The page has a correct, descriptive title}
+  - {id: TC070, section: H, areas: [any], name: Check the meta description, priority: low, checks_with: [headers], pass: Present and relevant}
+  - {id: TC071, section: H, areas: [any], name: Check headings, priority: medium, pass: Proper heading hierarchy}
+  - {id: TC072, section: H, areas: [any], name: Check spelling, priority: low, checks_with: [manual], pass: No obvious spelling errors}
+  - {id: TC073, section: H, areas: [any], name: Check placeholder text, priority: medium, pass: "No unintended placeholder content (lorem ipsum, unrendered {{...}} directives)"}
+  - {id: TC074, section: H, areas: [homepage], name: Check copyright information, priority: low, pass: Correct copyright information in the footer}
+  - {id: TC075, section: H, areas: [any], name: Check image alt text, priority: medium, pass: Images have meaningful alt text}
+  - {id: TC076, section: H, areas: [any], name: Check content consistency, priority: low, checks_with: [manual], pass: No conflicting information}
+  # I. Performance
+  - {id: TC077, section: I, areas: [any], name: Measure page load time, priority: low, checks_with: [metrics], pass: Within the defined threshold}
+  - {id: TC078, section: I, areas: [any], name: Check image optimization, priority: low, checks_with: [metrics], pass: Images appropriately optimized}
+  - {id: TC079, section: I, areas: [any], name: Check large assets, priority: low, checks_with: [metrics], pass: No unnecessary large assets}
+  - {id: TC080, section: I, areas: [any], name: Check Core Web Vitals, priority: low, checks_with: [metrics], pass: "Acceptable LCP, INP and CLS"}
+  - {id: TC081, section: I, areas: [any], name: Check network requests, priority: medium, pass: No unnecessary failed requests}
+  - {id: TC082, section: I, areas: [any], name: Check caching, priority: low, checks_with: [headers], pass: Appropriate caching headers}
+  - {id: TC083, section: I, areas: [any], name: Check performance on mobile, priority: low, checks_with: [metrics, viewport], pass: Acceptable mobile performance}
+  # J. Security (safe, non-destructive)
+  - {id: TC084, section: J, areas: [any], name: Verify HTTPS, priority: medium, pass: The connection is secure (https)}
+  - {id: TC085, section: J, areas: [any], name: Check mixed content, priority: low, pass: No insecure (http) content on the https page}
+  - {id: TC086, section: J, areas: [any], name: Check security headers, priority: low, checks_with: [headers], pass: Appropriate headers present}
+  - {id: TC087, section: J, areas: [any], name: Check exposed sensitive information, priority: low, checks_with: [manual], pass: No unintended exposure}
+  - {id: TC088, section: J, areas: [any], name: Check cookie security flags, priority: low, checks_with: [cookies], pass: "Appropriate Secure, HttpOnly and SameSite settings"}
+  - {id: TC089, section: J, areas: [account, wishlist, checkout], name: Check authentication protection, priority: medium, pass: Protected resources require authorization}
+  - {id: TC090, section: J, areas: [any], name: Check sensitive data in URLs, priority: low, pass: No unintended sensitive data in URLs}
+  - {id: TC091, section: J, areas: [any], name: Check error pages, priority: medium, pass: An unknown URL shows a not-found page without internal stack traces}
+  # K. Accessibility (WCAG 2.2 AA)
+  - {id: TC092, section: K, areas: [any], name: Keyboard navigation, priority: medium, pass: All interactive elements are reachable with the keyboard}
+  - {id: TC093, section: K, areas: [any], name: Tab order, priority: low, pass: Logical focus order}
+  - {id: TC094, section: K, areas: [any], name: Visible focus indicator, priority: low, checks_with: [styles], pass: Focus is clearly visible}
+  - {id: TC095, section: K, areas: [any], name: Image alt attributes, priority: medium, pass: Appropriate text alternatives}
+  - {id: TC096, section: K, areas: [any], name: Color contrast, priority: low, checks_with: [styles], pass: Meets the contrast requirements}
+  - {id: TC097, section: K, areas: [any], name: Form labels, priority: high, pass: Inputs have accessible labels}
+  - {id: TC098, section: K, areas: [any], name: Button accessibility, priority: high, pass: Buttons have accessible names}
+  - {id: TC099, section: K, areas: [any], name: Heading structure, priority: medium, pass: Logical heading hierarchy}
+  - {id: TC100, section: K, areas: [any], name: Screen reader compatibility, priority: low, checks_with: [manual], pass: Important content is accessible}
+  # L. Cross-browser
+  - {id: TC101, section: L, areas: [any], name: Chrome, priority: low, checks_with: [browsers], pass: Works correctly}
+  - {id: TC102, section: L, areas: [any], name: Firefox, priority: low, checks_with: [browsers], pass: Works correctly}
+  - {id: TC103, section: L, areas: [any], name: Safari, priority: low, checks_with: [browsers], pass: Works correctly}
+  - {id: TC104, section: L, areas: [any], name: Edge, priority: low, checks_with: [browsers], pass: Works correctly}
+  - {id: TC105, section: L, areas: [any], name: Mobile Chrome, priority: low, checks_with: [browsers, viewport], pass: Works correctly}
+  - {id: TC106, section: L, areas: [any], name: Mobile Safari, priority: low, checks_with: [browsers, viewport], pass: Works correctly}

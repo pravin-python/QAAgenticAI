@@ -508,6 +508,21 @@ _HANDLER = re.compile(r"addEventListener|\.on\(|\.click\(|toggleClass|addClass|r
                       r"data-toggle|onclick|\$\(|jQuery|define\(\s*\[|\bclick\s*:", re.I)
 
 
+# A catalogue row's line (`catalogue.Item.line`) always has this shape: "[TC001] Open the page URL. Pass: The page loads
+# successfully." The bracketed id and the "Pass:" clause are the task's own words, not a code-backed claim about this
+# particular app - a generic web truth (the page answers 200, the favicon loads, the title tag isn't empty...) that no
+# amount of reading the code would make less ambiguous. Downgrading it to `unclear` for want of a code citation, as every
+# other requirement is, only turned it into a pointless "needs_clarification" case (run 20261216-112335: 19 of 43 cases,
+# nearly half, asked things like "How should favicon loading be verified?" when the task line already answers that).
+_CATALOGUE_ROW_WITH_PASS = re.compile(r"^\s*\[(?:TC\d{3}|MAG-[A-Z]+-\d{3})\].*\bPass:\s*\S", re.I | re.S)
+
+
+def catalogue_row_self_specified(req: Requirement) -> bool:
+    """True when the task's own words for this requirement already give an unambiguous pass condition (a universal or
+    Magento catalogue row), so a missing code citation should not push it to `unclear`."""
+    return req.source == "task" and bool(_CATALOGUE_ROW_WITH_PASS.search(req.task_quote or req.text or ""))
+
+
 def behaviour_handler_missing(req: Requirement, cited: str, files: List[str]) -> bool:
     """A requirement that says a click opens, closes or toggles something, whose cited code is only markup and styles. The
     markup says WHAT is clicked and the styles what it looks like; the script that reacts is what the requirement is about.
@@ -551,7 +566,7 @@ def validate_brief(brief: ContextBrief, repo: RepoAtCommit, ledger: Optional[Evi
                 kept.append(c)
                 texts.append(text)
         req.code = kept
-        if not kept and req.status == "cited":
+        if not kept and req.status == "cited" and not catalogue_row_self_specified(req):
             req.status = "unclear"
             req.unclear_reason = req.unclear_reason or "no verified code citation"
         if kept and all(is_test_code(c) for c in kept):
@@ -593,7 +608,9 @@ def validate_brief(brief: ContextBrief, repo: RepoAtCommit, ledger: Optional[Evi
     post_only_urls = {u["url"] for u in url_checks if u.get("post_only")}
     post_pages = [{"requirement": r.id, "url": p} for r in brief.requirements for p in r.pages if p.strip() in post_only_urls]
 
-    every_cited_or_unclear = all(r.status in {"cited", "unclear"} and (r.code or r.status == "unclear") for r in brief.requirements)
+    every_cited_or_unclear = all(r.status in {"cited", "unclear"}
+                                 and (r.code or r.status == "unclear" or catalogue_row_self_specified(r))
+                                 for r in brief.requirements)
     every_has_page = all(r.pages or r.status == "unclear" for r in brief.requirements)
     brief.done_when = {
         "every_requirement_cited_or_unclear": every_cited_or_unclear,

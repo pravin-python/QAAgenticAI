@@ -426,7 +426,7 @@ def cmd_testgen_probe(
     except ValueError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(2)
-    console.print(Panel(JSON.from_data(res), title="Live probe"))
+    console.print(Panel(JSON.from_data(res), title="Live probe (read-only page visits)"))
 
 
 def _print_ui_map(res: dict) -> None:
@@ -696,7 +696,7 @@ def cmd_testgen(
     stages = {"context": _print_brief, "explore": _print_ui_map,
               "design": lambda r: _print_cases(r, "Designer + Judge stage"),
               "execute": _print_execution,
-              "probe": lambda r: console.print(Panel(JSON.from_data(r), title="Live probe (read-only visit of the live pages)"))}
+              "probe": lambda r: console.print(Panel(JSON.from_data(r), title="Live probe (read-only page visits)"))}
 
     def report(stage: str, res: dict) -> None:
         stages[stage](res)
@@ -720,6 +720,153 @@ def cmd_testgen(
     if execute:
         console.print(f"  Report (people):    {run_dir / 'report.md'}")
         console.print(f"  Execution (agent):  {run_dir / 'execution.json'}")
+
+
+@app.command("testgen-catalogue")
+def cmd_testgen_catalogue(
+    area: str = typer.Option("", "--area", "-a", help="Page / functionality to test: cart, homepage, search ... (see --list)"),
+    url: str = typer.Option("", "--url", help="The site (its base URL) or the page itself"),
+    page: str = typer.Option("", "--page", help="Page path or URL (default: the area's page in catalogues/areas.yaml)"),
+    project: str = typer.Option("", "--project", "-p", help="Project slug (default: the project whose testgen.yaml `sites` lists the URL)"),
+    catalogue: Optional[list[str]] = typer.Option(None, "--catalogue", help="Catalogue name (repeatable; default: magento and universal)"),
+    items: str = typer.Option("", "--items", help="Comma-separated catalogue row ids to use (default: the recommended pick of the area)"),
+    limit: int = typer.Option(12, "--limit", help="Catalogue rows in the default pick (no upper limit)"),
+    allow_host: Optional[list[str]] = typer.Option(None, "--allow-host", help="A host other than localhost the run may visit (repeatable)"),
+    allow_writes: bool = typer.Option(False, "--allow-writes", help="Also pick rows that write data (cart, compare ...): test environments only. The exploration stays read-only."),
+    auth: bool = typer.Option(False, "--with-login", help="Also pick rows that need a logged-in customer (run them with testgen-execute --auth)"),
+    explore_seconds: int = typer.Option(300, "--explore-seconds", help="Time limit of the live exploration (always done, read-only)"),
+    fresh: bool = typer.Option(False, "--fresh", help="Ignore the page's saved cases: no retest, generate for everything picked"),
+    test_data: Optional[Path] = typer.Option(None, "--test-data", help="YAML with `data:` / `secrets:` (only the names are used)"),
+    list_only: bool = typer.Option(False, "--list", help="Only show the areas, or the rows of --area (picked / usable / not possible), and exit"),
+    run_id: str = typer.Option("", "--run-id", help="Run folder name (default: time + catalogue + area)"),
+) -> None:
+    """Catalogue mode: generate test cases for ONE page / functionality from the general QA catalogues (catalogues/*.yaml) AND
+    from what the live page does (always explored first, read-only, through Playwright MCP), with the KB code of that area.
+    No AI judge: code gates check the cases and you decide. When the page was tested before (cases you approved or rejected
+    are saved per page), this is a retest: the approved cases run again automatically, rejected ones never, and new cases
+    are generated only for what changed (live behaviour, code, catalogue rows not decided before). Stops after the cases: approve or reject them with testgen-review (or the UI page "Catalogue"), then run the approved ones with testgen-execute."""
+    from src.qa_gen.agentic import catalogue as cat
+
+    areas = cat.load_areas()
+    cats = list(catalogue or cat.DEFAULT_CATALOGUES)
+    if list_only and not area:
+        for a in areas.values():
+            console.print(f"[bold]{a.id}[/bold]  {a.label}  [dim]{a.path or '(give the page URL)'}[/dim]")
+        return
+    if area not in areas:
+        console.print(f"[red]Give --area, one of: {', '.join(areas)}[/red]")
+        raise typer.Exit(2)
+    try:
+        sel = cat.select_items(area, catalogues=cats, allow_writes=allow_writes, have=cat.run_has(allow_writes=allow_writes, auth=auth),
+                               include=[x for x in items.split(",") if x.strip()] or None, limit=limit)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(2)
+    chosen = {it.id for it in sel["chosen"]}
+    console.print(f"[bold]{areas[area].label}[/bold]: {len(sel['chosen'])} row(s) picked, {len(sel['usable'])} usable, "
+                  f"{len(sel['skipped'])} not possible here")
+    for it in sel["usable"]:
+        console.print(f"  {'[green]✔[/green]' if it.id in chosen else ' '} {it.id:<15} {it.priority:<6} {it.name}")
+    if list_only:
+        for s in sel["skipped"]:
+            console.print(f"  [dim]✖ {s['id']:<15} {s['name']}: {s['reason']}[/dim]")
+        return
+    from src.qa_gen.agentic.pipeline import check_url
+    from src.qa_gen.agentic.themes import project_for_url
+
+    url = url or typer.prompt("Site URL")
+    try:
+        url = check_url(url)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(2)
+    known = [p["project_id"] for p in tool_list_projects().get("projects", [])]
+    project = project or project_for_url(url) or ""
+    if project not in known:
+        console.print(f"[red]Unknown project {project!r}; pass --project ({', '.join(known)}).[/red]")
+        raise typer.Exit(2)
+
+    def report(stage: str, res: dict) -> None:
+        if stage == "previous":
+            console.print(Panel(JSON.from_data({k: res.get(k) for k in ("cases", "counts", "rejected_not_run")}
+                                               | {"sources": [{k: r.get(k) for k in ("run", "cases", "counts", "left_out", "error") if r.get(k)}
+                                                              for r in res.get("sources") or []]}),
+                                title="Previous cases (approved before; rejected ones are not run)"))
+        elif stage == "code_changes":
+            console.print(Panel(JSON.from_data({k: v for k, v in res.items() if k != "changes"}
+                                               | {"changes": [f"{c['id']}: {c['text']}" for c in res.get("changes") or []]}),
+                                title="Code changed since the saved cases (reaching this page)"))
+        elif stage == "live_explore":
+            console.print(Panel(JSON.from_data(res), title="Live explore (Playwright MCP, read-only)"))
+        elif stage == "design":
+            _print_cases(res, "Design (code checks, no AI review)")
+        elif stage == "context":
+            _print_brief(res)
+        elif stage == "explore":
+            _print_ui_map(res)
+        elif stage == "probe":
+            console.print(Panel(JSON.from_data(res), title="Live probe (read-only page visits)"))
+
+    res = _exec_call(cat.run_catalogue, project, url, area, page=page, catalogues=cats,
+                     include=[x for x in items.split(",") if x.strip()] or None, limit=limit, allow_hosts=tuple(allow_host or ()),
+                     allow_writes=allow_writes, auth=auth, explore_seconds=explore_seconds, test_data=test_data,
+                     report=report, run_id=run_id or None, fresh=fresh)
+    run_dir = Path(res["run_dir"])
+    if res.get("nothing_new"):
+        prev = (res.get("catalogue") or {}).get("previous") or {}
+        console.print(f"\n[bold green]Nothing changed on this page[/bold green]: no new case to generate. "
+                      f"{prev.get('cases', 0)} saved case(s) ran again: {prev.get('counts') or {}}. Run folder: [cyan]{run_dir}[/cyan]")
+        return
+    if res.get("stopped_after"):
+        console.print(f"[red]Stopped after {res['stopped_after']}: {res.get('stop_reason')}. Run folder: {run_dir}[/red]")
+        raise typer.Exit(1)
+    links = (res.get("catalogue") or {}).get("links") or {}
+    console.print(f"\n[bold green]Cases generated.[/bold green] Run folder: [cyan]{run_dir}[/cyan]  (cases.md, catalogue.json)")
+    if links.get("not_kept"):
+        console.print(f"[yellow]Not kept as a requirement: {', '.join(links['not_kept'])}[/yellow]")
+    console.print(f"Next: qa_kb.py testgen-review --run {run_dir} --approve C1,C2 --reject C3   then   "
+                  f"qa_kb.py testgen-execute --run {run_dir}{''.join(f' --allow-host {h}' for h in allow_host or ())}")
+
+
+@app.command("testgen-review")
+def cmd_testgen_review(
+    run: Path = typer.Option(..., "--run", help="Run folder holding cases.json"),
+    approve: str = typer.Option("", "--approve", help="Comma-separated case ids to approve ('all': every case that can be approved)"),
+    reject: str = typer.Option("", "--reject", help="Comma-separated case ids to reject"),
+    reset: str = typer.Option("", "--reset", help="Comma-separated case ids: back to the automatic status"),
+    note: str = typer.Option("", "--note", help="Why (kept with the decision)"),
+) -> None:
+    """Your decision on the generated cases: approve or reject each one. Only approved cases are executed (testgen-execute).
+    Without options it lists the cases with their status."""
+    from src.qa_gen.agentic.design_stage import load_cases
+    from src.qa_gen.agentic.user_review import apply_decisions, parse_ids, statuses
+
+    d = _run_dir_arg(run)
+    decisions: dict = {}
+    if approve.strip().lower() == "all":
+        decisions.update({r["id"]: "approve" for r in statuses(load_cases(d)) if r["approvable"]})
+    else:
+        decisions.update({i: "approve" for i in parse_ids(approve)})
+    decisions.update({i: "reject" for i in parse_ids(reject)})
+    decisions.update({i: "reset" for i in parse_ids(reset)})
+    if decisions:
+        out = apply_decisions(d, decisions, note=note)
+        rows = out["statuses"]
+        for cid, why in out["refused"].items():
+            console.print(f"[yellow]{cid} not approved: {why}[/yellow]")
+        if out["unknown"]:
+            console.print(f"[red]Unknown case id(s): {', '.join(out['unknown'])}[/red]")
+        if out.get("suite"):
+            console.print(f"Saved for this page: {out['suite']['approved']} approved case(s) (run again on every retest), "
+                          f"{out['suite']['rejected']} rejected (never run).")
+    else:
+        rows = statuses(load_cases(d))
+    for r in rows:
+        mark = {"approved": "[green]approved[/green]", "rejected_by_user": "[red]rejected by you[/red]"}.get(r["status"], r["status"])
+        who = " (you)" if r["user_decision"] else ""
+        console.print(f"  {r['id']:<5} {mark}{who:<7} [dim]auto: {r['auto_status']}[/dim]  {r['title']}")
+    n = sum(1 for r in rows if r["status"] == "approved")
+    console.print(f"{n} approved case(s) will run with: qa_kb.py testgen-execute --run {d}")
 
 
 @app.command("run-generated-tests")

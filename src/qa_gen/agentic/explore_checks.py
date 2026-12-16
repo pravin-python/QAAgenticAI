@@ -1173,7 +1173,8 @@ def validate_ui_map(m: UiMap, brief: ContextBrief, repo: RepoAtCommit, ledger: O
             cov.setdefault(r, []).append(t.id)
     unmapped = {u.requirement_id for u in m.unmapped}
     for r in brief.requirements:
-        if r.status == "cited" and not cov.get(r.id) and r.id not in unmapped:
+        # a requirement seen on the live page (catalogue mode) may have no template to map: the agent finds it by its live name
+        if r.status == "cited" and not r.live and not cov.get(r.id) and r.id not in unmapped:
             v["requirements_not_mapped"].append(r.id)
     m.coverage = cov
 
