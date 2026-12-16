@@ -87,9 +87,41 @@ def test_plan_bounded_text_for_over_long_code_lines_keeps_the_header():
     u = _unit("c", "File: dump.py (lang: py, lines 1-3)\nDATA = '" + LONG + "'\nprint(DATA)", "code_file", path="dump.py")
     plan = et.plan_embed_text(u)
     assert plan.reason == et.LONG_LINE_BOUNDED
-    assert plan.text.startswith("File: dump.py (lang: py, lines 1-3)")
+    assert plan.text.startswith("File: dump.py (lang: py)\n")  # the header is kept, without its line range
     assert len(plan.text) <= et.BOUNDED_MAX_CHARS
     assert et.embed_key(plan.text) != et.embed_key(u["indexed_text"])
+
+
+def _php_method(lines: str, body: str) -> dict:
+    prefix = f"Code php_method app/Model/Cart.php::Vendor\\Model\\Cart::customCartMethod (module: app, lines {lines})"
+    return _unit("m", f"{prefix}\n{body}", "code_symbol", path="app/Model/Cart.php::Vendor\\Model\\Cart::customCartMethod")
+
+
+def test_line_shift_alone_keeps_the_cache_key_of_a_code_unit():
+    body = "public function customCartMethod()\n{\n    return $this->cart;\n}"
+    before, after = et.plan_embed_text(_php_method("120-123", body)), et.plan_embed_text(_php_method("121-124", body))
+    assert before == after and before.reason is None  # a line added ABOVE the method: same text, same key, no re-embed
+    assert before.text.startswith("Code php_method app/Model/Cart.php::Vendor\\Model\\Cart::customCartMethod (module: app)\n")
+    assert "lines 120" not in before.text
+
+    changed = et.plan_embed_text(_php_method("120-124", body.replace("return", "$cart->delete();\n    return")))
+    assert et.embed_key(changed.text) != et.embed_key(before.text)  # a change to the method's own code is re-embedded
+
+    # file chunks, api contracts and the header-only asset plan lose the range too
+    assert et.plan_embed_text(_unit("f", "File: etc/di.xml (lang: xml, lines 121-240)\n<config/>")).text == "File: etc/di.xml (lang: xml)\n<config/>"
+    api = _unit("a", "Code api_contract api.yaml::GET /cart (lines 10-40)  GET /cart -> 200\nget: {}", "code_symbol", path="api.yaml::GET /cart")
+    assert et.plan_embed_text(api).text == "Code api_contract api.yaml::GET /cart  GET /cart -> 200\nget: {}"
+    asset = _unit("s", "File: pub/static/app.min.js (lang: js, lines 1-120)\nvar a=1;", path="pub/static/app.min.js")
+    assert et.plan_embed_text(asset).text == "File: pub/static/app.min.js (lang: js)\n[generated asset, content omitted]"
+
+
+def test_line_range_is_only_stripped_from_code_headers_and_indexed_text_is_untouched():
+    prose = _unit("p", "Section 3 (lines 4-9)\nThe refund window is 14 days.", "brd_section", path="docs/brd.md")
+    assert et.plan_embed_text(prose).text == prose["indexed_text"]  # not code: embedded as written
+    code = _php_method("5-9", "lines 5-9 of the body stay")
+    et.plan_embed_text(code)
+    assert code["indexed_text"].startswith("Code php_method") and "(module: app, lines 5-9)" in code["indexed_text"]
+    assert "lines 5-9 of the body stay" in et.plan_embed_text(code).text  # only the header line is rewritten
 
 
 def test_plan_header_only_for_generated_assets_and_blob_stripping_keeps_the_prose():
@@ -776,3 +808,76 @@ def test_a_crash_while_embedding_loses_at_most_the_batch_in_flight_for_every_cal
         _m, new, hits = _embed_units_with_cache(repo, conn, pid, units, get_provider_registry(), run=_Run() if resumable else None, batch_size=batch, flush_size=flush)
         assert (new, hits) == (10 - committed, committed)  # only the missing ones are embedded, the finished ones are cache hits
         assert _stored(conn, pid, "cr") == {u["unit_id"] for u in units}
+
+
+# =====================================================================================================================
+# Line ranges out of the embed text: re-keying the stored vectors, then a sync after a one-line change
+# =====================================================================================================================
+class _RecordingRegistry:
+    """Wraps the offline registry and records every text sent to the embedder."""
+
+    def __init__(self, inner) -> None:
+        self.inner, self.texts = inner, []
+
+    def get_embedder(self, *a, **k):
+        emb, texts = self.inner.get_embedder(*a, **k), self.texts
+
+        class _E:
+            model_id, provider_name, model_name, dimensions = emb.model_id, emb.provider_name, emb.model_name, emb.dimensions
+
+            def embed_texts(self, batch, input_type="passage"):
+                texts.extend(batch)
+                return emb.embed_texts(batch, input_type=input_type)
+
+        return _E()
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+def test_rekey_moves_old_keys_and_a_line_shift_no_longer_re_embeds_the_code_below(kb_env, tmp_path: Path):
+    from src.ingestion.pipeline import sync_repository
+    from src.ingestion.rekey_embeddings import rekey_embeddings
+
+    pid = "proj_rekey"
+    repo_dir = tmp_path / "rekey_repo"
+    repo_dir.mkdir()
+    funcs = ["def first(a):\n    return a + 1\n", "def second(b):\n    return b * 2\n", "def third(c):\n    return c - 3\n"]
+    (repo_dir / "app.py").write_text("\n".join(funcs), encoding="utf-8")
+    _init_repo(repo_dir)
+    ingest_repository(pid, str(repo_dir), compile_wiki_with_llm=False, settings=kb_env)
+
+    repo = KnowledgeRepository(kb_env.database_url)
+    with repo.connect() as conn:
+        sid = conn.execute("SELECT active_snapshot_id FROM projects WHERE project_id = %s", (pid,)).fetchone()["active_snapshot_id"]
+        code = [u for u in repo.get_snapshot_units(conn, pid, sid) if u["unit_type"] in et.CODE_UNIT_TYPES]
+        shifted = [u for u in code if et.embed_key(et.legacy_plan_embed_text(u).text) != et.embed_key(et.plan_embed_text(u).text)]
+        assert shifted, "the code units of this repository carry a line range in their header"
+        # put the database in the state it had BEFORE the change: every code vector under the key of its old text
+        for u in code:
+            conn.execute("UPDATE unit_embeddings SET content_sha256 = %s WHERE project_id = %s AND unit_id = %s",
+                         (et.embed_key(et.legacy_plan_embed_text(u).text), pid, u["unit_id"]))
+        conn.commit()
+        before = conn.execute("SELECT unit_id, embedding_arr FROM unit_embeddings WHERE project_id = %s", (pid,)).fetchall()
+
+    dry = rekey_embeddings([pid], dry_run=True, settings=kb_env)[0]
+    assert dry["vectors_on_old_key"] == len(shifted) and dry["vectors_moved"] == 0
+    done = rekey_embeddings([pid], settings=kb_env)[0]
+    assert done["vectors_moved"] == len(shifted)
+    assert rekey_embeddings([pid], settings=kb_env)[0]["vectors_moved"] == 0  # running it again changes nothing
+    with repo.connect() as conn:
+        after = conn.execute("SELECT unit_id, embedding_arr FROM unit_embeddings WHERE project_id = %s", (pid,)).fetchall()
+        for u in code:
+            key = conn.execute("SELECT content_sha256 FROM unit_embeddings WHERE project_id = %s AND unit_id = %s", (pid, u["unit_id"])).fetchone()
+            assert key["content_sha256"] == et.embed_key(et.plan_embed_text(u).text)
+    assert {r["unit_id"]: list(r["embedding_arr"]) for r in before} == {r["unit_id"]: list(r["embedding_arr"]) for r in after}  # vectors untouched
+
+    # one new line inside `first`: `second` and `third` move down a line but their code is the same
+    funcs[0] = "def first(a):\n    a = abs(a)\n    return a + 1\n"
+    (repo_dir / "app.py").write_text("\n".join(funcs), encoding="utf-8")
+    _git(repo_dir, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "one line")
+    recording = _RecordingRegistry(get_provider_registry())
+    sync_repository(pid, compile_wiki_with_llm=False, settings=kb_env, registry=recording)
+    code_texts = [t for t in recording.texts if t.startswith(("Code ", "File: app.py"))]
+    assert any("a = abs(a)" in t for t in code_texts)  # the changed function is re-embedded
+    assert not any("def second" in t or "def third" in t for t in code_texts), code_texts  # the shifted ones are cache hits

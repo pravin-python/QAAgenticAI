@@ -6,7 +6,7 @@
 # Jira:   webhook URL  https://<host>/webhook/jira?project=<kb-project> , header X-Webhook-Token = WEBHOOK_SECRET
 # Linear: webhook URL  https://<host>/webhook/linear?project=<kb-project> , signing secret = WEBHOOK_SECRET
 
-repositories: {}
+# repositories: {}
 
 # repositories:
 #   owner/repo:
@@ -15,3 +15,11 @@ repositories: {}
 #     branch: main
 #     sync: true                                  # push / merged PR on `branch` -> incremental sync (Agent 6)
 #     review: false                               # opened / updated PR -> KB review comment (needs GITHUB_TOKEN)
+
+repositories:
+  hirenpanchaldws/Wpro:
+    project: Wpro
+    repo: https://github.com/hirenpanchaldws/Wpro.git
+    branch: main
+    sync: true
+    review: false

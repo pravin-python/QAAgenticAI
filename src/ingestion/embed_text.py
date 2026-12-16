@@ -10,6 +10,9 @@ Principles (all enforced by tests/test_embed_text_and_coverage.py):
   * The cache key is the hash of the text that is actually embedded (`embed_key`), not of the unit's `content`. Two files
     with identical content but different paths therefore get their own vector (the path header is part of the text).
   * Every reduction is named (`reason`) so the ingest report, the published stats and `reconcile` can show it.
+  * A code unit's line range is left out of the embedded header (`strip_line_range`). Adding a line to a method shifts
+    the line numbers of every method below it; with the range in the embedded text all of them would miss the cache and
+    be re-embedded although their code did not change. The range stays in `indexed_text` and in `line_start`/`line_end`.
 """
 
 import hashlib
@@ -63,13 +66,35 @@ def embed_key(text: str) -> str:
     return hashlib.sha256((text or "").encode("utf-8", errors="replace")).hexdigest()
 
 
-def unit_header(unit: Dict[str, Any]) -> str:
-    """The first line of the unit's indexed text (`File: <path> (lang: ..., lines ...)` for code), or its path."""
+# The line range the code extractors write into a header: `File: a.php (lang: php, lines 1-120)`,
+# `Code php_method X (module: app, lines 120-158)`, `Code api_contract X (lines 10-40)  GET /x`.
+_LINE_RANGE_RE = re.compile(r", lines \d+-\d+(?=\))| \(lines \d+-\d+\)")
+
+
+def strip_line_range(header: str) -> str:
+    """`header` without its line range, so a unit whose code is unchanged keeps its cache key when its lines shift."""
+    return _LINE_RANGE_RE.sub("", header)
+
+
+def _embed_source(unit: Dict[str, Any]) -> str:
+    """The unit's indexed text as the embedder sees it: for a code unit the header line loses its line range."""
     text = unit.get("indexed_text") or ""
+    if unit.get("unit_type") not in CODE_UNIT_TYPES or not text:
+        return text
+    head, sep, body = text.partition("\n")
+    return strip_line_range(head) + sep + body
+
+
+def _header_of(unit: Dict[str, Any], text: str) -> str:
     first = text.split("\n", 1)[0].strip()
     if not first:
         first = f"File: {unit.get('symbol_or_path') or unit.get('unit_id') or 'unknown'}"
     return first[:HEADER_MAX_CHARS]
+
+
+def unit_header(unit: Dict[str, Any]) -> str:
+    """The first line of the unit's embedded text (`File: <path> (lang: ...)` for code), or its path."""
+    return _header_of(unit, _embed_source(unit))
 
 
 def _has_long_line(text: str) -> bool:
@@ -94,10 +119,19 @@ def _bounded_excerpt(text: str) -> str:
 
 def plan_embed_text(unit: Dict[str, Any]) -> EmbedPlan:
     """Decide the text to embed for `unit` (see the module docstring)."""
-    text = unit.get("indexed_text") or ""
+    return _plan(unit, _embed_source(unit))
+
+
+def legacy_plan_embed_text(unit: Dict[str, Any]) -> EmbedPlan:
+    """The plan as it was before line ranges were left out of code headers. Only `rekey_embeddings` uses it, to find the
+    cache key a stored vector was written under."""
+    return _plan(unit, unit.get("indexed_text") or "")
+
+
+def _plan(unit: Dict[str, Any], text: str) -> EmbedPlan:
     path = (unit.get("symbol_or_path") or "").replace("\\", "/")
     if SKIP_EMBED_PATH_RE.search("/" + path.lstrip("/")):
-        return EmbedPlan(unit_header(unit) + "\n[generated asset, content omitted]", ASSET_HEADER_ONLY)
+        return EmbedPlan(_header_of(unit, text) + "\n[generated asset, content omitted]", ASSET_HEADER_ONLY)
     reason: Optional[str] = None
     if BASE64_BLOB_RE.search(text):
         text = BASE64_BLOB_RE.sub(BLOB_PLACEHOLDER, text)
