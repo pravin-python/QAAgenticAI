@@ -134,6 +134,19 @@ def cmd_sync_repo(
     console.print(Panel(JSON.from_data(stats), title=f"Incremental Sync Complete: {project}"))
 
 
+@app.command("rekey-embeddings")
+def cmd_rekey_embeddings(
+    project: Optional[list[str]] = typer.Option(None, "--project", "-p", help="Project slug (repeatable); default: every project"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Only count what would move"),
+    force: bool = typer.Option(False, "--force", help="Run even when a sync of the project looks like it is still running"),
+) -> None:
+    """One-off after the embed-text change: move stored code vectors to their new cache keys (no embedding API calls)."""
+    from src.ingestion.rekey_embeddings import rekey_embeddings
+
+    results = rekey_embeddings(project_ids=project or None, dry_run=dry_run, force=force)
+    console.print(Panel(JSON.from_data(results), title="Re-key embeddings" + (" (dry run)" if dry_run else "")))
+
+
 @app.command("ingest-project")
 def cmd_ingest_project(
     project: str = typer.Option(..., "--project", "-p", help="Project slug"),
