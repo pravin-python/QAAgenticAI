@@ -146,7 +146,8 @@ or a whole-requirement `not_covered` entry has no gap: do not list it.
 ## Not covered
 
 For each entry of `not_covered_by_designer`: accept it only when the behaviour really cannot be checked on the site
-(an email sent, a cron job, an admin-only screen). A case that is merely hard to write is not a reason: reject it. Give
+(an email sent, a cron job, an admin-only screen). A case that is merely hard to write is not a reason: reject it. "No
+drag action" is not a reason either: steps can `drag` one element onto another (a carousel or slider swipe). Give
 one answer per entry, with the entry's `requirement_id` and, when it has one, its `obligation_id` (copy both as given).
 
 ## Output

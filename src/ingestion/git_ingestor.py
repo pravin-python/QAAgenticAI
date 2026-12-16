@@ -240,6 +240,21 @@ def diff_commits(repo_dir: Path, old: str, new: str, paths: Optional[List[str]] 
     return _run_git(args, cwd=repo_dir)
 
 
+def resolve_mirror_dir(stored: Optional[str], raw_dir: Path, project_id: str) -> Path:
+    """The git mirror to read for a project on THIS machine.
+
+    `sources.metadata.mirror_dir` is the absolute path on the machine that ran the ingest. The DB can be
+    shared between machines, so that path may not exist here; then the local `<raw_dir>/<project>/git_mirror`
+    is used instead. The stored path wins only when it exists.
+    """
+    local = raw_dir / project_id / "git_mirror"
+    if stored:
+        stored_path = Path(stored)
+        if stored_path.exists() or not local.exists():
+            return stored_path
+    return local
+
+
 def read_repo_lines(
     repo_dir: Path,
     rel_path: str,

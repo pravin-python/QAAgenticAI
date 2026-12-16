@@ -48,12 +48,14 @@ AGENT_NAME = "testgen_executor"
 STAGE = "executor"
 PLAYWRIGHT_MCP_VERSION = "0.0.87"
 
-# The only Playwright MCP tools the executor gets. Not here, on purpose: browser_evaluate and browser_run_code_unsafe (run
-# arbitrary code), browser_file_upload / browser_drop / browser_drag (move files or data in), browser_tabs (a second page),
+# The only Playwright MCP tools the executor gets. browser_drag is here: it moves one page element onto another (a carousel
+# swipe, a slider), and anything such a drag tries to save is still stopped by the request guard (writes are blocked).
+# Not here, on purpose: browser_evaluate and browser_run_code_unsafe (run arbitrary code), browser_file_upload /
+# browser_drop (move files or data in from outside the page), browser_tabs (a second page),
 # browser_close / browser_resize (the harness owns the session), browser_emulate_media, browser_network_request (bodies).
 ALLOWED_TOOLS = (
     "browser_navigate", "browser_navigate_back", "browser_snapshot", "browser_click", "browser_type", "browser_fill_form",
-    "browser_select_option", "browser_press_key", "browser_hover", "browser_wait_for", "browser_take_screenshot",
+    "browser_select_option", "browser_press_key", "browser_hover", "browser_drag", "browser_wait_for", "browser_take_screenshot",
     "browser_console_messages", "browser_network_requests", "browser_find", "browser_handle_dialog",
 )
 # Hosts the browser never reaches, even when a test-data file lists them: payment gateways and message providers.
@@ -63,7 +65,18 @@ ALWAYS_BLOCKED_HOSTS = (
 )
 LOCAL_TOOLS = ("record_step", "record_check", "record_observation", "finish_case")
 # Tools only the harness calls (the agent never sees them): the page's real state of one element, read by code.
-HARNESS_TOOLS = ("browser_evaluate",)
+HARNESS_TOOLS = ("browser_evaluate", "browser_mouse_move_xy", "browser_mouse_down", "browser_mouse_up")
+# A drag is done by the harness, in small mouse moves, not by Playwright MCP's browser_drag: that moves the mouse once from the
+# start element to the end element, and a carousel (Owl Carousel, Slick, Swiper ...) reads the drag only from several moves. Measured
+# on a live Owl Carousel: one move left it where it was, 10 moves swiped it by 4 logos. The mouse tools (`--caps vision`) are
+# harness-only: the agent never sees them.
+DRAG_STEPS = 12
+DRAG_SETTLE_SECONDS = 0.8  # the carousel slides to its new position after the release
+_DRAG_POINT_JS = ("(el) => { __SCROLL__ const r = el.getBoundingClientRect();"
+                  " return JSON.stringify({x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height,"
+                  " vw: window.innerWidth, vh: window.innerHeight}); }")
+DRAG_START_JS = _DRAG_POINT_JS.replace("__SCROLL__", "el.scrollIntoView({block: 'center', inline: 'nearest'});")
+DRAG_END_JS = _DRAG_POINT_JS.replace("__SCROLL__", "")
 # Tools the harness calls itself after the case (the console, the network, one screenshot) and the model never needs: the run
 # sends no images (`--image-responses omit`), so a screenshot tells it nothing, and the harness collects the other two. Measured on
 # 18 real cases: the model spent about a quarter of its calls on them, and each screenshot waited 10 s for fonts.
@@ -122,7 +135,7 @@ LAYOUT_REF_JS = ("(el) => { " + _MEASURE_JS + " const same = (p) => p ? [...p.ch
                  " return JSON.stringify(measure(sib.length ? sib : [el])); }")
 LAYOUT_KINDS = ("count", "per_row")
 SAMPLE_AFTER = ("browser_navigate", "browser_navigate_back", "browser_click", "browser_press_key", "browser_select_option",
-                "browser_fill_form", "browser_type", "browser_hover")
+                "browser_fill_form", "browser_type", "browser_hover", "browser_drag")
 _NOT_CSS = re.compile(r">>|text=|role=|:has-text|:text\(|internal:|xpath|nth=|:visible|getBy|\.filter\(|\.nth\(|\.first|\.last", re.I)
 _LOC_CHAIN = re.compile(r"page(?:\s*\.\s*locator\(\s*(['\"])((?:(?!\1).)+)\1\s*\))+\s*")
 
@@ -138,7 +151,7 @@ def css_of(locator: Any) -> Optional[str]:
 
 _WORDS = re.compile(r"[a-z]{3,}")
 _STOP = frozenset("the and for with that this from only icon one top right left bottom into when then page".split())
-ACT_TOOLS = ("browser_click", "browser_hover", "browser_type", "browser_select_option")
+ACT_TOOLS = ("browser_click", "browser_hover", "browser_type", "browser_select_option", "browser_drag")
 _NOT_ACTIONABLE = re.compile(r"outside of the viewport|not visible|is not enabled|intercepts pointer|waiting for locator\('aria-ref", re.I)
 REPEAT_FAILS = 2  # the same action on the same target that failed this often in a row is refused
 _REF_TARGET = re.compile(r"^(?:f\d+)?e\d+$")
@@ -344,7 +357,7 @@ class Launch:
 
     def args(self) -> List[str]:
         a = ["-y", f"@playwright/mcp@{mcp_version()}", "--isolated", "--init-page", str(self.guard_file), "--output-dir", "out",
-             "--viewport-size", self.viewport, "--image-responses", "omit", "--block-service-workers",
+             "--viewport-size", self.viewport, "--image-responses", "omit", "--block-service-workers", "--caps", "vision",
              "--timeout-action", str(int(self.action_ms)), "--timeout-navigation", str(int(self.navigation_ms))]
         if not self.headed:
             a.append("--headless")
@@ -770,6 +783,54 @@ class CaseRecorder:
             return None
         return scored[0][1] + ":visible"
 
+    async def stepped_drag(self, args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Do the agent's `browser_drag` as a person would: press on the start element, move in `DRAG_STEPS` small steps to the end
+        element, release, and answer with the page snapshot after it. None when it cannot (a tool is missing, an element has no box
+        on screen): the caller then runs Playwright MCP's own browser_drag."""
+        ev, mv, dn, up, snap = (self.raw.get(n) for n in ("browser_evaluate", "browser_mouse_move_xy", "browser_mouse_down",
+                                                           "browser_mouse_up", "browser_snapshot"))
+        if None in (ev, mv, dn, up, snap) or not args.get("startTarget") or not args.get("endTarget"):
+            return None
+        self.in_harness = True
+        pressed = False
+        try:
+            pts = []
+            for key, fn in (("startTarget", DRAG_START_JS), ("endTarget", DRAG_END_JS)):
+                el = str(args.get(key.replace("Target", "Element")) or "the element of the drag")
+                res = await ev(args={"function": fn, "target": args[key], "element": el}, tool_context=None)
+                box = None if me.result_is_error(res) else self._json_result(res)
+                if not isinstance(box, dict) or not box.get("w") or not box.get("h"):
+                    return None
+                x, y = float(box["x"]), float(box["y"])
+                if not (0 <= x <= float(box.get("vw") or 0) and 0 <= y <= float(box.get("vh") or 0)):
+                    return None  # off screen: a point there is not on the element
+                pts.append((x, y))
+            (x0, y0), (x1, y1) = pts
+            await mv(args={"x": x0, "y": y0}, tool_context=None)
+            await dn(args={}, tool_context=None)
+            pressed = True
+            for i in range(1, DRAG_STEPS + 1):
+                await mv(args={"x": round(x0 + (x1 - x0) * i / DRAG_STEPS, 1), "y": round(y0 + (y1 - y0) * i / DRAG_STEPS, 1)},
+                         tool_context=None)
+            await up(args={}, tool_context=None)
+            pressed = False
+            await asyncio.sleep(DRAG_SETTLE_SECONDS)
+            result = await snap(args={}, tool_context=None)
+            if me.result_is_error(result):
+                return None
+            note = (f"### Note\nDragged from ({x0:.0f}, {y0:.0f}) to ({x1:.0f}, {y1:.0f}) in {DRAG_STEPS} small mouse moves and released. "
+                    "This is the page after the drag.\n")
+            return {**result, "content": [{"type": "text", "text": note + (me.result_text(result) or "")}]}
+        except Exception:  # noqa: BLE001 - the caller falls back to Playwright MCP's drag
+            return None
+        finally:
+            if pressed:
+                try:
+                    await up(args={}, tool_context=None)
+                except Exception:  # noqa: BLE001
+                    pass
+            self.in_harness = False
+
     async def shown_copy_of(self, ref: str) -> Optional[str]:
         """The agent is about to act on `ref`. When the page does not show that element but shows exactly one other element of the same
         kind with the same label (the Register form's hidden "Close" link beside the open Login form's), return a selector for the shown
@@ -1052,7 +1113,14 @@ def wrap_tool(tool: Any, recorder: CaseRecorder) -> Any:
         why = unproductive_call(name, args, recorder)
         if why:
             return recorder.refuse(name, args, why[0], why[1])
-        act_key = (name, str(args.get("target") or args.get("ref") or (args.get("url") if name == "browser_navigate" else "") or ""))
+        if name == "browser_drag" and recorder.deny:
+            labels = [ref_label(recorder.last_snapshot, args.get(k)) for k in ("startTarget", "endTarget")]
+            hit = deny_hit([*labels, str(args.get("startElement") or ""), str(args.get("endElement") or "")], recorder.deny)
+            if hit:
+                return recorder.refuse(name, args, f"a drag onto or from a destructive control ({hit!r} is on the deny list); the "
+                                                   "case is blocked", "destructive_click")
+        act_key = (name, str(args.get("target") or args.get("ref") or args.get("startTarget")
+                             or (args.get("url") if name == "browser_navigate" else "") or ""))
         if name == "browser_navigate" and act_key[1] and recorder.failed_acts.get(act_key, 0) >= REPEAT_FAILS and not recorder.in_harness:
             last = next((c.error for c in reversed(recorder.calls) if c.tool == name and not c.ok and c.error), "")
             return recorder.refuse(name, args, f"opening {act_key[1]!r} already failed {REPEAT_FAILS} times ({str(last)[:200]!r}): the site is not "
@@ -1072,7 +1140,9 @@ def wrap_tool(tool: Any, recorder: CaseRecorder) -> Any:
                 args = {**args, "target": twin, "recovered_from": swapped}
         t0 = time.monotonic()
         try:
-            result = await original(args={k: v for k, v in args.items() if k != "recovered_from"}, tool_context=tool_context)
+            result = await recorder.stepped_drag(args) if name == "browser_drag" and not recorder.in_harness else None
+            if result is None:
+                result = await original(args={k: v for k, v in args.items() if k != "recovered_from"}, tool_context=tool_context)
         except Exception as exc:  # noqa: BLE001 - a failed call is evidence, not a crash of the case
             result = {"content": [{"type": "text", "text": f"### Error\n{type(exc).__name__}: {str(exc)[:400]}"}], "isError": True}
         if swapped and not me.result_is_error(result):
@@ -1175,7 +1245,11 @@ def target_words(t: Dict[str, Any]) -> str:
 
 def _target_hint(case_step: Any, targets: Dict[str, Any]) -> str:
     """The element in words. No selector goes to the agent: it finds the element in the page's accessibility tree."""
-    tid = getattr(case_step, "target", None)
+    return _hint_for(getattr(case_step, "target", None), targets)
+
+
+def _hint_for(tid: Any, targets: Dict[str, Any]) -> str:
+    """A UI target id (or the words the designer wrote) -> the element in words."""
     t = targets.get(str(tid)) if tid else None
     if not t:
         return str(tid or "")
@@ -1275,6 +1349,9 @@ def case_prompt(case: Any, *, base_url: str, data: Dict[str, str], unique: str, 
         hint = _target_hint(s, targets)
         if hint:
             line += f" on {hint}"
+        if s.action == "drag":
+            end = _hint_for(getattr(s, "to", None), targets)
+            line += f" and drop it on {end or 'the element named in the note'} (browser_drag: startTarget = the first element, endTarget = the second)"
         if s.data not in (None, ""):
             value = fill(s.data)
             line += f" with the value {json.dumps(value, ensure_ascii=False)}"

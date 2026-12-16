@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from src.config import get_settings
 from src.db.connection import get_connection
 from src.db.repository import KnowledgeRepository
-from src.ingestion.git_ingestor import read_repo_lines
+from src.ingestion.git_ingestor import read_repo_lines, resolve_mirror_dir
 from src.retrieval.evidence import code_citation, doc_citation, get_ledger, normalize_path
 from src.retrieval.hybrid_search import hybrid_search
 from src.retrieval.area_resolution import apply_area_resolution
@@ -424,7 +424,7 @@ def read_source(
             commit_sha = pinned["commit_sha"]
             cur.execute("SELECT metadata FROM sources WHERE source_id = %s", (pinned["source_id"],))
             src = cur.fetchone() or {}
-            mirror_dir = Path((src.get("metadata") or {}).get("mirror_dir") or (settings.raw_dir / project_id / "git_mirror"))
+            mirror_dir = resolve_mirror_dir((src.get("metadata") or {}).get("mirror_dir"), settings.raw_dir, project_id)
             return _read_code_lines(mirror_dir, clean_path, commit_sha, start_line, end_line)
 
 

@@ -188,6 +188,8 @@ def _step_text(n: int, s: Any) -> str:
         bits.append(s.target)
     if s.locator and s.locator != s.target:
         bits.append(f"`{s.locator}`")
+    if getattr(s, "to", None):
+        bits.append(f"onto {s.to}" + (f" `{s.to_locator}`" if s.to_locator and s.to_locator != s.to else ""))
     if s.data is not None:
         bits.append(f"data `{s.data}`" + (f" ({s.data_source})" if s.data_source else ""))
     if s.note:

@@ -213,3 +213,23 @@ def test_github_token_written_in_the_env_file_is_used_without_any_os_environment
         f"https://x-access-token:{TOKEN}@github.com/yashshahdolphinwebsolutions/Wpro.git"
     monkeypatch.setattr(cfg, "get_settings", lambda: cfg.AppSettings(_env_file=None))
     assert authenticated_url("https://github.com/yashshahdolphinwebsolutions/Wpro.git") == "https://github.com/yashshahdolphinwebsolutions/Wpro.git"
+
+
+def test_resolve_mirror_dir_prefers_stored_path_only_when_it_exists(tmp_path):
+    """The DB is shared across machines: a mirror_dir stored by another machine must not hide the local mirror."""
+    from src.ingestion.git_ingestor import resolve_mirror_dir
+
+    raw = tmp_path / "raw"
+    local = raw / "proj" / "git_mirror"
+    other_machine = "/home/someone-else/QAAgenticAI/data/raw/proj/git_mirror"
+
+    # No local mirror either: keep the stored path, so the error names where the ingest put it.
+    assert resolve_mirror_dir(other_machine, raw, "proj") == Path(other_machine)
+    assert resolve_mirror_dir(None, raw, "proj") == local
+
+    local.mkdir(parents=True)
+    assert resolve_mirror_dir(other_machine, raw, "proj") == local
+
+    stored_here = tmp_path / "elsewhere" / "git_mirror"
+    stored_here.mkdir(parents=True)
+    assert resolve_mirror_dir(str(stored_here), raw, "proj") == stored_here

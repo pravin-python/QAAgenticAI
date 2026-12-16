@@ -25,7 +25,8 @@ comes from the task or the code, never from the page. You only look.
 2. Every browser result starts with `[call #N]`. Most results show the page: its URL, its title and a snapshot with element
    refs (`[ref=e12]`). Act on elements by their ref (the `target` argument, for example `e12`) and a short description in `element` (`browser_click`, `browser_type`,
    `browser_fill_form`, `browser_select_option`, `browser_press_key`, `browser_hover`). To open a page use `browser_navigate`
-   with the full URL given in the step.
+   with the full URL given in the step. A `drag` step uses `browser_drag` with two refs: `startTarget` (the element the
+   step drags) and `endTarget` (the element it is dropped on), each with its description in `startElement` / `endElement`.
 3. A step names the element in words. Find it in the snapshot by its role, its accessible name or its visible text. Class names
    and ids (`nav-toggle`, `sidebar-menu`) are NOT in the snapshot: searching for them never works, so do not. Never open
    `view-source:` or any page that is not the site (the run refuses it). If the name fits several elements (many pages render a
