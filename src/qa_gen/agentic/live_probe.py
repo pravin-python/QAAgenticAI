@@ -40,7 +40,13 @@ def describe_in_words(d: Any) -> str:
     pinned = str(d.get("pinned") or "").strip()
     if pinned:  # fixed to the window: it is not in any section of the page, so no heading helps find it
         return f"{base}, fixed to the {pinned} of the window (not inside any section of the page)"
-    return f'{base}, inside the part headed "{within}"' if within else base
+    landmark = str(d.get("landmark") or "").strip()
+    where = str(d.get("where") or "").strip()
+    if landmark:  # a header control is found by where it is on screen, not by a heading elsewhere in the header
+        return f"{base}, in the {landmark}" + (f" ({where} of the window)" if where else "")
+    if within:
+        return f'{base}, inside the part headed "{within}"'
+    return f"{base} ({where} of the window)" if where else base
 
 
 def _tokens(target: Any) -> List[str]:
@@ -53,7 +59,38 @@ def _tokens(target: Any) -> List[str]:
     return out[:6]
 
 
-def probe_inputs(ui_map: Any, candidates: Optional[Dict[str, List[Dict[str, Any]]]] = None) -> List[Dict[str, Any]]:
+_QUOTED = re.compile(r'"([^"\n]{2,60})"|\u201c([^\u201d\n]{2,60})\u201d')
+MAX_LABELS_PER_PAGE = 10
+
+
+def requirement_labels(run_dir: Path) -> Dict[str, Dict[str, List[str]]]:
+    """Page path -> {label: [requirement ids]}: the short texts the task quotes ("Shop Now", "Load More", "Popular Products")
+    for the pages its requirements are on. A quoted sentence (a message that appears after an action, ending in `.` / `!` / `?`, or
+    longer than 5 words) is left out: "not on the page as loaded" would say nothing about it. {} when requirements.json is missing."""
+    try:
+        d = json.loads((Path(run_dir) / "requirements.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    candidates = [c for c in d.get("candidate_urls") or [] if isinstance(c, str) and c.startswith("/")]
+    out: Dict[str, Dict[str, List[str]]] = {}
+    for r in d.get("requirements") or []:
+        if not isinstance(r, dict):
+            continue
+        named = [p.strip() for p in r.get("pages") or [] if isinstance(p, str) and p.strip()]
+        pages = [p for p in named if p.startswith("/") and "{" not in p] if named else candidates[:1]
+        for page in pages:
+            for m in _QUOTED.finditer(f"{r.get('text') or ''} {r.get('task_quote') or ''}"):
+                label = " ".join((m.group(1) or m.group(2) or "").split())
+                if not re.search(r"[A-Za-z]", label) or label[-1] in ".!?" or len(label.split()) > 5 or label.startswith("/") or "{" in label:
+                    continue
+                ids = out.setdefault(page, {}).setdefault(label, [])
+                if str(r.get("id")) not in ids:
+                    ids.append(str(r.get("id")))
+    return {p: dict(list(ls.items())[:MAX_LABELS_PER_PAGE]) for p, ls in out.items()}
+
+
+def probe_inputs(ui_map: Any, candidates: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+                 labels: Optional[Dict[str, Dict[str, List[str]]]] = None) -> List[Dict[str, Any]]:
     """Pages to visit with the targets on them. Only fixed paths (no `{term}` templates) and targets with a locator;
     runtime targets (a validation message a script writes after a submit) are not on a freshly loaded page, so they are
     not probed. `candidates`: per target id, locators of the same control in other templates (code_candidates)."""
@@ -64,7 +101,9 @@ def probe_inputs(ui_map: Any, candidates: Optional[Dict[str, List[Dict[str, Any]
         by_page.setdefault(t.page, []).append({"id": t.id, "kind": t.kind, "locator": t.locator, "tokens": _tokens(t),
                                                "alternatives": list(t.alternatives or []),
                                                "candidates": [{"locator": c["locator"]} for c in (candidates or {}).get(t.id, [])]})
-    return [{"path": p, "targets": ts} for p, ts in by_page.items()]
+    for p in labels or {}:  # a page with only quoted labels (the map has no target on it) is still visited
+        by_page.setdefault(p, [])
+    return [{"path": p, "targets": ts, **({"labels": list(labels[p])} if labels and labels.get(p) else {})} for p, ts in by_page.items()]
 
 
 _CONTROL_KINDS = {"field", "button", "link", "form"}
@@ -176,9 +215,10 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
     base = validate_target_url(base_url, sorted({h.strip().lower() for h in allow_hosts if h and h.strip()}))  # refuses production unless listed
     host = (urlsplit(base).hostname or "").lower()
     cands = code_candidates(m, run_dir)
-    pages = probe_inputs(m, cands)
+    labels = requirement_labels(run_dir)
+    pages = probe_inputs(m, cands, labels)
     if not pages:
-        return {"ok": True, "skipped": "no target with a fixed page and a locator", "targets": 0}
+        return {"ok": True, "skipped": "no target with a fixed page and a locator, and no quoted label to look for", "targets": 0}
     cfg = {"base": base, "hosts": sorted({host, *[h.strip().lower() for h in allow_hosts if h and h.strip()]}), "pages": pages}
     cfg_path, out_path = run_dir / ".probe_in.json", run_dir / "live_probe.json"
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
@@ -269,6 +309,7 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
                     f"LIVE PROBE: matched {n} elements on the page, not one. Name the one the case needs (its role, visible "
                     "name and where it is) instead of relying on this target's text or locator.")
     live_msgs = add_live_messages(m, run_dir, res)
+    label_info = apply_labels(m, run_dir, res, labels)
     absent = requirements_absent_live(m, res)
     for rid in absent:
         for t in m.targets:
@@ -278,14 +319,79 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
                     "tried): the feature may be off in this store (an admin setting, a theme or a module). Do not write "
                     "cases that need it until that is confirmed.")
     m.validation = {**(m.validation or {}), "live": {"ok": True, "base": base, "requirements_absent_live": absent,
-                                                      "fewer_live_than_implied": few}}
+                                                      "fewer_live_than_implied": few, **({"labels": label_info} if label_info else {})}}
     write_map(m, run_dir)
     if live_msgs:
         m.validation["live"]["runtime_messages_added"] = live_msgs
         write_map(m, run_dir)
     return {"ok": True, "targets": len(res.get("targets") or {}), "hidden_on_load": hidden, "revealed_by_click": revealed,
             "requirements_absent_live": absent, "runtime_messages_added": [x["target"] for x in live_msgs],
+            "labels": {p: {k: v["shown"] for k, v in ls.items()} for p, ls in label_info.items()},
             "pages": res.get("pages")}
+
+
+def label_words(label: str, rec: Dict[str, Any]) -> str:
+    """What the probe found for a quoted text, in words: `3 shown (link)` or `not on the page as loaded`."""
+    shown, count = int(rec.get("shown") or 0), int(rec.get("count") or 0)
+    if shown:
+        what = f" ({rec['role']})" if rec.get("role") else ""
+        return f"{shown} shown{what}" + (f", {count - shown} more hidden" if count > shown else "")
+    if count:
+        return f"{count} on the page but none shown (hidden when it loads)"
+    return "not on the page as loaded (it may appear only after an action, or this store does not have it)"
+
+
+def apply_labels(m: Any, run_dir: Path, res: Dict[str, Any], wanted: Dict[str, Dict[str, List[str]]]) -> Dict[str, Dict[str, Any]]:
+    """What the live page says about the texts the task quotes. Returns {page: {label: {shown, count, role, says, requirements}}}
+    (kept in `validation.live.labels`, and shown to the designer as `live_labels`).
+    A label that is SHOWN and that no target of the map names becomes a target (`link` / `button` / `element`), found on the live
+    page and tied to the requirements that quote it, so a case can check or click it by id even when the code mapped nothing (seen
+    live: the code cited a CMS demo file, no target survived, and the probe never ran). It borrows the code citations of the
+    requirements. A label that is not on the page adds a note to the targets of those requirements."""
+    from src.qa_gen.agentic.models import UiTarget
+
+    try:
+        reqs = {str(r.get("id")): r for r in (json.loads((Path(run_dir) / "requirements.json").read_text(encoding="utf-8")).get("requirements") or [])
+                if isinstance(r, dict)}
+    except (OSError, ValueError):
+        reqs = {}
+    info: Dict[str, Dict[str, Any]] = {}
+    pages = res.get("pages") or {}
+    for page, labs in (res.get("labels") or {}).items():
+        if (pages.get(page) or {}).get("error"):
+            continue
+        for label, rec in labs.items():
+            if rec.get("error"):
+                continue
+            rids = list((wanted.get(page) or {}).get(label) or [])
+            words = describe_in_words((rec.get("samples") or [None])[0])
+            info.setdefault(page, {})[label] = {"shown": int(rec.get("shown") or 0), "count": int(rec.get("count") or 0),
+                                                "role": rec.get("role"), "says": label_words(label, rec), "requirements": rids,
+                                                **({"held_by": words} if words else {})}
+            low = label.lower()
+            if rec.get("shown"):
+                named = any(t.page == page and (low in (t.name or "").lower() or low in (t.locator or "").lower()) for t in m.targets)
+                if named:
+                    continue
+                n = 1 + max([int(re.sub(r"\D", "", x.id) or 0) for x in m.targets] or [0])
+                role = rec.get("role") if rec.get("role") in ("link", "button") else None
+                code: List[str] = []
+                for rid in rids:
+                    code += [c for c in (reqs.get(rid) or {}).get("code") or [] if c not in code]
+                t = UiTarget(id=f"T{n}", requirement_ids=rids, page=page, kind=role or "element", name=f'the "{label}" text on the page',
+                             locator=rec.get("locator"), code=code[:3],
+                             note=f'found by the live probe from the text "{label}" the task quotes: {label_words(label, rec)}')
+                t.live = {"count": int(rec.get("count") or 0), "visible": True, "shown_count": int(rec.get("shown") or 0),
+                          **({"described": words} if words else {})}
+                m.targets.append(t)
+                info[page][label]["target"] = t.id
+            else:
+                for t in m.targets:
+                    if t.page == page and set(t.requirement_ids) & set(rids) and f'the text "{label}"' not in (t.note or ""):
+                        t.note = ((t.note + " ") if t.note else "") + (
+                            f'LIVE PROBE: the text "{label}" the task quotes is {label_words(label, rec)}. Do not write a case that '
+                            "needs it without a step that makes it appear, or say in `not_covered` that the page does not show it.")
+    return info
 
 
 def record_probe_failure(run_dir: Path, error: str) -> Dict[str, Any]:

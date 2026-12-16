@@ -589,6 +589,25 @@ def test_hidden_on_load_target_needs_an_opening_click_first(repo, monkeypatch):
     assert ("C3", "A1") in hits  # a visibility assertion with no opening step
 
 
+def test_hidden_on_load_target_with_a_verified_opener_is_a_rejection_not_a_hint(repo, monkeypatch):
+    orig = _map
+
+    def hidden():
+        m = orig()
+        for t in m.targets:
+            if t.id == "T1":
+                t.live = {"count": 1, "visible": False, "hidden_by": "visibility:hidden",
+                          "reveal": {"label": "search icon", "click": "button.s", "verified": True}}
+        return m
+    monkeypatch.setattr(__import__(__name__, fromlist=["x"]), "_map", hidden)
+    cs = _gate(repo, [
+        _case("C1", steps=[{"action": "goto", "url": "/brands"}, {"action": "wait_for", "target": "T1"}]),
+        _case("C2", steps=[{"action": "goto", "url": "/brands"}, {"action": "click", "target": "T2"}, {"action": "wait_for", "target": "T1"}]),
+    ])
+    hits = [(p["case"], p["item"]) for p in cs.validation["problems"] if p["code"] == "hidden_on_load"]
+    assert hits == [("C1", "step 2")] and "search icon" in [p for p in cs.validation["problems"] if p["code"] == "hidden_on_load"][0]["detail"]
+
+
 def test_a_native_hidden_input_needs_no_opening_click(repo, monkeypatch):
     """Seen on a real site, any task: a `type="hidden"` field (CSRF token, product id, ...) is invisible by design on
     every load. No click ever reveals it, so asserting it exists must not be rejected as hidden_on_load."""
@@ -940,3 +959,19 @@ def test_chars_placeholder_resolves_in_the_executor_prompt_and_counts_for_the_bo
     assert [len(x) for x in _fills(case)] == [129], "{{unique}} stays out, {{chars:N}} counts as N characters"
     o = Obligation(requirement_id="R1", type="boundary", kind="limit_above", level="must", title="t", data={"length": 129})
     assert _boundary_hit(o, _fills(case)) is True
+
+
+def test_a_per_row_check_needs_a_whole_number_and_a_target_and_takes_the_aliases(repo):
+    ok = {"kind": "per_row", "target": "T6", "expected": 4, "source": "task", "ref": "4 items per row"}
+    cs = _gate(repo, [
+        _case("C1", reqs=("R1",), assertions=[ok]),
+        _case("C2", reqs=("R1",), assertions=[{**ok, "expected": "four"}]),
+    ])
+    a1 = cs.cases[0].assertions[0]
+    assert a1.kind == "per_row" and a1.count_op == "eq"
+    from src.qa_gen.agentic.design_checks import KIND_ALIASES
+
+    assert KIND_ALIASES["items_per_row"] == "per_row" and KIND_ALIASES["columns"] == "per_row"
+    codes = [(c, a, k) for c, a, k in _codes(cs, skip=()) if c == "C2"]
+    assert ("C2", "A1", "assertion_incomplete") in codes
+    assert not any(c == "C1" and k == "assertion_incomplete" for c, _a, k in _codes(cs, skip=()))

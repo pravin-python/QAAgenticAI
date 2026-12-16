@@ -157,6 +157,7 @@ def map_for_prompt(m: UiMap) -> Dict[str, Any]:
     from src.qa_gen.agentic.judge import map_warnings
 
     v = m.validation or {}
+    live_labels = (v.get("live") or {}).get("labels") or {}
     targets = []
     for t in m.targets:
         if not t.locator:  # a case cannot act on or check it (the gate: "UI target has no locator")
@@ -187,7 +188,29 @@ def map_for_prompt(m: UiMap) -> Dict[str, Any]:
                                    for x in v.get("pages_behind_a_setting") or [] if not x.get("default_takes_this_branch")],
         # what stage 2's own checks doubt about a target, page or requirement mapping: prefer certain elements
         **({"map_doubts": doubts} if doubts else {}),
+        # texts the task quotes, as the live page showed them when it loaded (stage 2b): a text the page shows is a fact about the site
+        # under test; one it does not show is not on that page as loaded
+        **({"live_labels": [{"page": p, "text": k, "live": v["says"], "requirements": v["requirements"],
+                             **({"target": v["target"]} if v.get("target") else {})}
+                            for p, ls in sorted(live_labels.items()) for k, v in ls.items()]} if live_labels else {}),
     }
+
+
+def _requirement_for_prompt(r: Any, m: UiMap) -> Dict[str, Any]:
+    """One requirement for the designer. An `unclear` one whose quoted text the live probe found shown on the page is no longer a
+    question for a person: the code could not say what happens, but the page has the thing the task names, so it is written as
+    `live_confirmed` with the target to check (the obligation planner does the same)."""
+    from src.qa_gen.agentic.obligations import _shown_live
+
+    d = {"id": r.id, "text": r.text, "task_quote": r.task_quote, "status": r.status, "code": r.code,
+         "page_should": r.page_should.model_dump(), "pages": r.pages, "unclear_reason": r.unclear_reason}
+    rt = [t for t in m.targets if r.id in t.requirement_ids]
+    if r.status == "unclear" and _shown_live(rt):
+        live = [t.id for t in rt if "found by the live probe from the text" in (t.note or "")]
+        d.update(status="live_confirmed", unclear_reason=None,
+                 live_note=f"The code did not say what happens, but the live page shows the text the task quotes (target {', '.join(live)}). "
+                           "Write an ordinary case on that target from the task's own words (`source: task`); do not ask a question.")
+    return d
 
 
 def design_prompt(brief: ContextBrief, m: UiMap, test_data: Dict[str, Any], facts: Optional[Sequence[Any]] = None,
@@ -201,12 +224,11 @@ def design_prompt(brief: ContextBrief, m: UiMap, test_data: Dict[str, Any], fact
     parts = [
         "STAGE 1 OUTPUT (the task and its requirements, with the code behind each):\n"
         + json.dumps({**brief_for_prompt(brief), "requirements": [
-            {"id": r.id, "text": r.text, "task_quote": r.task_quote, "status": r.status, "code": r.code,
-             "page_should": r.page_should.model_dump(), "pages": r.pages, "unclear_reason": r.unclear_reason}
-            for r in brief.requirements]}, indent=1, ensure_ascii=False),
+            _requirement_for_prompt(r, m) for r in brief.requirements]}, indent=1, ensure_ascii=False),
         "STAGE 2 OUTPUT (the UI map: where and how to reach each thing; never the expected result). A target with "
         "`live.visible` false is on the page but HIDDEN when it loads: start the case with the click in its `navigation` / "
-        "`live.reveal` (a click step on the opener) and only then wait for, assert or use the target; `live.disabled` true means it is on the page but disabled until the user does something (type in the field), so do not click it first:\n"
+        "`live.reveal` (a click step on the opener) and only then wait for, assert or use the target; `live_labels` lists the texts the task "
+        "quotes as the live page showed them (a text it shows has a target, named there; one it does not show is not on the page as loaded); `live.disabled` true means it is on the page but disabled until the user does something (type in the field), so do not click it first:\n"
         + json.dumps(map_for_prompt(m), indent=1, ensure_ascii=False),
         "USER TEST DATA (use it before inventing values; secrets only by name as {{secret.NAME}}):\n"
         + json.dumps(data, indent=1, ensure_ascii=False),

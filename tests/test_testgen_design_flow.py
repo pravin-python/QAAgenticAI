@@ -228,12 +228,12 @@ def test_new_assertion_kinds_for_filters_and_accessibility(repo):
         _case("C1", reqs=("R1",), type="functional", steps=steps, assertions=[
             {"kind": "each_text_matches", "target": "T7", "expected": "{{data.term}}", "match": "Starts With",
              "source": "kb", "ref": f"{T}:2-2@{C}"}]),
-        _case("C2", reqs=("R1",), type="a11y", steps=[{"action": "goto", "url": "/brands"}], assertions=[
+        _case("C2", reqs=("R1",), type="ui", steps=[{"action": "goto", "url": "/brands"}], assertions=[
             {"kind": "accessible_name", "target": "T1", "source": "kb", "ref": f"{T}:2-2@{C}"},
             {"kind": "accessible_name", "target": "T1", "expected": "Search brand here...", "source": "kb", "ref": f"{T}:2-2@{C}"},
             {"kind": "role", "target": "T2", "expected": "button", "source": "kb", "ref": f"{T}:3-3@{C}"},
             {"kind": "focused", "target": "T1", "source": "kb", "ref": f"{T}:2-2@{C}"}]),
-        _case("C3", reqs=("R1",), type="a11y", steps=[{"action": "goto", "url": "/brands"}, {"action": "press", "target": "T1", "data": "Enter"}],
+        _case("C3", reqs=("R1",), type="ui", steps=[{"action": "goto", "url": "/brands"}, {"action": "press", "target": "T1", "data": "Enter"}],
               assertions=[{"kind": "role", "target": "T2", "expected": "slider", "source": "kb", "ref": f"{T}:3-3@{C}"},
                           {"kind": "each_text_matches", "target": "T7", "expected": "x", "match": "regex", "source": "kb",
                            "ref": f"{T}:2-2@{C}"},

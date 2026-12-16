@@ -60,6 +60,11 @@ ALWAYS_BLOCKED_HOSTS = (
 LOCAL_TOOLS = ("record_step", "record_check", "record_observation", "finish_case")
 # Tools only the harness calls (the agent never sees them): the page's real state of one element, read by code.
 HARNESS_TOOLS = ("browser_evaluate",)
+# Tools the harness calls itself after the case (the console, the network, one screenshot) and the model never needs: the run
+# sends no images (`--image-responses omit`), so a screenshot tells it nothing, and the harness collects the other two. Measured on
+# 18 real cases: the model spent about a quarter of its calls on them, and each screenshot waited 10 s for fonts.
+WAIT_VISIBLE_SECONDS = 4.0  # how long code looks for a visible copy of a text after a plain `browser_wait_for` failed
+EVIDENCE_TOOLS = ("browser_take_screenshot", "browser_console_messages", "browser_network_requests")
 # What a visitor sees of one element at this window size. The accessibility snapshot lists a panel parked off-screen
 # (`right:-475px`) or faded out exactly like an open one, so "is it in the snapshot" says nothing about visible / hidden.
 STATE_JS = """(el) => {
@@ -93,6 +98,25 @@ SAMPLE_JS = ("() => { const f = " + STATE_JS + "; const sels = __SELECTORS__; co
              " for (const s of sels) { try { const els = [...document.querySelectorAll(s)].slice(0, 12); if (!els.length) { out[s] = null; continue; }"
              " let first = null, hit = null; for (const el of els) { const r = JSON.parse(f(el)); first = first || r; if (r.shown) { hit = r; break; } }"
              " out[s] = hit || first; } catch (e) { out[s] = null; } } return JSON.stringify(out); }")
+# Layout of repeated items, measured in the page itself: how many are shown, and how many stand side by side in one row. The
+# accessibility snapshot has no positions, so "4 per row" cannot be read from it (seen live: the executor counted the 8 items of a
+# 2-row grid and called it a mismatch for "4 items per row"). Items whose tops fall within half the first one's height share a row.
+_MEASURE_JS = ("const f = " + STATE_JS + "; const measure = (all) => { const els = all.slice(0, 400);"
+               " const shown = els.filter(e => JSON.parse(f(e)).shown);"
+               " const boxes = shown.map(e => { const r = e.getBoundingClientRect(); return { top: r.top + window.scrollY, h: r.height, left: r.left }; })"
+               ".sort((a, b) => a.top - b.top || a.left - b.left);"
+               " const rows = []; let cur = null;"
+               " for (const b of boxes) { if (cur && b.top < cur.top + Math.max(cur.h * 0.5, 2)) cur.n++; else { cur = { top: b.top, h: b.h, n: 1 }; rows.push(cur); } }"
+               " return { total: all.length, shown: shown.length, rows: rows.map(r => r.n), width: window.innerWidth }; };")
+LAYOUT_SAMPLE_JS = ("() => { " + _MEASURE_JS + " const sels = __SELECTORS__; const out = {};"
+                    " for (const s of sels) { try { out[s] = measure([...document.querySelectorAll(s)]); } catch (e) { out[s] = null; } }"
+                    " return JSON.stringify(out); }")
+# one item by ref -> its look-alike siblings (same tag and classes under the same parent; else under the grandparent)
+LAYOUT_REF_JS = ("(el) => { " + _MEASURE_JS + " const same = (p) => p ? [...p.children].filter(n => n.tagName === el.tagName && n.className === el.className) : [];"
+                 " let sib = same(el.parentElement); if (sib.length < 2 && el.parentElement && el.parentElement.parentElement)"
+                 " sib = [...el.parentElement.parentElement.querySelectorAll(el.tagName.toLowerCase())].filter(n => n.className === el.className);"
+                 " return JSON.stringify(measure(sib.length ? sib : [el])); }")
+LAYOUT_KINDS = ("count", "per_row")
 SAMPLE_AFTER = ("browser_navigate", "browser_navigate_back", "browser_click", "browser_press_key", "browser_select_option",
                 "browser_fill_form", "browser_type", "browser_hover")
 _NOT_CSS = re.compile(r">>|text=|role=|:has-text|:text\(|internal:|xpath|nth=|:visible|getBy|\.filter\(|\.nth\(|\.first|\.last", re.I)
@@ -108,6 +132,31 @@ def css_of(locator: Any) -> Optional[str]:
     return " ".join(p[1] for p in parts) or None
 
 
+_WORDS = re.compile(r"[a-z]{3,}")
+_STOP = frozenset("the and for with that this from only icon one top right left bottom into when then page".split())
+ACT_TOOLS = ("browser_click", "browser_hover", "browser_type", "browser_select_option")
+_NOT_ACTIONABLE = re.compile(r"outside of the viewport|not visible|is not enabled|intercepts pointer|waiting for locator\('aria-ref", re.I)
+REPEAT_FAILS = 2  # the same action on the same target that failed this often in a row is refused
+_REF_TARGET = re.compile(r"^(?:f\d+)?e\d+$")
+# One element by ref: is it on screen? When it is not, is there exactly one SHOWN element of the same tag with the same label (text or
+# aria-label)? That one is tagged `data-qa-pick` so the next click can name it by selector. (Playwright counts an opacity:0 link as
+# clickable, so a click on the hidden mobile / register copy "works" and does nothing the case means.)
+PICK_JS = ("(el) => { const f = " + STATE_JS + "; const st = JSON.parse(f(el));"
+           " document.querySelectorAll('[data-qa-pick]').forEach(n => n.removeAttribute('data-qa-pick'));"
+           " if (st.shown) return JSON.stringify({ shown: true, pick: false });"
+           " const lab = n => (n.getAttribute('aria-label') || n.innerText || n.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();"
+           " const want = lab(el); if (!want || want.length > 60) return JSON.stringify({ shown: false, pick: false, why: st.why });"
+           " const hit = [...document.querySelectorAll(el.tagName)].filter(n => n !== el && lab(n) === want && JSON.parse(f(n)).shown);"
+           " if (hit.length !== 1) return JSON.stringify({ shown: false, pick: false, why: st.why });"
+           " hit[0].setAttribute('data-qa-pick', '1'); return JSON.stringify({ shown: false, pick: true, why: st.why }); }")
+PICK_SELECTOR = "[data-qa-pick='1']"
+# The click happened, then Playwright waited 10 s for the navigation it started and gave up ("waiting for scheduled navigations to
+# finish"): the SITE is slow, the action is done. Seen live on a store search: the model read it as a failed click, clicked again, and the
+# next snapshot timed out at 30 s because the page was still loading.
+_NAV_PENDING = re.compile(r"action done[\s\S]{0,200}waiting for scheduled navigations to finish", re.I)
+_COVERED_BY = re.compile(r"-\s*(<[a-z0-9]+[^>]{0,240}>)[^\n]{0,120}?intercepts pointer events", re.I)
+NAV_SETTLE_SECONDS = 30.0  # how long code waits for a page that a finished click sent off to load
+SNAPSHOT_TRY_SECONDS = 10.0
 _REF = re.compile(r"\[ref=([\w.-]{1,24})\]")
 _STATE_JSON = re.compile(r"\{[^{}]*\\?\"shown\\?\"[^{}]*\}", re.S)
 
@@ -149,7 +198,7 @@ def tool_budget() -> int:
 
 def case_seconds() -> int:
     """Active seconds of one case (provider rate-limit waits not counted)."""
-    return _env_int("QA_EXECUTOR_SECONDS", 420, 30)
+    return _env_int("QA_EXECUTOR_SECONDS", 600, 30)
 
 
 def snapshot_chars() -> int:
@@ -283,8 +332,8 @@ class Launch:
     storage_state: Optional[Path] = None
     headed: bool = False
     viewport: str = "1280x800"
-    action_ms: int = 10000
-    navigation_ms: int = 60000
+    action_ms: int = 6000  # a click that cannot be done in 6 s is covered or hidden: 10 s only made each failure slower
+    navigation_ms: int = 90000  # a store search took 63 s to answer: 60 s failed it and the retry cost another minute
 
     def args(self) -> List[str]:
         a = ["-y", f"@playwright/mcp@{mcp_version()}", "--isolated", "--init-page", str(self.guard_file), "--output-dir", "out",
@@ -338,15 +387,15 @@ def unproductive_call(name: str, args: Dict[str, Any], recorder: "CaseRecorder")
         url = str((args or {}).get("url") or "").strip().lower()
         if url and not url.startswith(("http://", "https://")):
             return ("only http(s) pages can be opened; the case is about what a user sees, not the page's code. Use the snapshot "
-                    "and screenshot of the page itself", "non_page_navigation")
+                    "of the page itself", "non_page_navigation")
     if name == "browser_find":
         text = str((args or {}).get("text") or (args or {}).get("query") or "").strip()
         if _CLASS_LIKE.match(text):
             return (f"{text!r} looks like a class name or an id; the page snapshot lists roles, accessible names and visible text, "
-                    "not classes. Look for the element by what a user reads on it, or take a screenshot", "class_name_search")
+                    "not classes. Look for the element by what a user reads on it", "class_name_search")
         used = sum(1 for c in recorder.calls if c.tool == "browser_find")
         if used >= FIND_LIMIT:
-            return (f"{FIND_LIMIT} browser_find calls are used. Read the last snapshot, take a screenshot, then record the step or "
+            return (f"{FIND_LIMIT} browser_find calls are used. Read the last snapshot, then record the step or "
                     "check as not_found / not_observable with what you saw", "find_limit")
     return None
 
@@ -402,6 +451,9 @@ class CaseRecorder:
         self.last_snapshot: Optional[str] = None
         self.in_harness = False
         self.raw: Dict[str, Callable[..., Awaitable[Any]]] = {}  # tool name -> the unwrapped run_async (for code's own reads)
+        self.hidden_tools: Dict[str, Any] = {}  # EVIDENCE_TOOLS, wrapped: for the harness only
+        self.ui_targets: Dict[str, Any] = {}  # ui_map.json targets, for `recover_control`
+        self.failed_acts: Dict[Tuple[str, str], int] = {}  # (tool, target) -> failed tries in a row
         self.assertion_ids = {str(a.id).upper(): str(a.id) for a in getattr(case, "assertions", None) or []}
         self.n_steps = len(getattr(case, "steps", None) or [])
         (self.case_dir / "calls").mkdir(parents=True, exist_ok=True)
@@ -572,9 +624,242 @@ class CaseRecorder:
                 if isinstance(st, dict) and isinstance(st.get("shown"), bool):
                     for aid in ids:
                         states[aid] = {"shown": st["shown"], "why": str(st.get("why") or "")[:200]}
+                elif st is None and sel in val:
+                    # nothing on the page matches: a visitor sees no such element, so a "hidden" check holds (an error message that
+                    # never appears is not in the page at all). Without this the agent's ref (often the field itself) was read instead.
+                    for aid in ids:
+                        a_ = self._assertion(aid)
+                        if a_ is not None and str(getattr(a_, "kind", "")) == "hidden":
+                            states[aid] = {"shown": False, "why": "no element on the page matches it"}
             if states:
                 rec.states = states
                 _write_json(self.case_dir / rec.file, rec.to_json())
+        finally:
+            self.in_harness = False
+
+    def _wants_layout(self, aid: str) -> bool:
+        a = self._assertion(aid)
+        return bool(a is not None and str(getattr(a, "kind", "")) in LAYOUT_KINDS)
+
+    def _layout_selectors(self) -> Dict[str, List[str]]:
+        """CSS selector -> ids of the count / per_row checks that name it (a locator that is not plain CSS is left to `ref`)."""
+        out: Dict[str, List[str]] = {}
+        for a in getattr(self.case, "assertions", None) or []:
+            if str(getattr(a, "kind", "")) in LAYOUT_KINDS:
+                sel = css_of(getattr(a, "locator", None))
+                if sel:
+                    out.setdefault(sel, []).append(str(a.id))
+        return out
+
+    @staticmethod
+    def _json_result(result: Any) -> Any:
+        """The value a `browser_evaluate` result prints (a JSON string, itself inside a JSON string), or None."""
+        body = (me.result_text(result) or "").split("### Result", 1)[-1].split("### Ran Playwright code", 1)[0].strip()
+        val: Any = body
+        for _ in range(3):
+            if not isinstance(val, str):
+                break
+            try:
+                val = json.loads(val)
+            except ValueError:
+                return None
+        return val
+
+    async def sample_layouts(self, rec: CallRecord) -> None:
+        """Right after an action, measure (by code) the items each count / per_row check names, and keep it on the call
+        (`CallRecord.layouts`), the way `sample_states` keeps what is shown. Best effort; no new call number."""
+        sels = self._layout_selectors()
+        raw = self.raw.get("browser_evaluate")
+        if not sels or raw is None or not rec.ok:
+            return
+        self.in_harness = True
+        try:
+            await asyncio.sleep(1.0 if rec.tool == "browser_navigate" else 0.8)  # lists fill in, panels slide in
+            try:
+                result = await raw(args={"function": LAYOUT_SAMPLE_JS.replace("__SELECTORS__", json.dumps(list(sels)))}, tool_context=None)
+            except Exception:  # noqa: BLE001
+                return
+            if me.result_is_error(result):
+                return
+            val = self._json_result(result)
+            if not isinstance(val, dict):
+                return
+            got: Dict[str, Any] = {}
+            for sel, ids in sels.items():
+                m_ = val.get(sel)
+                if isinstance(m_, dict) and isinstance(m_.get("shown"), int):
+                    for aid in ids:
+                        got[aid] = {k: m_.get(k) for k in ("total", "shown", "rows", "width")}
+            if got:
+                rec.layouts = got
+                _write_json(self.case_dir / rec.file, rec.to_json())
+        finally:
+            self.in_harness = False
+
+    def _sampled_layout(self, aid: str, call_no: int) -> Optional[Dict[str, Any]]:
+        for c in reversed(self.calls):
+            if c.n <= call_no and c.layouts and aid in c.layouts:
+                return {**c.layouts[aid], "call": c.n, "taken": "right after the action of call #%d" % c.n}
+        return None
+
+    async def read_layout(self, aid: str) -> Optional[Dict[str, Any]]:
+        """Measure the items a count / per_row claim is about (`claim.layout = {total, shown, rows, width}`): the reading taken after
+        the action the claim cites, or else the look-alike siblings of the item the claim's `ref` points at. None when neither exists."""
+        claim = self.check_claims.get(aid)
+        raw = self.raw.get("browser_evaluate")
+        if not claim or raw is None or not self._wants_layout(aid):
+            return None
+        sampled = self._sampled_layout(aid, int(claim.get("call") or 0))
+        if sampled:
+            claim["layout"] = sampled
+            return sampled
+        ref = self._state_ref(claim)
+        a_ = self._assertion(aid)
+        if not ref or str(getattr(a_, "kind", "")) != "per_row":
+            # a count by ref would be the look-alike SIBLINGS of one item, not the items the check means (a slider's slides, a
+            # grid split in blocks): only a plain CSS locator, measured whole, can decide a count; else the claim stays a quote check
+            return None
+        self.in_harness = True
+        try:
+            t0 = time.monotonic()
+            try:
+                result = await raw(args={"function": LAYOUT_REF_JS, "target": ref, "element": "one of the items of the check"}, tool_context=None)
+            except Exception as exc:  # noqa: BLE001
+                result = {"content": [{"type": "text", "text": f"### Error\n{type(exc).__name__}: {str(exc)[:300]}"}], "isError": True}
+            self.add_call("browser_evaluate", {"target": ref, "function": "(layout of the items)"}, result, int((time.monotonic() - t0) * 1000),
+                          harness=True)
+            if me.result_is_error(result):
+                return None
+            val = self._json_result(result)
+            if not isinstance(val, dict) or not isinstance(val.get("shown"), int):
+                return None
+            claim["layout"] = {k: val.get(k) for k in ("total", "shown", "rows", "width")} | {"ref": ref}
+            return claim["layout"]
+        finally:
+            self.in_harness = False
+
+    def recover_control(self, args: Dict[str, Any]) -> Optional[str]:
+        """The page often holds two copies of a control (a hidden mobile one, a shown desktop one) and the snapshot lists both; the
+        model took the hidden one and retried it 30 times. When an action on a ref failed and the step's words name exactly one control
+        the live probe found (two or more of its words, and clearly more than any other), return the CSS of the copy the page SHOWS
+        (`<css>:visible`, which the MCP accepts as a target); else None. Code picks it from the run's own UI map, never from the page."""
+        desc = " ".join(str(args.get(k) or "") for k in ("element", "description")).lower()
+        words = set(w for w in _WORDS.findall(desc) if w not in _STOP)
+        if not words:
+            return None
+        scored: List[Tuple[int, str]] = []
+        for t in self.ui_targets.values():
+            live = t.get("live") if isinstance(t.get("live"), dict) else {}
+            if str(t.get("kind") or "") not in ("button", "link", "element", "widget") or live.get("count") == 0:
+                continue
+            css = css_of(t.get("locator"))
+            if not css:
+                continue
+            tw = set(w for w in _WORDS.findall(str(t.get("name") or "").lower()) if w not in _STOP)
+            if tw:
+                scored.append((len(tw & words), css))
+        scored.sort(reverse=True)
+        if not scored or scored[0][0] < 2 or (len(scored) > 1 and scored[1][0] >= scored[0][0]):
+            return None
+        return scored[0][1] + ":visible"
+
+    async def shown_copy_of(self, ref: str) -> Optional[str]:
+        """The agent is about to act on `ref`. When the page does not show that element but shows exactly one other element of the same
+        kind with the same label (the Register form's hidden "Close" link beside the open Login form's), return a selector for the shown
+        one; else None (the ref is shown, has no label, or there is no single shown twin, so the agent's choice stands)."""
+        raw = self.raw.get("browser_evaluate")
+        if raw is None or not _REF_TARGET.match(str(ref or "")):
+            return None
+        self.in_harness = True
+        try:
+            try:
+                result = await raw(args={"function": PICK_JS, "target": ref, "element": "the element of the step"}, tool_context=None)
+            except Exception:  # noqa: BLE001
+                return None
+            if me.result_is_error(result):
+                return None
+            data = parse_state(me.result_text(result) or "")
+            return PICK_SELECTOR if data and data.get("pick") is True else None
+        finally:
+            self.in_harness = False
+
+    async def settle_after_action(self, seconds: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """An action that finished but whose navigation was still running when Playwright's wait ended: wait for the page (a snapshot
+        that answers means it has loaded) and answer as the action would have. None when the page never settles in time."""
+        snap = self.raw.get("browser_snapshot")
+        if snap is None:
+            return None
+        deadline = time.monotonic() + (NAV_SETTLE_SECONDS if seconds is None else seconds)
+        self.in_harness = True
+        try:
+            while time.monotonic() < deadline:
+                await asyncio.sleep(2.0)
+                try:
+                    shot = await asyncio.wait_for(snap(args={}, tool_context=None), timeout=SNAPSHOT_TRY_SECONDS)
+                except Exception:  # noqa: BLE001 - still loading (a timeout) or gone: try again until the deadline
+                    continue
+                if not me.result_is_error(shot):
+                    note = ("### Note\nThe action was done. The site took longer than 10 s to load the page it opened, so the harness "
+                            "waited for it and took this snapshot of the loaded page.\n")
+                    return {"content": [{"type": "text", "text": note + me.result_text(shot)}], "isError": False}
+            return None
+        finally:
+            self.in_harness = False
+
+    async def retry_snapshot(self) -> Optional[Dict[str, Any]]:
+        """A snapshot that timed out (the page was busy loading): once more after a short wait."""
+        snap = self.raw.get("browser_snapshot")
+        if snap is None:
+            return None
+        self.in_harness = True
+        try:
+            await asyncio.sleep(3.0)
+            try:
+                shot = await asyncio.wait_for(snap(args={}, tool_context=None), timeout=SNAPSHOT_TRY_SECONDS * 2)
+            except Exception:  # noqa: BLE001
+                return None
+            return None if me.result_is_error(shot) else shot
+        finally:
+            self.in_harness = False
+
+    async def wait_for_visible_text(self, text: str, seconds: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """`browser_wait_for {text}` waits for the FIRST element with that text in the page, and fails when that copy is hidden even
+        though another copy is on screen (a page with a hidden Register form and an open Login form has two "Close" links: the wait
+        resolved to the hidden one for 10 s and the case was lost). After such a failure code looks for ANY visible copy, and when
+        there is one answers as the wait would have, with a fresh snapshot. None when no visible copy exists (the failure stands)."""
+        raw = self.raw.get("browser_evaluate")
+        snap = self.raw.get("browser_snapshot")
+        needle = str(text or "").strip()
+        if raw is None or snap is None or not needle:
+            return None
+        fn = ("() => { const f = " + STATE_JS + "; const t = " + json.dumps(needle.lower()) + "; let n = 0;"
+              " for (const e of document.body.querySelectorAll('*')) { if (['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'].includes(e.tagName)) continue;"
+              " const own = [...e.childNodes].filter(c => c.nodeType === 3).map(c => c.textContent).join(' ').toLowerCase();"
+              " if (!own.includes(t)) continue; n++; if (n > 60) break; if (JSON.parse(f(e)).shown) return 'yes'; } return 'no'; }")
+        deadline = time.monotonic() + (WAIT_VISIBLE_SECONDS if seconds is None else seconds)
+        self.in_harness = True
+        try:
+            while True:
+                try:
+                    result = await raw(args={"function": fn}, tool_context=None)
+                except Exception:  # noqa: BLE001
+                    return None
+                if me.result_is_error(result):
+                    return None
+                if "yes" in (me.result_text(result) or "").split("### Result", 1)[-1].split("### Ran Playwright code", 1)[0]:
+                    break
+                if time.monotonic() >= deadline:
+                    return None
+                await asyncio.sleep(0.5)
+            try:
+                shot = await snap(args={}, tool_context=None)
+            except Exception:  # noqa: BLE001
+                return None
+            if me.result_is_error(shot):
+                return None
+            note = (f"### Result\nWaited for the text {needle!r}: a visible copy of it is on the page (the page also holds hidden copies "
+                    "of this text, which the plain wait stops at). Checked by the test harness.\n")
+            return {"content": [{"type": "text", "text": note + me.result_text(shot)}], "isError": False}
         finally:
             self.in_harness = False
 
@@ -661,6 +946,13 @@ class CaseRecorder:
                 state = await rec.read_state(aid) if aid else None
                 if state:
                     out["page_state"] = f"code read the element: {'shown' if state['shown'] else 'not shown'} ({state['why']})"
+                lay = await rec.read_layout(aid) if aid else None
+                if lay:
+                    a_ = rec._assertion(aid)
+                    out["page_layout"] = "code measured the page: " + me.describe_layout(str(getattr(a_, "kind", "count")), lay)
+                elif aid and rec._wants_layout(aid) and out.get("recorded", "").endswith(("verified", "mismatch")):
+                    out["warning"] = ("this check counts items or items per row: record it again with `ref` = the ref (e.g. e62) of ONE of the "
+                                      "repeated items, so code can measure the real page. The snapshot has no positions.")
             return out
 
         def record_observation(kind: str, text: str, call: int = 0) -> dict:
@@ -719,9 +1011,16 @@ def recording_toolset_class() -> Any:
         async def get_tools(self, readonly_context: Any = None) -> List[Any]:
             tools = await super().get_tools(readonly_context)
             wrapped = [wrap_tool(t, self._recorder) for t in tools]  # also keeps each tool's raw call (`recorder.raw`)
-            return [t for t in wrapped if getattr(t, "name", "") not in HARNESS_TOOLS]
+            self._recorder.hidden_tools = {t.name: t for t in wrapped if getattr(t, "name", "") in EVIDENCE_TOOLS}
+            return [t for t in wrapped if getattr(t, "name", "") not in (*HARNESS_TOOLS, *EVIDENCE_TOOLS)]
 
     return RecordingToolset
+
+
+def _with_hint(result: Any, hint: str) -> Dict[str, Any]:
+    """The same failed result with one more line for the agent (the error stays an error)."""
+    text = me.result_text(result)
+    return {"content": [{"type": "text", "text": text + "\n\n### Hint\n" + hint}], "isError": True}
 
 
 def wrap_tool(tool: Any, recorder: CaseRecorder) -> Any:
@@ -742,16 +1041,76 @@ def wrap_tool(tool: Any, recorder: CaseRecorder) -> Any:
         why = unproductive_call(name, args, recorder)
         if why:
             return recorder.refuse(name, args, why[0], why[1])
+        act_key = (name, str(args.get("target") or args.get("ref") or (args.get("url") if name == "browser_navigate" else "") or ""))
+        if name == "browser_navigate" and act_key[1] and recorder.failed_acts.get(act_key, 0) >= REPEAT_FAILS and not recorder.in_harness:
+            last = next((c.error for c in reversed(recorder.calls) if c.tool == name and not c.ok and c.error), "")
+            return recorder.refuse(name, args, f"opening {act_key[1]!r} already failed {REPEAT_FAILS} times ({str(last)[:200]!r}): the site is not "
+                                               "answering for this address. Do not open it again; record the step as failed with that error "
+                                               "and finish the case.", "repeated_failing_navigation")
+        if name in ACT_TOOLS and act_key[1] and recorder.failed_acts.get(act_key, 0) >= REPEAT_FAILS and not recorder.in_harness:
+            last = next((c.error for c in reversed(recorder.calls) if c.tool == name and not c.ok and c.error), "")
+            return recorder.refuse(name, args, f"the same {name} on {act_key[1]!r} already failed {REPEAT_FAILS} times ({str(last)[:260]!r}). "
+                                               "It will fail again: that is another element than the one the step means (often a hidden copy "
+                                               "of a control). Read the last snapshot, take the copy the page shows, or record the step as "
+                                               "`not_found` / `failed` with what you saw and go on.", "repeated_failing_action")
+        swapped = None
+        if name in ("browser_click", "browser_hover") and not recorder.in_harness:
+            twin = await recorder.shown_copy_of(act_key[1])
+            if twin and not deny_hit([str(args.get("element") or ""), twin], recorder.deny):
+                swapped = act_key[1]
+                args = {**args, "target": twin, "recovered_from": swapped}
         t0 = time.monotonic()
         try:
-            result = await original(args=args, tool_context=tool_context)
+            result = await original(args={k: v for k, v in args.items() if k != "recovered_from"}, tool_context=tool_context)
         except Exception as exc:  # noqa: BLE001 - a failed call is evidence, not a crash of the case
             result = {"content": [{"type": "text", "text": f"### Error\n{type(exc).__name__}: {str(exc)[:400]}"}], "isError": True}
+        if swapped and not me.result_is_error(result):
+            note = (f"### Note\nThe element you named ({swapped}) is not shown on the page; the page shows another element with the same "
+                    "name, and the harness clicked that one. Use the refs of this snapshot for the rest of the case.\n")
+            result = {**result, "content": [{"type": "text", "text": note + me.result_text(result)}]}
+        if (name in ("browser_click", "browser_hover") and me.result_is_error(result) and not recorder.in_harness
+                and _NOT_ACTIONABLE.search(me.result_text(result) or "")):
+            sel = recorder.recover_control(args)
+            if sel and not deny_hit([str(args.get("element") or ""), sel], recorder.deny):
+                try:
+                    again = await original(args={k: v for k, v in {**args, "target": sel}.items() if k != "recovered_from"},
+                                           tool_context=tool_context)
+                except Exception:  # noqa: BLE001
+                    again = None
+                if again is not None and not me.result_is_error(again):
+                    args = {**args, "target": sel, "recovered_from": act_key[1]}
+                    result = again
+        if name == "browser_wait_for" and args.get("text") and me.result_is_error(result) and not recorder.in_harness:
+            better = await recorder.wait_for_visible_text(str(args.get("text")))
+            if better is not None:
+                result = better
+        if me.result_is_error(result) and not recorder.in_harness:
+            err = me.result_text(result) or ""
+            if name in ACT_TOOLS and _NAV_PENDING.search(err):
+                better = await recorder.settle_after_action()
+                if better is not None:
+                    result = better
+                else:
+                    result = _with_hint(result, "The click itself was done; the page it opened was still loading (a slow site), so this is "
+                                                "not a failed click. Do not click again: wait with browser_wait_for {time}, then read a snapshot.")
+            elif name == "browser_snapshot" and "Timeout" in err:
+                better = await recorder.retry_snapshot()
+                if better is not None:
+                    result = better
+            elif name in ("browser_click", "browser_hover") and "intercepts pointer events" in err:
+                m = _COVERED_BY.search(err)
+                cover = (m.group(1)[:200] if m else "another element")
+                result = _with_hint(result, f"Not clicked: {cover} is on top of this element (a menu or panel that an earlier click or hover "
+                                            "opened). The same click will fail again. Close that panel first (its Close control, or click "
+                                            "the button that opened it again), take a snapshot, then act.")
         rec = recorder.add_call(name, args, result, int((time.monotonic() - t0) * 1000))
+        if (name in ACT_TOOLS or name == "browser_navigate") and act_key[1]:
+            recorder.failed_acts[act_key] = 0 if rec.ok else recorder.failed_acts.get(act_key, 0) + 1
         if name in NETWORK_AFTER and not recorder.in_harness:
             await recorder.read_network(rec)
         if name in SAMPLE_AFTER and not recorder.in_harness:
             await recorder.sample_states(rec)
+            await recorder.sample_layouts(rec)
         return model_view(result, rec, snapshot_chars())
 
     tool.run_async = run_async
@@ -881,6 +1240,10 @@ def case_prompt(case: Any, *, base_url: str, data: Dict[str, str], unique: str, 
             line += f" -- {fill(a.says)}"
         if a.kind in ("visible", "hidden"):
             line += " [give `ref` in record_check: the element's [ref=eNN] from a fresh snapshot; code reads its real state]"
+        if a.kind in LAYOUT_KINDS:
+            op = str(getattr(a, "count_op", None) or "eq").lower()
+            line += f" (count_op {op}: {'items standing side by side in ONE row of the desktop window' if a.kind == 'per_row' else 'items a visitor sees'})"
+            line += " [give `ref` in record_check: ONE repeated item's [ref=eNN] from a fresh snapshot; code measures the real page, you do not count]"
         L.append(line)
     if case.cleanup:
         L += ["", "## Cleanup (do after the checks)"] + [f"- {fill(c)}" for c in case.cleanup]
@@ -923,6 +1286,7 @@ async def _open_real(launch: Launch, recorder: CaseRecorder) -> Tuple[Dict[str, 
                                    timeout=float(_env_int("QA_EXECUTOR_START_TIMEOUT", 180, 10)))
     toolset = recording_toolset_class()(connection_params=params, tool_filter=[*ALLOWED_TOOLS, *HARNESS_TOOLS], recorder=recorder)
     tools = {t.name: t for t in await toolset.get_tools()}
+    tools.update(recorder.hidden_tools)  # the harness's own evidence calls; the agent was not given them
 
     async def close() -> None:
         try:
@@ -1118,6 +1482,9 @@ async def _run_agent(case: Any, recorder: CaseRecorder, toolset: Any, prompt: st
         return
 
 
+_SHOT_FAILS = {"n": 0}
+
+
 async def _harness_evidence(recorder: CaseRecorder, tools: Dict[str, Any]) -> None:
     """After the agent: the console, the network and a screenshot of the session, collected by code (calls flagged `harness`)."""
     if not recorder.calls:
@@ -1127,12 +1494,16 @@ async def _harness_evidence(recorder: CaseRecorder, tools: Dict[str, Any]) -> No
         for name, args in (("browser_console_messages", {"level": "error"}), ("browser_network_requests", {"static": False, "all": True}),
                            ("browser_take_screenshot", {"type": "png"})):
             tool = tools.get(name)
-            if tool is None:
+            if tool is None or (name == "browser_take_screenshot" and _SHOT_FAILS["n"] >= 2):
                 continue
             try:
-                await tool.run_async(args=args, tool_context=None)
+                out = await tool.run_async(args=args, tool_context=None)
             except Exception:  # noqa: BLE001 - evidence is best effort
-                continue
+                out = None
+            if name == "browser_take_screenshot":
+                # a screenshot waits 10 s for page fonts, and a font host the run blocks never answers: after two such failures in
+                # this process the rest would only add 10 s to every case (9 cases: 90 s)
+                _SHOT_FAILS["n"] = 0 if (out is not None and not me.result_is_error(out)) else _SHOT_FAILS["n"] + 1
     finally:
         recorder.in_harness = False
 
@@ -1494,10 +1865,11 @@ def _run_one(case: Any, run_dir: Path, *, base: str, hosts: List[str], allow_wri
         secrets_file = work / "secrets.env"
         write_secrets_file(secrets_file, secrets)
     launch = Launch(workspace=work, guard_file=guard_file, secrets_file=secrets_file, storage_state=storage, headed=headed,
-                    action_ms=int(timeouts.get("action_ms") or 10000))
+                    action_ms=int(timeouts.get("action_ms") or 6000))
     label = f"executor {case.id}"
     recorder = CaseRecorder(case, workspace=work, case_dir=case_dir, redact=redact, deny_click_text=deny,
                             progress=(lambda m: print(f"[{label}] {m}", file=sys.stderr, flush=True)) if progress else None)
+    recorder.ui_targets = targets
     t0 = time.monotonic()
     try:
         info = asyncio.run(run_case(case, recorder, launch, prompt, driver=driver, tool_factory=tool_factory,

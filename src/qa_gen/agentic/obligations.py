@@ -21,7 +21,7 @@ Rules (generic; nothing here names a feature or a page):
   fact or the setting name points to (not simply the first field).
 * state (should): a target the map says needs a request state (`?param=`) is hidden without it and shown with it.
 * ui `toggle_reveals` (should): a target reached by clicking a trigger on the same page (a hidden form).
-* a11y (should): accessible name of input / button targets and Enter submits a form; `must` when code shows a target
+* ui accessibility (should; kinds `label_present`, `accessible_name`, `keyboard_submit`): accessible name of input / button targets and Enter submits a form; `must` when code shows a target
   has no accessible name at all (a defect to report).
 * regression `changed_behaviour` (must): every requirement of a change-mode brief.
 * an `unclear` requirement gets one `needs_clarification` obligation and nothing else.
@@ -42,9 +42,9 @@ from src.qa_gen.agentic.expected_facts import condition_error_polarity
 
 MAX_MUST = 5
 MAX_SHOULD = 4
-OBLIGATION_TYPES = ("functional", "negative", "boundary", "regression", "ui", "a11y")
+OBLIGATION_TYPES = ("functional", "negative", "boundary", "regression", "ui")
 TYPE_ALIASES = {"positive": "functional", "happy_path": "functional", "happy": "functional", "validation": "negative",
-                "error": "negative", "edge": "boundary", "limit": "boundary", "accessibility": "a11y", "visual": "ui",
+                "error": "negative", "edge": "boundary", "limit": "boundary", "accessibility": "ui", "visual": "ui",
                 "layout": "ui", "change": "regression"}
 
 _INVALID = re.compile(r"\b(minimum|maximum|min|max|invalid|required|too\s+(?:short|long|many|few)|at\s+least|at\s+most|"
@@ -73,7 +73,7 @@ _REQ_WORKING = re.compile(
     r"hidden|not\s+(?:shown|displayed|visible)|no\s+longer)\b", re.I)
 _NEGATOR = re.compile(r"\b(?:not|never|without|no|cannot|can't|unable|nor)\b|n't\b", re.I)
 # an <input type="hidden"> field: never exposed to assistive tech, so an accessible-name / label obligation on it is
-# meaningless (seen live: the designer kept writing a11y cases for hidden "product id" / "uenc" fields that the judge
+# meaningless (seen live: the designer kept writing accessible-name cases for hidden "product id" / "uenc" fields that the judge
 # then rejected every round for having no accessible state to check)
 _HIDDEN_INPUT = re.compile(r'type\s*=\s*["\']hidden["\']|\bhidden\s+(?:field|input)\b', re.I)
 
@@ -278,14 +278,14 @@ def plan(brief: Any, m: Any, facts: Optional[Sequence[Any]], test_data: Optional
     data_names = sorted(((test_data or {}).get("data") or {}).keys())
     fields_of = {rid: {_get(t, "id") for t in targets if _get(t, "kind") == "field" and rid in (_get(t, "requirement_ids") or [])}
                  for rid in order}
-    claimed: set = set()  # targets / triggers already planned for an earlier requirement (ui and a11y obligations)
+    claimed: set = set()  # targets / triggers already planned for an earlier requirement (ui obligations)
     out: List[Obligation] = []
     dropped_all: List[Obligation] = []
     for r in reqs:
         rid = _get(r, "id")
         rt = sorted((t for t in targets if rid in (_get(t, "requirement_ids") or [])), key=lambda t: _id_key(_get(t, "id")))
         rf = sorted((f for f in fl if rid in f.requirement_ids), key=lambda f: (-_score(f, rid), f.cite, f.id))
-        if (_get(r, "status") or "cited") == "unclear":
+        if (_get(r, "status") or "cited") == "unclear" and not _shown_live(rt):
             out.append(_clarification(r))
             continue
         negatives = _negatives(r, rt, rf, order)
@@ -300,11 +300,11 @@ def plan(brief: Any, m: Any, facts: Optional[Sequence[Any]], test_data: Optional
             must.append([_regression(r, rt, rf)])
         must += negatives
         must += _boundaries(r, rt, rf, order, fields_of)
-        taken = set(claimed)  # this requirement's own ui / a11y claims count only for what survives the caps
+        taken = set(claimed)  # this requirement's own ui claims count only for what survives the caps
         should: List[List[Obligation]] = _states(r, rt, rf) + _toggles(r, rt, taken)
-        a11y_must, a11y_should = _a11y(r, rt, rf, taken)
-        must += a11y_must
-        should += a11y_should
+        name_must, name_should = _accessibility(r, rt, rf, taken)
+        must += name_must
+        should += name_should
         kept_must, over_groups = _cap(must, MAX_MUST, _MUST_ORDER)
         over, dropped_must = _cap(over_groups, MAX_SHOULD, {})  # whole groups, best first
         for o in over:  # past the cap a must obligation is still asked for, as should (not dropped silently)
@@ -451,6 +451,18 @@ def _page_of(rt: List[Any], r: Any) -> Optional[str]:
             return _get(t, "page")
     pages = list(_get(r, "pages") or [])
     return pages[0] if pages else None
+
+
+def _shown_live(rt: List[Any]) -> bool:
+    """True when the live probe found, on the live page, a text the task quotes for this requirement (a target it created from
+    the quoted text, shown). The code could not say what happens (an unclear requirement), but the page itself has the thing the
+    task names, so there is something to check against the task's own words instead of a question for a person (seen live: a
+    demo-content file said there was no "Shop Now" button, and the live page showed five)."""
+    for t in rt:
+        live = _get(t, "live") or {}
+        if "found by the live probe from the text" in (_get(t, "note") or "") and live.get("visible"):
+            return True
+    return False
 
 
 def _clarification(r: Any) -> Obligation:
@@ -772,7 +784,7 @@ def _locator_named_in(b: Any, text: str) -> bool:
     return False
 
 
-def _a11y(r: Any, rt: List[Any], rf: List[Any], claimed: set) -> Tuple[List[List[Obligation]], List[List[Obligation]]]:
+def _accessibility(r: Any, rt: List[Any], rf: List[Any], claimed: set) -> Tuple[List[List[Obligation]], List[List[Obligation]]]:
     rid = _get(r, "id")
     must: List[List[Obligation]] = []
     should: List[List[Obligation]] = []
@@ -780,7 +792,7 @@ def _a11y(r: Any, rt: List[Any], rf: List[Any], claimed: set) -> Tuple[List[List
     seen_loc: set = set()
     for t in rt:
         tid, kind = _get(t, "id"), _get(t, "kind")
-        if kind not in ("field", "button", "link") or ("a11y", tid) in claimed:
+        if kind not in ("field", "button", "link") or ("name", tid) in claimed:
             continue
         loc = re.sub(r"\s+", "", _get(t, "locator") or "")
         if loc and (kind, _get(t, "page"), loc) in seen_loc:
@@ -793,13 +805,13 @@ def _a11y(r: Any, rt: List[Any], rf: List[Any], claimed: set) -> Tuple[List[List
         missing = f is not None and f.value == "missing"
         if kind == "link" and not missing:
             continue
-        claimed.add(("a11y", tid))
-        claim = {"_claim": [("a11y", tid)]}
+        claimed.add(("name", tid))
+        claim = {"_claim": [("name", tid)]}
         okind = "label_present" if kind == "field" else "accessible_name"
         name = _get(t, "name") or tid
         if missing:
-            o = Obligation(requirement_id=rid, type="a11y", kind=okind, level="must",
-                           title=f"A11y: {name} has no accessible name", target_ids=[tid], page=_get(t, "page"),
+            o = Obligation(requirement_id=rid, type="ui", kind=okind, level="must",
+                           title=f"Accessibility: {name} has no accessible name", target_ids=[tid], page=_get(t, "page"),
                            fact_ids=[f.id], hints=[f"check that {tid} exposes an accessible name; code gives none ({f.cite}): "
                                                    "report it as a defect (WCAG 4.1.2)"],
                            reason=f"no label, aria-label, title, placeholder or text in code at {f.cite}", data=dict(claim))
@@ -807,8 +819,8 @@ def _a11y(r: Any, rt: List[Any], rf: List[Any], claimed: set) -> Tuple[List[List
             continue
         hint = (f"{tid} is named {f.text!r} ({f.value}, {f.cite})" if f is not None and f.text
                 else "accessible name not checked by code" if f is None else f"{tid}'s name is computed from data")
-        should.append([Obligation(requirement_id=rid, type="a11y", kind=okind, level="should",
-                                  title=f"A11y: {name} has an accessible name", target_ids=[tid], page=_get(t, "page"),
+        should.append([Obligation(requirement_id=rid, type="ui", kind=okind, level="should",
+                                  title=f"Accessibility: {name} has an accessible name", target_ids=[tid], page=_get(t, "page"),
                                   fact_ids=[f.id] if f is not None else [], hints=[hint],
                                   reason=f"input/button target {tid} ({(_get(t, 'code') or [''])[0]})", data=dict(claim))])
     fields = [t for t in rt if _get(t, "kind") == "field"]
@@ -819,8 +831,8 @@ def _a11y(r: Any, rt: List[Any], rf: List[Any], claimed: set) -> Tuple[List[List
         if btn is None or ("enter", tid) in claimed:
             continue
         claimed.add(("enter", tid))
-        should.append([Obligation(requirement_id=rid, type="a11y", kind="keyboard_submit", level="should",
-                                  title=f"A11y: Enter in {_get(fld, 'name') or tid} submits like {_get(btn, 'id')}",
+        should.append([Obligation(requirement_id=rid, type="ui", kind="keyboard_submit", level="should",
+                                  title=f"Accessibility: Enter in {_get(fld, 'name') or tid} submits like {_get(btn, 'id')}",
                                   target_ids=[tid, _get(btn, "id")], page=_get(fld, "page"),
                                   hints=[f"fill {tid}, press Enter: same result as clicking {_get(btn, 'id')}"],
                                   reason=f"field {tid} and submit button {_get(btn, 'id')} on {_get(fld, 'page')}",
@@ -937,8 +949,8 @@ _KIND_WORDS = {
     "state_shown_with": r"state|parameter|\?\w+=",
     "state_hidden_without": r"state|parameter|\?\w+=",
     "toggle_reveals": r"toggle|reveal|hidden\s+form|opens?\s+the",
-    "accessible_name": r"accessib|a11y|aria|screen\s*reader|accessible\s+name",
-    "label_present": r"accessib|a11y|aria|label|screen\s*reader",
+    "accessible_name": r"accessib|aria|screen\s*reader|accessible\s+name",
+    "label_present": r"accessib|aria|label|screen\s*reader",
     "keyboard_submit": r"keyboard|enter\s+key|press(?:ing)?\s+enter",
     "changed_behaviour": r"regression|changed|change\s+mode|diff",
 }
@@ -1018,7 +1030,7 @@ def check_coverage(cases: Sequence[Any], obligations: Sequence[Any],
             if _case_type(c) != o.type:
                 warnings.append({"case": cid, "code": "covers_type_mismatch", "item": oid,
                                  "detail": f"case type {_get(c, 'type')!r} covers a {o.type} obligation"})
-            if o.kind == "positive_flow" and _case_type(c) in ("ui", "a11y"):
+            if o.kind == "positive_flow" and _case_type(c) == "ui":
                 # the main flow of a requirement is a behaviour: a case about what is shown or named is not that case
                 warnings.append({"case": cid, "code": "positive_flow_needs_functional_case", "item": oid,
                                  "detail": f"{oid} is the requirement's main flow; a {_case_type(c)} case does not cover it. Write a "

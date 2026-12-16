@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set
 
 VERDICT_ORDER = ("pass", "fail_app_bug", "fail_test_defect", "fail_needs_review", "blocked", "skipped")
 FAILING = ("fail_app_bug", "fail_test_defect", "fail_needs_review")
-SIDE_TYPES = ("a11y", "ui")  # case types whose failure does not make a functional requirement FAILING
+SIDE_TYPES = ("ui",)  # case types whose failure does not make a functional requirement FAILING
 VERDICT_LABEL = {
     "pass": "PASS",
     "fail_app_bug": "FAIL (app bug)",
@@ -207,7 +207,7 @@ def _requirement_rows(case_set: Any, rows: List[Dict[str, Any]], stale: Dict[str
                 why = explained.get(rid) or "no approved case covers it"
         if side:
             note = "; ".join(f"{r['id']} {VERDICT_LABEL.get(r['verdict'], r['verdict'])} ({r.get('kind')})" for r in side[:3])
-            why = "; ".join(x for x in (why, f"{_g(side[0], 'kind') or 'a11y'} finding, not the behaviour: {note}") if x)
+            why = "; ".join(x for x in (why, f"{_g(side[0], 'kind') or 'ui'} finding, not the behaviour: {note}") if x)
             if status == "not tested":
                 status = "not verified"
         if status in ("verified", "partly verified") and gaps.get(rid):

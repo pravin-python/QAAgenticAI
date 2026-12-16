@@ -668,7 +668,7 @@ def test_live_copy_mapping_survives_reformatting_and_never_falls_back_to_the_who
          "locator": "page.locator('#acct_secret')", "code": [_cite(mod, 12, 15)]}])
     facts = ef.harvest(brief, m, repo, ["V/live"])
     labels = {f.target_ids[0]: f for f in facts if f.kind == "label"}
-    # read from the right live element (not the hidden input on the live copy's first lines): no false a11y defect
+    # read from the right live element (not the hidden input on the live copy's first lines): no false accessible-name defect
     assert labels["T1"].text == "Mail" and labels["T1"].cite == _cite(live, 5)
     assert labels["T2"].value != "missing" and labels["T2"].cite.startswith(f"{live}:")
     # facts read in the live copy still belong to the targets / requirement that cite the module copy

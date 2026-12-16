@@ -244,7 +244,7 @@ def test_report_says_open_question_not_on_live_site_and_partly_verified_with_cod
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# per-requirement attribution, the a11y side findings, the settings
+# per-requirement attribution, the ui side findings, the settings
 # ----------------------------------------------------------------------------------------------------------------------
 def test_a_failure_counts_only_against_the_requirement_its_failed_check_belongs_to():
     from src.qa_gen.agentic.failure_cause import RunContext
@@ -275,7 +275,7 @@ def test_a_failure_counts_only_against_the_requirement_its_failed_check_belongs_
 def test_an_accessibility_case_never_makes_a_functional_requirement_failing():
     from src.qa_gen.agentic.report import render_report
 
-    c1, c2 = mk_case("C1", type="negative"), mk_case("C2", type="a11y")
+    c1, c2 = mk_case("C1", type="negative"), mk_case("C2", type="ui")
     c1.requirement_ids = c2.requirement_ids = ["R1"]
     cs = CaseSet(run_id="r", project="p", kb={}, stage={}, cases=[c1, c2],
                  requirements=[{"id": "R1", "text": "Empty Name shows the required message"}])
@@ -283,7 +283,7 @@ def test_an_accessibility_case_never_makes_a_functional_requirement_failing():
             {"id": "C2", "title": "title of C2", "verdict": "fail_app_bug", "confidence": "high", "reason": "name differs",
              "requirement_ids": ["R1"]}]
     md = render_report(cs, {"cases": rows})
-    assert "| verified |" in md and "a11y finding, not the behaviour: C2 FAIL (app bug) (a11y)" in md
+    assert "| verified |" in md and "ui finding, not the behaviour: C2 FAIL (app bug) (ui)" in md
 
 
 def test_write_paths_hold_the_settings_and_every_login_url():

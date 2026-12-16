@@ -31,14 +31,16 @@ comes from the task or the code, never from the page. You only look.
    `view-source:` or any page that is not the site (the run refuses it). If the name fits several elements (many pages render a
    mobile copy and a desktop copy of the same control), take the one the page shows at this window size: not inside a hidden,
    collapsed or `aria-hidden` branch, and in the right form or section. `browser_find` searches the snapshot for text; use it at
-   most a few times. If two reads of the snapshot do not show the element, take a screenshot, then record `not_found` and move on.
+   most a few times. If two reads of the snapshot do not show the element, record `not_found` and move on. You have no screenshot, console or
+   network tool: you could not see a picture, and the harness collects the console, the network and a screenshot itself after the case.
 3b. A control the case calls "the close (X) button", "the hamburger" or "the arrow" is often an icon with no name: in the snapshot
    it is a `button [ref=eNN]` whose only child is an `aria-hidden` icon. When no element carries that name, take the unnamed
    button inside the container the step or the "elements" list names (for example the panel headed "Contact Us"), not a
    differently named "Close" link elsewhere on the page. Say in the step note which element you took.
 4a. `browser_wait_for` text only waits for text a user can read on the page. A panel parked off-screen still "has" its text, so
    waiting for it to be gone times out; an image's alt text ("Menu" on an icon) is not text either. To let a panel finish sliding,
-   wait a second (`time`), then check its state with `record_check` and its `ref`.
+   wait a second (`time`), then check its state with `record_check` and its `ref`. If a text appears in several places (two "Close" links, a
+   mobile and a desktop copy), do not wait for that text: act on the element by its ref, wait a second, and read the result.
 4. Wait for the page: after a click that loads something or opens a panel, use `browser_wait_for` (text to appear or disappear,
    or a short time of at most 3 seconds) before you read the page. A menu, drawer or panel slides in over about half a second: the
    snapshot returned by the click can still be from before the panel is in place. Never wait longer than 10 seconds in total for one thing.
@@ -48,8 +50,7 @@ comes from the task or the code, never from the page. You only look.
    `browser_snapshot`, find the element's `[ref=eNN]` and call `record_check(..., ref="eNN")`. For a panel with no name, the ref
    is the container that holds its text (the one that holds the heading or links the case describes: for example the `generic`
    that holds `heading "Contact Us"`). Code then reads that element's real state on the page and decides; the tool's answer
-   says what it read (`page_state`). Record `verified` when you expect it shown / hidden and the state agrees. A screenshot is a
-   second look, not the evidence.
+   says what it read (`page_state`). Record `verified` when you expect it shown / hidden and the state agrees.
 5. Right after each step call `record_step(step, status, call, note)`:
    - `done`: you did it. `call` is the call that did it.
    - `not_found`: the element is not on the page. In `note` say what you looked for and what the page shows instead.
@@ -64,6 +65,10 @@ comes from the task or the code, never from the page. You only look.
      (for example `heading "Brands" [level=1]`, or `textbox "Search brand" [ref=e8]`). Code looks for your quote in the
      snapshot of the call you cite: a quote that is not there makes your claim unverified, and unverified claims are not
      counted. Text and URL checks are decided by code from the page; you still report your reading.
+   - A `count` or `per_row` check (items a visitor sees; items standing side by side in one row) cannot be read from the
+     snapshot, which has no positions: do not count and do not guess. Record it with `ref` = the `[ref=eNN]` of ONE of the
+     repeated items; code measures the real page and decides. Say `verified` or `mismatch` by what you think; code's
+     measurement is what counts.
    - Check what the case says, in the form it says it (text shown, element visible or hidden, a count, a URL part, a value).
      For a check that lists repeated items (for example "every result starts with A"), read all the items in the snapshot.
 7. When something happens that the case did not ask about but a person should know (an error page, a broken image, an
@@ -75,7 +80,7 @@ comes from the task or the code, never from the page. You only look.
 ## Rules of the run
 
 - Calls are limited (a budget of tool calls and of time). Use `browser_snapshot` only when the last result did not show the
-  page you need. Do not repeat a call that already gave you the answer.
+  page you need. When a wait or a click fails, do not run a round of diagnostics (find, repeated snapshots): read the last snapshot once, then record the step as `failed` or `not_found` with what you saw and go on to the next step. Do not repeat a call that already gave you the answer.
 - Record as you go: a step right after you do it, a check right after you look. A case with nothing recorded when time runs out
   is lost, even if you did everything. After 6 calls without a `record_step` or `record_check`, record what you have (or `not_found`) and move on.
 - If a page returns an error page (404, 500) say so in `observed` or `note` with the call number.

@@ -3,14 +3,17 @@
 // clicks at most one opener per hidden target; it never types, submits or logs in.
 // Usage: node probe.mjs <input.json> <output.json>
 //   input:  { "base": "https://host", "hosts": ["host"], "pages": [{ "path": "/", "targets": [{ "id": "T1", "locator": "page.locator('#x')", "tokens": ["search"] }] }] }
-//   output: { "pages": { "/": { "status": 200, "error": null } }, "targets": { "T1": { "count": 1, "visible": false, ... } } }
+//   output: { "pages": { "/": { "status": 200, "error": null } }, "targets": { "T1": { "count": 1, "visible": false, ... } },
+//             "labels": { "/": { "Shop Now": { "count": 3, "shown": 3, "role": "link", "locator": "...", "samples": [...] } } } }
+//   A page may also list `labels`: texts the task quotes ("Shop Now"). For each, the probe says whether the text is on the page as
+//   loaded, how many copies a visitor sees, and what element holds it. This works with no targets at all.
 import fs from 'node:fs';
 import { chromium } from '@playwright/test';
 
 const [inFile, outFile] = process.argv.slice(2);
 const cfg = JSON.parse(fs.readFileSync(inFile, 'utf8'));
 const hosts = new Set((cfg.hosts || []).map((h) => h.toLowerCase()));
-const out = { pages: {}, targets: {} };
+const out = { pages: {}, targets: {}, labels: {} };
 const NAV_MS = Number(process.env.PROBE_NAV_MS || 60000);
 
 // Which of a locator's matches does a visitor see at this window size? Playwright's isVisible() is true for an element with a
@@ -46,13 +49,29 @@ function describeEl(el) {
     }
   }
   let within = '';
-  if (!pinned && !clean(own) && !(interactive && text)) {
-    for (let n = el.parentElement, i = 0; n && i < 5 && !within; n = n.parentElement, i++) {
-      const h = n.querySelector('h1,h2,h3,h4,h5,h6');
-      if (h && clean(h.textContent)) within = clean(h.textContent);
+  let landmark = '';
+  let where = '';
+  const lm = el.closest('header, [role=banner], nav, [role=navigation], footer, [role=contentinfo], aside, dialog, [role=dialog]');
+  if (lm) {
+    const t = lm.tagName.toLowerCase(), r0 = lm.getAttribute('role') || '';
+    landmark = (t === 'header' || r0 === 'banner') ? 'page header' : (t === 'nav' || r0 === 'navigation') ? 'navigation' :
+      (t === 'footer' || r0 === 'contentinfo') ? 'footer' : (t === 'aside') ? 'side panel' : 'dialog';
+  }
+  const rr = el.getBoundingClientRect();
+  if (!pinned && rr.width >= 1 && rr.height >= 1 && rr.left < window.innerWidth && rr.right > 0) {
+    const cx = (rr.left + rr.right) / 2, cy = (rr.top + rr.bottom) / 2 + window.scrollY;
+    where = (cy < 250 ? 'top' : cy < window.innerHeight ? 'upper' : 'lower') + ' ' + (cx > window.innerWidth * 0.66 ? 'right' : cx < window.innerWidth * 0.33 ? 'left' : 'centre');
+  }
+  // the heading of the part an element sits in, only when no landmark names it (a header holds a "Contact Us" heading of its own that
+  // says nothing about where its other controls are), and only a heading that comes BEFORE the element
+  if (!landmark && !pinned && !clean(own) && !(interactive && text)) {
+    for (let n = el.parentElement, i = 0; n && i < 4 && !within; n = n.parentElement, i++) {
+      for (const h of n.querySelectorAll('h1,h2,h3,h4,h5,h6')) {
+        if (clean(h.textContent) && (h.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) { within = clean(h.textContent); break; }
+      }
     }
   }
-  return { role, name: clean(own) || (interactive ? text : ''), text: interactive ? '' : text, within, pinned };
+  return { role, name: clean(own) || (interactive ? text : ''), text: interactive ? '' : text, within, pinned, landmark, where };
 }
 
 const shownFlags = (loc) => loc.evaluateAll((els) => els.slice(0, 12).map((el) => {
@@ -70,6 +89,11 @@ const shownFlags = (loc) => loc.evaluateAll((els) => els.slice(0, 12).map((el) =
   return r.right > 1 && r.bottom > 1 && r.left < window.innerWidth - 1;
 })).catch(() => []);
 const anyShown = async (loc) => (await shownFlags(loc)).some(Boolean);
+// A slow site binds its click handlers late: after `domcontentloaded` a header icon can still do nothing (seen live: the search icon was
+// "not an opener" because it was clicked 1 s after load, and every case then skipped the step that opens the search). Wait for `load`,
+// and after a click give the page up to 2.5 s to show the element.
+const settle = async (pg) => { await pg.waitForLoadState('load', { timeout: 12000 }).catch(() => {}); await pg.waitForTimeout(1200); };
+const shownWithin = async (loc, ms) => { const end = Date.now() + ms; for (;;) { if (await anyShown(loc)) return true; if (Date.now() >= end) return false; await new Promise((r) => setTimeout(r, 250)); } };
 
 const browser = await chromium.launch({ headless: true });
 try {
@@ -85,13 +109,13 @@ try {
     try {
       const resp = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: NAV_MS });
       status = resp ? resp.status() : null;
-      await page.waitForTimeout(1500); // late scripts that hide or move things
+      await settle(page); await page.waitForTimeout(300); // late scripts that hide or move things
     } catch (e) { error = String(e.message || e).split('\n')[0]; }
     out.pages[pg.path] = { status, error };
     let dirty = false;  // a click of an earlier target changed the page: every target is judged on a freshly loaded page
     for (const t of pg.targets || []) {
       if (dirty && !error) {
-        try { await page.goto(url, { waitUntil: 'domcontentloaded', timeout: NAV_MS }); await page.waitForTimeout(1000); } catch { /* judged as is */ }
+        try { await page.goto(url, { waitUntil: 'domcontentloaded', timeout: NAV_MS }); await settle(page); } catch { /* judged as is */ }
         dirty = false;
       }
       const rec = { count: 0, visible: false, reveal: null, error: null };
@@ -138,8 +162,7 @@ try {
             dirty = true;
             try {
               await page.locator('a, button, [role=button], [data-toggle], [aria-controls]').nth(c.i).click({ timeout: 3000 });
-              await page.waitForTimeout(700);
-              if (await anyShown(loc)) {
+              if (await shownWithin(loc, 2500)) {
                 rec.reveal = { click: c.id ? `#${c.id}` : `${c.tag}${c.cls ? '.' + c.cls : ''}`, label: c.title || c.cls, verified: true };
                 break;
               }
@@ -157,7 +180,7 @@ try {
       if (!open.length || error) break;
       try {
         await page.goto(url, { waitUntil: 'domcontentloaded', timeout: NAV_MS });
-        await page.waitForTimeout(1000);
+        await settle(page);
         await page.locator(sel).first().click({ timeout: 3000 });
         await page.waitForTimeout(700);
         for (const t of open) {
@@ -194,7 +217,7 @@ try {
     // mapped on the login page, count 0, no note)
     const lost = (pg.targets || []).filter((t) => { const r = out.targets[t.id]; return r && !r.error && r.count === 0 && !r.working_locator; });
     if (lost.length && !error) {
-      try { await page.goto(url, { waitUntil: 'domcontentloaded', timeout: NAV_MS }); await page.waitForTimeout(1000); } catch { /* judged as is */ }
+      try { await page.goto(url, { waitUntil: 'domcontentloaded', timeout: NAV_MS }); await settle(page); } catch { /* judged as is */ }
       for (const t of lost) {
         const r = out.targets[t.id];
         const tries = [...(t.alternatives || []).map((l) => ({ locator: l, from: 'alternative' })),
@@ -234,6 +257,43 @@ try {
           cls: el.getAttribute('class'), required: el.required === true || el.getAttribute('aria-required') === 'true',
           validate: el.getAttribute('data-validate') }), null, { timeout: 3000 });
       } catch { /* left out */ }
+    }
+    // labels the task quotes ("Shop Now", "Load More"): is the text on the page as loaded, in how many shown copies, held by which
+    // element? Needs no locator, so it also tells what the page has when the code gave nothing to probe.
+    if (!error && (pg.labels || []).length) {
+      if (dirty) { try { await page.goto(url, { waitUntil: 'domcontentloaded', timeout: NAV_MS }); await settle(page); } catch { /* judged as is */ } }
+      out.labels[pg.path] = {};
+      for (const label of (pg.labels || []).slice(0, 12)) {
+        const rec = { count: 0, shown: 0, role: null, locator: null, samples: [] };
+        out.labels[pg.path][label] = rec;
+        try {
+          const byText = page.getByText(label, { exact: false });
+          rec.count = await byText.count();
+          const flags = rec.count > 0 ? await shownFlags(byText) : [];
+          rec.shown = flags.filter(Boolean).length;
+          // the interactive element that holds the text (the link around a span), as a person names it
+          const held = [];
+          for (let i = 0; i < flags.length && held.length < 3; i++) {
+            if (!flags[i]) continue;
+            const desc = await byText.nth(i).evaluate((el, fn) => {
+              const host = el.closest('a,button,[role=button],[role=link],h1,h2,h3,h4,h5,h6') || el;
+              return new Function('return (' + fn + ')')()(host);
+            }, describeEl.toString()).catch(() => null);
+            if (desc) held.push(desc);
+          }
+          rec.samples = held;
+          const first = held.find((h) => h && h.role) || held[0] || null;
+          rec.role = first ? first.role : null;
+          if (rec.role === 'link' || rec.role === 'button') {
+            const rl = page.getByRole(rec.role, { name: label, exact: false });
+            const rflags = await shownFlags(rl);
+            rec.role_shown = rflags.filter(Boolean).length;
+            rec.locator = `page.getByRole('${rec.role}', { name: ${JSON.stringify(label)} })`;
+          } else {
+            rec.locator = `page.getByText(${JSON.stringify(label)}, { exact: false })`;
+          }
+        } catch (e) { rec.error = String(e.message || e).split('\n')[0]; }
+      }
     }
     await ctx.close();
   }

@@ -62,7 +62,7 @@ def _ids(obls: List[ob.Obligation], rid: str) -> List[str]:
     return [o.id for o in obls if o.requirement_id == rid]
 
 
-def test_each_requirement_gets_its_positive_negative_boundary_and_a11y_obligations():
+def test_each_requirement_gets_its_positive_negative_boundary_and_ui_obligations():
     obls = _plan()
     r1 = {o.kind: o for o in obls if o.requirement_id == "R1" and o.level == "must"}
     assert r1["positive_flow"].type == "functional" and r1["positive_flow"].level == "must"
@@ -90,7 +90,7 @@ def test_each_requirement_gets_its_positive_negative_boundary_and_a11y_obligatio
     assert any("needs test data" in h for o in r2b if o.kind == "positive_flow" for h in o.hints)
 
 
-def test_should_obligations_state_toggle_a11y_and_keyboard():
+def test_should_obligations_state_toggle_accessible_name_and_keyboard():
     obls = _plan()
     r3 = {o.kind: o for o in obls if o.requirement_id == "R3"}
     assert r3["state_hidden_without"].level == "should" and r3["state_hidden_without"].type == "ui"
@@ -102,7 +102,7 @@ def test_should_obligations_state_toggle_a11y_and_keyboard():
     assert tog and tog[0].target_ids == ["T5", "T1"]
     kb = [o for o in r1 if o.kind == "keyboard_submit"]
     assert kb and kb[0].target_ids == ["T1", "T2"]  # the submit button, not the icon that opens the form
-    # T1 and T2 also belong to R2: their ui/a11y obligations are planned once
+    # T1 and T2 also belong to R2: their ui obligations are planned once
     assert not [o for o in obls if o.requirement_id == "R2" and o.kind in ("toggle_reveals", "keyboard_submit",
                                                                             "label_present", "accessible_name")]
 
@@ -120,8 +120,8 @@ def test_caps_ids_and_determinism():
     assert [o.model_dump() for o in a] == [o.model_dump() for o in b]  # input order does not matter
     assert all(o.id.startswith(f"{o.requirement_id}.{o.kind}.") for o in a)
     r1 = [o for o in a if o.requirement_id == "R1"]
-    # the best of each type is a must first (positive, negative, boundary pair, a11y defect) ...
-    assert sorted({o.type for o in r1 if o.level == "must"}) == ["a11y", "boundary", "functional", "negative"]
+    # the best of each type is a must first (positive, negative, boundary pair, accessible-name defect) ...
+    assert sorted({o.type for o in r1 if o.level == "must"}) == ["boundary", "functional", "negative", "ui"]
     kept = [o for o in r1 if o.kind == "message_on_invalid"]
     assert [(o.fact_ids, o.level) for o in kept][0] == (["M0"], "must")  # highest score first
     # ... and what is past the must cap is kept as should, best first, not dropped silently
@@ -285,7 +285,7 @@ def test_dropped_obligations_are_reported_and_do_not_block_later_requirements():
     assert isinstance(obls, list) and obls.dropped and ob.last_plan_dropped == obls.dropped
     assert all("not planned" in o.reason for o in obls.dropped)
     assert not {o.id for o in obls.dropped} & {o.id for o in obls}
-    # a ui / a11y obligation capped away for one requirement can be planned for the next one that has the target
+    # a ui obligation capped away for one requirement can be planned for the next one that has the target
     m = {"targets": [{"id": f"T{i}", "requirement_ids": ["R1", "R2"], "page": "/p", "kind": "button", "name": f"b{i}",
                       "code": [f"t.phtml:{i}-{i}@{C}"]} for i in range(1, 8)]}
     two = [{"id": "R1", "text": "Page one.", "code": []}, {"id": "R2", "text": "Page two.", "code": []}]
@@ -423,15 +423,15 @@ def test_a_not_covered_obligation_id_explains_exactly_that_obligation():
     assert "R3.state_shown_with.1" not in whole["explained"]
 
 
-def _a11y_kinds(targets: List[Dict[str, Any]]) -> List[str]:
+def _name_kinds(targets: List[Dict[str, Any]]) -> List[str]:
     m = {"targets": targets}
     reqs = [{"id": "R1", "text": "Add to cart works.", "code": [f"t.phtml:1-9@{C}"]}]
     obls = ob.plan(_brief(reqs), m, [], {"data": {}})
-    return [t for o in obls if o.type == "a11y" and o.kind in ("accessible_name", "label_present") for t in o.target_ids]
+    return [t for o in obls if o.type == "ui" and o.kind in ("accessible_name", "label_present") for t in o.target_ids]
 
 
 def test_hidden_inputs_get_no_accessible_name_obligation():
-    got = _a11y_kinds([
+    got = _name_kinds([
         {"id": "T1", "requirement_ids": ["R1"], "page": "/p", "kind": "field", "name": "product hidden field",
          "locator": "page.locator('input[name=\"product\"]')", "code": [f"t.phtml:2-2@{C}"]},
         {"id": "T2", "requirement_ids": ["R1"], "page": "/p", "kind": "field", "name": "uenc",
@@ -444,17 +444,42 @@ def test_hidden_inputs_get_no_accessible_name_obligation():
 
 def test_targets_with_the_same_locator_share_one_accessible_name_obligation():
     loc = "page.getByRole('button', { name: 'Add to Cart' })"
-    got = _a11y_kinds([
+    got = _name_kinds([
         {"id": f"T{i}", "requirement_ids": ["R1"], "page": "/p", "kind": "button", "name": f"Add to Cart {i}",
          "locator": loc, "code": [f"t.phtml:{i}-{i}@{C}"]} for i in (4, 6, 7)])
     assert got == ["T4"]
 
 
-def test_a_ui_or_a11y_case_does_not_stand_in_for_the_main_flow_of_a_requirement():
+def test_a_ui_case_does_not_stand_in_for_the_main_flow_of_a_requirement():
     obls = _plan()
     ui = ob.check_coverage([_case("C1", "ui", ["R1"], ["R1.positive_flow.1"])], obls)
     assert ("obligation_not_covered", "R1.positive_flow.1") in {(p["code"], p["item"]) for p in ui["problems"]}
     assert "positive_flow_needs_functional_case" in {w["code"] for w in ui["warnings"]}
     ok = ob.check_coverage([_case("C1", "functional", ["R1"], ["R1.positive_flow.1"]),
-                            _case("C2", "a11y", ["R1"], ["R1.positive_flow.1"])], obls)
+                            _case("C2", "ui", ["R1"], ["R1.positive_flow.1"])], obls)
     assert ok["covered"]["R1.positive_flow.1"] == ["C1"]
+
+
+def test_accessibility_is_not_a_case_type_of_its_own():
+    from src.qa_gen.agentic.design_checks import CASE_TYPES, TYPE_ALIASES as DESIGN_ALIASES
+    from src.qa_gen.agentic.obligations import OBLIGATION_TYPES, TYPE_ALIASES
+
+    assert "a11y" not in CASE_TYPES and "a11y" not in OBLIGATION_TYPES
+    assert "a11y" not in DESIGN_ALIASES and "a11y" not in TYPE_ALIASES
+    assert DESIGN_ALIASES["accessibility"] == TYPE_ALIASES["accessibility"] == "ui"
+
+
+def test_an_unclear_requirement_whose_quoted_text_the_live_probe_found_is_planned_as_a_normal_flow():
+    from src.qa_gen.agentic.models import UiMap, UiTarget
+    from src.qa_gen.agentic.obligations import plan
+
+    req = {"id": "R1", "text": 'Each hero slide has a "Shop Now" button', "status": "unclear", "code": ["a.xml:1-2@abc"],
+           "unclear_reason": "the demo file has no such button", "pages": ["/"]}
+    brief = {"requirements": [req], "mode": "task"}
+    t = UiTarget(id="T1", requirement_ids=["R1"], page="/", kind="button", name='the "Shop Now" text on the page',
+                 locator="page.getByRole('button', { name: \"Shop Now\" })", code=["a.xml:1-2@abc"],
+                 note='found by the live probe from the text "Shop Now" the task quotes: 5 shown (button)', live={"visible": True})
+    kinds = [o.kind for o in plan(brief, UiMap(run_id="r", project="p", kb={}, stage={}, targets=[t]), [])]
+    assert "needs_clarification" not in kinds and "positive_flow" in kinds
+    plain = [o.kind for o in plan(brief, UiMap(run_id="r", project="p", kb={}, stage={}, targets=[]), [])]
+    assert plain == ["needs_clarification"]

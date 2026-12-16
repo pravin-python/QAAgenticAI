@@ -373,7 +373,7 @@ def test_settings_defaults_when_missing(tmp_path):
     assert load_exec_settings("car", p) == s and load_exec_settings("other", p) == s
     assert "pay now" in ed.DEFAULT_DENY_CLICK_TEXT and "pay" in ed.DEFAULT_DENY_CLICK_TEXT
     s.timeouts["action_ms"] = 1  # defaults are not shared between calls
-    assert ed.DEFAULT_TIMEOUTS_MS["action_ms"] == 10000
+    assert ed.DEFAULT_TIMEOUTS_MS["action_ms"] == 6000
 
 
 def test_settings_full_block(tmp_path):
