@@ -10,7 +10,7 @@ re-checked by code (`context_checks.py`); the result of those checks is kept in 
 import re
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 RequirementStatus = Literal["cited", "unclear"]
 RequirementSource = Literal["task", "code", "change"]
@@ -210,7 +210,7 @@ ASSERTION_KINDS = ("visible", "hidden", "text_contains", "text_equals", "url_con
                    # layout, measured by code in the real page: how many repeated items stand side by side in one row
                    "per_row")
 EACH_MATCH_MODES = ("contains", "starts_with", "ends_with", "equals")  # Assertion.match of `each_text_matches`
-STEP_ACTIONS = ("goto", "click", "fill", "select", "check", "uncheck", "press", "hover", "wait_for", "go_back", "reload")
+STEP_ACTIONS = ("goto", "click", "fill", "select", "check", "uncheck", "press", "hover", "drag", "wait_for", "go_back", "reload")
 
 
 def _opt_str(v: Any) -> Optional[str]:
@@ -238,12 +238,14 @@ class Step(BaseModel):
     action: str  # one of STEP_ACTIONS (checked by code, so a wrong one is reported, not a parse failure)
     target: Optional[str] = None  # a UI target id of ui_map.json (T3), or Playwright locator code
     locator: Optional[str] = None  # filled by code from the UI target
+    to: Optional[str] = Field(default=None, validation_alias=AliasChoices("to", "to_target", "drop_target", "end_target"))  # drag: the UI target (or locator code) the element is dropped on; `target` is where it is picked up
+    to_locator: Optional[str] = None  # filled by code from `to`
     url: Optional[str] = None  # goto: a path of the UI map (`/brands?keyword=zzqq`)
     data: Optional[str] = None  # fill / select / press: a literal, {{data.name}}, {{secret.name}} or {{unique}}
     data_source: Optional[str] = None  # set by code: user | secret | generated | unique
     note: Optional[str] = None
 
-    @field_validator("action", "target", "locator", "url", "data", "note", mode="before")
+    @field_validator("action", "target", "locator", "to", "to_locator", "url", "data", "note", mode="before")
     @classmethod
     def _text(cls, v: Any) -> Any:
         return _opt_str(v)

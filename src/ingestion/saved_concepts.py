@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional
 
 from src.config import AppSettings, get_settings
 from src.db.connection import get_connection
-from src.ingestion.git_ingestor import read_repo_lines
+from src.ingestion.git_ingestor import read_repo_lines, resolve_mirror_dir
 from src.ingestion.living_memory import _slug, _utc_now
 from src.ingestion.wiki_compiler import WikiCompiler, _git_commit_wiki
 from src.ingestion.concept_hygiene import partial_banner, relocate as relocate_span
@@ -53,7 +53,7 @@ def _mirror_dir(conn: Any, project_id: str, settings: AppSettings) -> Path:
         )
         row = cur.fetchone()
     meta = (row or {}).get("metadata") or {}
-    return Path(meta.get("mirror_dir") or (settings.raw_dir / project_id / "git_mirror"))
+    return resolve_mirror_dir(meta.get("mirror_dir"), settings.raw_dir, project_id)
 
 
 def _active_commit(conn: Any, project_id: str, snapshot_id: int, path: str) -> Optional[str]:

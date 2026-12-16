@@ -975,3 +975,25 @@ def test_a_per_row_check_needs_a_whole_number_and_a_target_and_takes_the_aliases
     codes = [(c, a, k) for c, a, k in _codes(cs, skip=()) if c == "C2"]
     assert ("C2", "A1", "assertion_incomplete") in codes
     assert not any(c == "C1" and k == "assertion_incomplete" for c, _a, k in _codes(cs, skip=()))
+
+
+def test_drag_steps_need_a_known_drop_target(repo):
+    """`drag` picks up `target` and drops it on `to`; both resolve like any step target, and `swipe` is read as `drag`."""
+    ok = _case("C1", steps=[{"action": "goto", "url": "/brands"}, {"action": "drag", "target": "T2", "to": "T1"}])
+    no_end = _case("C2", steps=[{"action": "goto", "url": "/brands"}, {"action": "drag", "target": "T2"}])
+    bad_end = _case("C3", steps=[{"action": "goto", "url": "/brands"}, {"action": "drag", "target": "T2", "to": "page.locator('#nope')"}])
+    cs = _gate(repo, [ok, no_end, bad_end])
+    codes = _codes(cs)
+    assert ("C2", "step 2", "drag_without_end") in codes
+    assert ("C3", "step 2", "target_not_found") in codes
+    assert not [c for c in codes if c[0] == "C1" and c[1] == "step 2"]
+    assert cs.cases[0].steps[1].to_locator == "page.locator('#brand_q')"
+
+    # the designer's own words for it are repaired by autofix (the design stage runs with autofix on)
+    alias = _case("C4", steps=[{"action": "goto", "url": "/brands"}, {"action": "swipe", "target": "T2", "drop_target": "T1"}])
+    brief, m = _brief(), _map()
+    cs = set_from_output(DesignerOutput.model_validate({"cases": [alias], "not_covered": []}), brief, m, {}, None)
+    cs = validate_cases(cs, brief, m, repo, _ledger(brief, m), None, autofix=True)
+    step = cs.cases[0].steps[1]
+    assert (step.action, step.to) == ("drag", "T1")
+    assert not [c for c in _codes(cs) if c[1] == "step 2"]

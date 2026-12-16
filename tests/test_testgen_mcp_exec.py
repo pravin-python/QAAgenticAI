@@ -272,7 +272,8 @@ def test_launch_args_and_env_carry_no_secret(tmp_path, monkeypatch):
 
 
 def test_the_executor_tool_allowlist_has_no_code_execution_or_file_tools():
-    for forbidden in ("browser_evaluate", "browser_run_code_unsafe", "browser_file_upload", "browser_drop", "browser_drag",
+    # browser_drag (element onto element, inside the page) is allowed on purpose: see the drag test below
+    for forbidden in ("browser_evaluate", "browser_run_code_unsafe", "browser_file_upload", "browser_drop",
                       "browser_tabs", "browser_close", "browser_network_request"):
         assert forbidden not in mx.ALLOWED_TOOLS
     assert "browser_navigate" in mx.ALLOWED_TOOLS and "browser_snapshot" in mx.ALLOWED_TOOLS
@@ -1470,3 +1471,59 @@ def test_a_count_is_never_measured_through_the_siblings_of_one_ref(tmp_path):
     r.add_call("browser_navigate", {}, {"content": [{"type": "text", "text": "### Page\n- Page URL: https://x.test/"}]})
     r.record_check("A1", "verified", 1, ref="e9", quote='button "Shop Now"')
     assert asyncio.run(r.read_layout("A1")) is None and not called
+
+
+def test_a_drag_step_reaches_the_executor_as_browser_drag_between_two_elements():
+    """The executor may drag one page element onto another; dropping files or running code stays out of reach."""
+    assert "browser_drag" in mx.ALLOWED_TOOLS and "browser_drag" in mx.ACT_TOOLS and "browser_drag" in mx.SAMPLE_AFTER
+    assert not {"browser_drop", "browser_file_upload", "browser_evaluate", "browser_run_code_unsafe"} & set(mx.ALLOWED_TOOLS)
+    case = mk_case(steps=[Step(action="goto", url="/"), Step(action="drag", target="T7", to="T5")])
+    targets = {"T7": {"name": "Polygard brand logo"}, "T5": {"name": "Blue Spot brand logo"}}
+    text, _ = mx.case_prompt(case, base_url="https://shop.test", data={}, unique="u", run_id="r", targets=targets, writes_allowed=False)
+    line = next(x for x in text.splitlines() if x.startswith("2. drag"))
+    assert "the Polygard brand logo" in line and "drop it on the Blue Spot brand logo" in line and "browser_drag" in line
+
+
+def test_the_harness_drags_in_small_mouse_moves_and_answers_with_the_page_after(tmp_path, monkeypatch):
+    """Playwright MCP's browser_drag moves the mouse once; a carousel needs several moves, so the harness does the drag itself."""
+    monkeypatch.setattr(mx, "DRAG_SETTLE_SECONDS", 0)
+    r = mx.CaseRecorder(mk_case(), workspace=tmp_path, case_dir=tmp_path / "c", redact=lambda t: t)
+    log = []
+
+    async def evaluate(*, args, tool_context=None):
+        box = {"e7": (900, 400), "e5": (300, 400)}[args["target"]]
+        log.append(("box", args["target"], "scrollIntoView" in args["function"]))
+        return {"content": [{"type": "text", "text": "### Result\n" + json.dumps(json.dumps(
+            {"x": box[0], "y": box[1], "w": 120, "h": 80, "vw": 1280, "vh": 800}))}]}
+
+    def tool(name):
+        async def call(*, args, tool_context=None):
+            log.append((name, args.get("x"), args.get("y")))
+            return {"content": [{"type": "text", "text": "### Page\n- Page URL: https://x.test/\n- button \"Next\" [ref=e9]"}]}
+        return call
+
+    r.raw.update({"browser_evaluate": evaluate, "browser_mouse_move_xy": tool("move"), "browser_mouse_down": tool("down"),
+                  "browser_mouse_up": tool("up"), "browser_snapshot": tool("snapshot")})
+    out = asyncio.run(r.stepped_drag({"startTarget": "e7", "endTarget": "e5", "startElement": "Polygard logo"}))
+    assert log[:2] == [("box", "e7", True), ("box", "e5", False)]  # the start is scrolled into view, then the end is measured
+    names = [x[0] for x in log[2:]]
+    assert names == ["move", "down", *["move"] * mx.DRAG_STEPS, "up", "snapshot"]
+    assert log[2][1:] == (900.0, 400.0) and log[-3][1:] == (300.0, 400.0)  # from the start's centre to the end's centre
+    text = out["content"][0]["text"]
+    assert text.startswith("### Note\nDragged from (900, 400) to (300, 400)") and "[ref=e9]" in text
+    assert r.in_harness is False
+
+    # an element with no box on screen: no drag by the harness (the caller runs Playwright MCP's own browser_drag)
+    async def offscreen(*, args, tool_context=None):
+        return {"content": [{"type": "text", "text": "### Result\n" + json.dumps(json.dumps(
+            {"x": 2000, "y": 400, "w": 120, "h": 80, "vw": 1280, "vh": 800}))}]}
+    r.raw["browser_evaluate"] = offscreen
+    log.clear()
+    assert asyncio.run(r.stepped_drag({"startTarget": "e7", "endTarget": "e5"})) is None and not log
+
+
+def test_the_mouse_tools_are_harness_only_and_the_browser_starts_with_them():
+    assert {"browser_mouse_move_xy", "browser_mouse_down", "browser_mouse_up"} <= set(mx.HARNESS_TOOLS)
+    assert not {"browser_mouse_move_xy", "browser_mouse_down", "browser_mouse_up", "browser_mouse_click_xy"} & set(mx.ALLOWED_TOOLS)
+    args = mx.Launch(workspace=Path("/tmp"), guard_file=Path("/tmp/g.ts")).args()
+    assert args[args.index("--caps") + 1] == "vision"

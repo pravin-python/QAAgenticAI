@@ -53,7 +53,7 @@ from src.retrieval.evidence import EvidenceLedger
 CASE_TYPES = ("functional", "negative", "boundary", "regression", "ui")
 PRIORITIES = ("high", "medium", "low")
 _PRIORITY_ALIASES = {"p1": "high", "p2": "medium", "p3": "low", "critical": "high", "normal": "medium", "minor": "low"}
-ELEMENT_ACTIONS = {"click", "fill", "select", "check", "uncheck", "hover"}
+ELEMENT_ACTIONS = {"click", "fill", "select", "check", "uncheck", "hover", "drag"}
 DATA_ACTIONS = {"fill", "select", "press"}
 NO_TARGET_KINDS = {"url_contains", "response_status"}
 # kinds whose `expected` is a literal checked against the source (accessible_name: only when an expected name is given)
@@ -71,7 +71,8 @@ ACTION_ALIASES = {"navigate": "goto", "open": "goto", "visit": "goto", "go": "go
                   "type_text": "fill", "tap": "click", "click_on": "click", "choose": "select", "select_option": "select",
                   "press_key": "press", "keypress": "press", "key": "press", "mouse_over": "hover", "mouseover": "hover",
                   "wait_for_selector": "wait_for", "wait_for_element": "wait_for", "wait_for_url": "wait_for",
-                  "waitfor": "wait_for", "back": "go_back", "refresh": "reload", "check_box": "check"}
+                  "waitfor": "wait_for", "back": "go_back", "refresh": "reload", "check_box": "check",
+                  "drag_and_drop": "drag", "drag_to": "drag", "drag_drop": "drag", "swipe": "drag", "drag_and_release": "drag"}
 DROPPED_ACTIONS = {"scroll", "scroll_to", "scroll_into_view"}  # Playwright scrolls to an element by itself
 KIND_ALIASES = {"contains": "text_contains", "has_text": "text_contains", "contains_text": "text_contains",
                 "text": "text_contains", "equals": "text_equals", "text_is": "text_equals", "url": "url_contains",
@@ -753,7 +754,7 @@ def _data_source(value: str, cx: _Ctx, case: TestCase, item: str, out: Dict[str,
 
 
 # A case runs alone in a fresh browser: nothing from an earlier case, and no page open until a step opens it.
-INTERACTION_ACTIONS = {"click", "hover", "fill", "select", "check", "uncheck", "press"}
+INTERACTION_ACTIONS = {"click", "hover", "fill", "select", "check", "uncheck", "press", "drag"}
 _UI_PARTS = (r"drawer|modal|dialog|pop-?up|popover|overlay|flyout|fly-out|mega-?menu|menu|dropdown|drop-down|panel|sidebar|"
              r"accordion|tab|tooltip|lightbox|slider|carousel|form")
 _UI_STATE = r"open(?:ed)?|expanded|visible|displayed|showing|shown|active|selected|revealed"
@@ -923,7 +924,20 @@ def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
                 note_target(t, item)
                 if s.action not in {"click", "hover"}:
                     hidden_on_load(t, item)
-        if s.action in {"click", "hover"}:
+        if s.action == "drag":
+            # a drag picks up `target` and drops it on `to`: both are elements of the page, resolved like any step target
+            if not s.to:
+                out["problems"].append(_problem(case, "drag_without_end", item, "drag needs `to`: the UI target the element "
+                                                "is dropped on (e.g. drag logo T7 onto logo T5 to swipe a carousel left)"))
+            else:
+                t_to, loc_to, problem_to = _resolve(s.to, case, cx)
+                if problem_to:
+                    out["problems"].append(_problem(case, "target_not_found", item, f"drag `to`: {problem_to}"))
+                else:
+                    s.to_locator = loc_to
+                    note_target(t_to, item)
+                    hidden_on_load(t_to, item)
+        if s.action in {"click", "hover", "drag"}:
             opened["done"] = True
         if s.action in DATA_ACTIONS:
             if s.data is None or str(s.data) == "":
@@ -1147,7 +1161,7 @@ def _say(a: Assertion) -> str:
 
 def _signature(case: TestCase) -> str:
     return json.dumps([sorted(case.preconditions), case.needs_clarification or "",
-                       [(s.action, s.locator or s.target, s.url, s.data) for s in case.steps],
+                       [(s.action, s.locator or s.target, s.to_locator or s.to, s.url, s.data) for s in case.steps],
                        sorted((a.kind, a.locator or a.target or "", _expected_str(a.expected) if a.expected is not None else "",
                                a.negate, a.count_op or "", a.after_step or 0) for a in case.assertions)], sort_keys=True, default=str)
 
@@ -1422,7 +1436,7 @@ def _autofix_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
         r"/(?:cart|checkout|order|account|wishlist|compare|review|newsletter|contact|login|register|logout)",
         re.I,
     )
-    _READ_ONLY_ACTIONS_SET = {"fill", "press", "click", "goto", "wait_for", "hover", "go_back", "reload"}
+    _READ_ONLY_ACTIONS_SET = {"fill", "press", "click", "goto", "wait_for", "hover", "drag", "go_back", "reload"}
     if case.writes_data:
         _all_read_only = all((s.action or "goto") in _READ_ONLY_ACTIONS_SET for s in case.steps)
         _has_mutating_url = any(

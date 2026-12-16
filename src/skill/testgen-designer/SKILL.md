@@ -186,7 +186,13 @@ A case for a list narrowed by a value checks the narrowing itself, not just the 
    - no fixed waits: `{"action": "wait_for", "target": "T5"}` (an element state) or `{"action": "wait_for", "url":
      "<page path>?<param>="}`; a wait of seconds is rejected (code turns it into a wait for the next target when it can).
    Actions: `goto`, `click`, `fill`, `select`, `check`, `uncheck`, `press` (`data`: a key such as `Enter`), `hover`,
-   `wait_for`, `go_back`, `reload`.
+   `drag`, `wait_for`, `go_back`, `reload`.
+   `drag` presses on `target`, moves to `to` and releases there (both are UI targets of the map): a carousel or slider
+   swipe, a range handle, a sortable item. To swipe a carousel left, drag a logo near the right edge onto one near the
+   left edge (`{"action": "drag", "target": "T7", "to": "T5"}`); to swipe right, the other way round. Then check what the
+   drag changed with the usual assertions: the logos now shown (`visible` / `hidden` / `text_contains`), the active
+   navigation dot (`attribute` `class` contains `active`), a count. Do not put a drag requirement in `not_covered` for
+   want of a drag action: there is one.
    **Every case runs alone in a fresh browser** (no page open, nothing opened by an earlier case; the executor is told not
    to create preconditions). So each case is self-contained:
    - its first step is `goto` a page of the map, always, even for a case that checks a state "after" another case;
