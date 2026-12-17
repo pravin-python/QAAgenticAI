@@ -820,6 +820,21 @@ def view_cases(ctx: Dict[str, Any]) -> None:
 # ----------------------------------------------------------------------------------------------------------------------
 # view 3: report
 # ----------------------------------------------------------------------------------------------------------------------
+def _render_screenshots(d: Path, case: Dict[str, Any], case_id: str) -> None:
+    """Show a case's screenshots: the final one, then the per-step ones (paths in `evidence` are relative to the run folder)."""
+    ev = case.get("evidence") or {}
+    final = ev.get("screenshot")
+    step_shots = ev.get("step_screenshots") or {}
+    if final and (d / final).is_file():
+        st.image(str(d / final), caption=f"{case_id} at the end of the run")
+    keys = sorted(step_shots, key=lambda x: int(x) if str(x).isdigit() else 9999)
+    shown = [(k, d / step_shots[k]) for k in keys if (d / step_shots[k]).is_file()]
+    if shown:
+        with st.expander(f"Step screenshots ({len(shown)})"):
+            for k, p in shown:
+                st.image(str(p), caption=f"{case_id} · step {k}")
+
+
 def view_report(ctx: Dict[str, Any]) -> None:
     d = ctx["run"]
     if not d:
