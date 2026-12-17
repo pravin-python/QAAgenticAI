@@ -1407,11 +1407,29 @@ def build_researcher(project_id: str, log: CallLog, provider_name: Optional[str]
 
 
 def task_prompt(task: str, url: Optional[str], kb: Dict[str, Any]) -> str:
+    live = kb.get("live_clues") or {}
+    live_note = ""
+    if live:
+        live_note = (
+            "LIVE SITE PRE-SCAN (observed directly from the target URL HTML — use this to pick the files the live site "
+            "actually renders and avoid inactive/other-theme/unused-module code):\n"
+            + json.dumps({k: v for k, v in live.items() if v not in (None, [], {})}, indent=1, ensure_ascii=False)
+            + "\n\n"
+        )
+    scope_note = (
+        "SCOPE: MAIN FLOWS ONLY. Group small UI details (placeholders, button labels, JS init attributes, internal config "
+        "settings) into the main user-facing flow requirements (keep them inside `page_should`), rather than splitting them "
+        "into separate micro-requirements. Produce as many requirements as the feature's main user behaviours require.\n\n"
+        if not kb.get("thorough")
+        else "SCOPE: THOROUGH MODE. Cover all main flows as well as granular UI/config/validation details.\n\n"
+    )
     return (
         f"TASK (written by a person):\n<<<\n{task}\n>>>\n\n"
         f"Site under test: {url or '(not given)'}\n"
         + (f"Live storefront theme: {kb['theme']}. A template in this theme (or its parent themes) wins over the same "
            "template in a parent theme or a module: cite the file this theme renders.\n" if kb.get("theme") else "")
+        + live_note
+        + scope_note
         + f"KB snapshot {kb.get('snapshot')} at commit {str(kb.get('commit') or '')[:10]}: copy citations from tool results only.\n\n"
         "Find every requirement in the task and the code behind each one, then reply with the JSON object only."
     )

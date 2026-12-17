@@ -11,8 +11,10 @@ expected value you give must come from the task or from code you read.
 
 ## What to produce
 
-1. **Requirements: one per checkable behaviour the task states.**
-   - Split "A, B and C are rejected" into three requirements.
+1. **Requirements: one per main checkable user behaviour the task states.**
+   - Split "A, B and C are rejected" into separate requirements only when each is a distinct flow or rejection outcome.
+   - In **MAIN FLOWS** scope (the default), do **not** create separate requirements for minor static attributes or implementation details (an input's placeholder text, a button's label, `data-mage-init` / JS initialization options, or internal config flags); fold those into the main flow requirement's `page_should` instead. Only split into as many requirements as the feature has genuine user-facing flows.
+   - If the prompt includes `LIVE SITE PRE-SCAN`, prefer the templates, form actions, and modules that match the live page's HTML/assets; do not invent requirements for modules/widgets absent from the live page unless the task explicitly names them.
    - `task_quote` = the exact words of the task the requirement comes from, copied character for character (a short phrase is fine).
    - Do not add requirements the task does not ask for. Set `source: "task"`.
 2. **The code behind each requirement.** It is the code the live site runs for that behaviour:
@@ -33,7 +35,7 @@ expected value you give must come from the task or from code you read.
    - A product or category page has no fixed address: write `{product_url}` or `{category_url}`.
    - A page is where the customer **sees** the form or text, not the URL the form posts to. A form's `action` URL (its controller implements `HttpPostActionInterface`) goes in `page_should.contain`, not in `pages`. A form in the header or footer is on every page: use `"/"`.
    - A Magento action named by a PHP reserved word lives in `<Name>Action.php`: `/newsletter/subscriber/new/` is `Controller/Subscriber/NewAction.php`.
-5. **`not_ui_testable`:** parts of the task no storefront page reaches (cron jobs, emails sent in the background, admin-only config), each with the reason.
+5. **`not_ui_testable`:** parts of the **task** no storefront page reaches (cron jobs, emails sent in the background, admin-only config), each with the reason. Do **not** invent background/email/cron items that the task did not ask for.
 
 ## A click that opens, closes or toggles something
 
@@ -87,7 +89,7 @@ The task may end with a part headed `Expected behaviour (written by the user):`.
 | Who calls or wraps a class | `graph('plugins_for' \| 'preference_for' \| 'callers', target)` |
 | Config defaults (min length, required flags) | `search` for the config path, then `read_source` on `etc/config.xml` |
 | The message of each client-side rule on a form field | `form_rules(rules="required, validate-email, ...")` |
-| Core Magento code (not always in search) | `read_source(ref="vendor/magento/module-<name>/...")` reads any file of the repository |
+| Core Magento code (not always in search or `query_facts('endpoints')`) | `read_source(ref="vendor/magento/module-<name>/...")` reads any file of the repository directly; if `LIVE SITE PRE-SCAN` shows `resolved_form_routes`, read the `controller` path it gives instead of guessing another module |
 
 You have a limited number of tool calls. Spend them on reading the code behind each requirement, not on broad searches.
 

@@ -28,7 +28,55 @@ RERANK_ATTEMPTS = 2  # one retry before falling back to the fusion order
 CANDIDATE_POOL = int(os.getenv("SEARCH_CANDIDATE_POOL", "50") or 50)
 ENUM_CANDIDATE_POOL = int(os.getenv("SEARCH_ENUM_CANDIDATE_POOL", "150") or 150)
 RERANK_RETRY_DELAY_S = 0.8
-_NAMES_INACTIVE = re.compile(r"(\bold\b|backup|\bbak\b|view---|dot[- ]?folder|\.[A-Za-z]\w+/)", re.IGNORECASE)
+_NAMES_INACTIVE = re.compile(r"(\bold\b|backup|\bbak\b|view---|dot[- ]?folder|view_preprocessed|pub/static|\.[A-Za-z]\w+/)", re.IGNORECASE)
+_DESIGN_THEME_PATH = re.compile(r"^app/design/frontend/([A-Za-z0-9_]+/[A-Za-z0-9_]+)/")
+_TEST_CODE_PATH = re.compile(r"(?:^|/)(?:dev/tests|Tests?|MFTF)(?:/|$)|Test\.php$", re.I)
+_ADMIN_CODE_PATH = re.compile(r"(?:^|/)(?:adminhtml|Controller/Adminhtml|etc/adminhtml|lib/web/mage/backend)(?:/|$)", re.I)
+_QUERY_WANTS_TEST = re.compile(r"\b(?:test|tests|testing|mftf|phpunit|testsuite|acceptance|integration)\b", re.I)
+_QUERY_WANTS_ADMIN = re.compile(r"\b(?:admin|adminhtml|backend|system\.xml|acl|backoffice)\b", re.I)
+
+
+def _active_theme_chain(project_id: str, settings: Optional[AppSettings] = None) -> set:
+    """Lower-cased live theme + its theme.xml parent chain for `project_id`, or empty set when unconfigured."""
+    try:
+        from src.qa_gen.agentic.context_checks import RepoAtCommit
+        from src.qa_gen.agentic.themes import chain, configured_theme
+
+        live = configured_theme(project_id)
+        if not live:
+            return set()
+        s = settings or get_settings()
+        mirror = getattr(s, "raw_dir", None)
+        mirror = (mirror / project_id / "git_mirror") if mirror else None
+        if mirror and mirror.exists():
+            names = chain(live, RepoAtCommit(mirror, "", worktree_is_commit=True))
+            if names:
+                return {n.lower() for n in names}
+        return {live.lower()}
+    except Exception:
+        return set()
+
+
+def _demote_reason(path: Optional[str], query: str, module_roots_map: Dict[str, Dict[str, Any]],
+                   active_themes: set) -> Optional[str]:
+    """Generic project-independent reason to rank a KB file below live storefront code unless the query asks for it."""
+    p = (path or "").split("::")[0].replace("\\", "/").lstrip("./")
+    if not p:
+        return None
+    q_low = (query or "").lower()
+    q_compact = q_low.replace(" ", "")
+    mod = disabled_module_for(p, module_roots_map)
+    if mod and mod.lower() not in q_compact and mod.split("_", 1)[-1].lower() not in q_compact:
+        return f"disabled_module:{mod}"
+    if active_themes:
+        tm = _DESIGN_THEME_PATH.match(p)
+        if tm and tm.group(1).lower() not in active_themes and tm.group(1).lower() not in q_low:
+            return f"inactive_theme:{tm.group(1)}"
+    if _TEST_CODE_PATH.search(p) and not _QUERY_WANTS_TEST.search(query or ""):
+        return "test_code"
+    if _ADMIN_CODE_PATH.search(p) and not _QUERY_WANTS_ADMIN.search(query or ""):
+        return "admin_code"
+    return None
 
 
 # `path/File.php::Vendor\\Module\\Helper\\Data::method` in a context prefix is refused by the provider's content-safety filter
@@ -856,17 +904,26 @@ def _hybrid_search_core(
                 prefetch = kept_ids
             else:
                 excluded_inactive = 0
+        rerank_query = rewritten or query
+        active_themes = _active_theme_chain(project_id, settings)
+        # Rank live storefront candidates ahead of disabled modules, inactive themes, tests and adminhtml BEFORE cutting
+        # pool_size and rerank_pool so noise files cannot crowd out live code.
+        pre_demote = {
+            uid for uid in prefetch
+            if by_id.get(uid) is not None and _demote_reason(by_id[uid].get("symbol_or_path"), rerank_query, module_roots_map, active_themes)
+        }
+        if pre_demote and len(pre_demote) < len(prefetch):
+            prefetch = [uid for uid in prefetch if uid not in pre_demote] + [uid for uid in prefetch if uid in pre_demote]
         fused_ids = prefetch[:pool_size]
         ordered_units = [by_id[uid] for uid in fused_ids if uid in by_id]
 
         # Cross-Encoder Reranking over top candidates
         t_rerank = time.perf_counter()
         reranker = registry.get_reranker()
-        rerank_query = rewritten or query
         rerank_used = f"{reranker.provider_name}:{reranker.model_name}"
         cap_wiki = unit_types is None
-        # Rerank a wider pool than top_k so the wiki cap can drop chunks without starving results.
-        rerank_pool = min(len(ordered_units), top_k * 2 if cap_wiki else top_k)
+        # Rerank a wider pool than top_k so wiki caps and post-rerank demotions never starve live results.
+        rerank_pool = min(len(ordered_units), max(top_k * 3, 20))
         retrieval_warning: Optional[str] = None
         passages = [
             f"{_rerank_prefix(u.get('context_prefix'))}\n{u['content'][:3500]}".strip()
@@ -893,15 +950,10 @@ def _hybrid_search_core(
                 "Treat a missing item as 'not found yet', not as 'does not exist', and cross-check with query_facts / graph."
             )
             ranked_pairs = [(u, rrf_scores[u["unit_id"]]) for u in ordered_units[:rerank_pool]]
-        # code of a module that app/etc/config.php disables is not live: rank it below live code unless the question names the module
-        off_ids = {}
-        for u, _s in ranked_pairs:
-            mod = disabled_module_for((u.get("symbol_or_path") or "").split("::")[0], module_roots_map)
-            if mod:
-                off_ids[u["unit_id"]] = mod
-        q_low = (rerank_query or "").lower().replace(" ", "")
-        named = {m for m in set(off_ids.values()) if m.lower() in q_low or m.split("_", 1)[-1].lower() in q_low}
-        demote = {uid for uid, m in off_ids.items() if m not in named}
+        demote = {
+            u["unit_id"] for u, _s in ranked_pairs
+            if _demote_reason(u.get("symbol_or_path"), rerank_query, module_roots_map, active_themes)
+        }
         if demote and len(demote) < len(ranked_pairs):
             ranked_pairs = [p for p in ranked_pairs if p[0]["unit_id"] not in demote] + [p for p in ranked_pairs if p[0]["unit_id"] in demote]
         rerank_ms = round((time.perf_counter() - t_rerank) * 1000.0, 2)

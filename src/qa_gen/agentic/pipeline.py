@@ -60,6 +60,7 @@ def run_task_pipeline(project_id: str, url: str, task: str, expected: str = "", 
                       report: Optional[Callable[[str, Dict[str, Any]], None]] = None,
                       execute: bool = False, auth: Optional[str] = None, allow_hosts: Sequence[str] = (),
                       probe: bool = True,
+                      thorough: bool = False,
                       after_context: Optional[Callable[[Path, Any], None]] = None) -> Dict[str, Any]:
     """Run stages 1-4 one after another (and stage 5 when `execute`, against `url`, with the login profile `auth` and the
     extra hosts `allow_hosts`). Between explore and design the live probe (read-only: it loads the pages, never clicks a
@@ -110,9 +111,19 @@ def run_task_pipeline(project_id: str, url: str, task: str, expected: str = "", 
                 report(name, res)
 
         with stage_logger("context", stage_no["context"], n_stages, tally=tally):
+            import inspect
+
+            ctx_kwargs: Dict[str, Any] = {}
+            sig = inspect.signature(run_task_context)
+            if "probe" in sig.parameters:
+                ctx_kwargs["probe"] = probe
+            if "allow_hosts" in sig.parameters:
+                ctx_kwargs["allow_hosts"] = tuple(allow_hosts or ())
+            if "thorough" in sig.parameters:
+                ctx_kwargs["thorough"] = thorough
             step("context", run_task_context(project_id, text, url, run_id, out_base,
                                              stage_provider("context", provider_name),
-                                             stage_model("context", model_name), theme))
+                                             stage_model("context", model_name), theme, **ctx_kwargs))
         d = Path(done["context"]["run_dir"])
         if after_context and done["context"].get("brief") is not None and not (done["context"]["brief"].stage or {}).get("failed"):
             from src.qa_gen.agentic.context_stage import write_brief

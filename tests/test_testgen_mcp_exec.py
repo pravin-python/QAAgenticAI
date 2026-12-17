@@ -1602,3 +1602,30 @@ def test_the_mouse_tools_are_harness_only_and_the_browser_starts_with_them():
     assert not {"browser_mouse_move_xy", "browser_mouse_down", "browser_mouse_up", "browser_mouse_click_xy"} & set(mx.ALLOWED_TOOLS)
     args = mx.Launch(workspace=Path("/tmp"), guard_file=Path("/tmp/g.ts")).args()
     assert args[args.index("--caps") + 1] == "vision"
+
+
+def test_local_record_step_captures_per_step_screenshots_and_writes_evidence(tmp_path):
+    case = mk_case(steps=[Step(action="goto", url="/"), Step(action="click", target="T1")])
+    case_dir = tmp_path / "artifacts" / "C1"
+    r = mx.CaseRecorder(case, workspace=tmp_path, case_dir=case_dir, redact=lambda t: t)
+    r.add_call("browser_navigate", {"url": "https://x.test/"}, {"content": [{"type": "text", "text": "### Page\n- Page URL: https://x.test/"}]})
+    shot_n = {"n": 0}
+
+    async def take_shot(*, args, tool_context=None):
+        shot_n["n"] += 1
+        rel = f"shot-{shot_n['n']}.png"
+        (tmp_path / rel).write_bytes(b"PNGDATA" + str(shot_n["n"]).encode())
+        return {"content": [{"type": "text", "text": f"### Result\n- [Screenshot]({rel})"}]}
+
+    r.raw["browser_take_screenshot"] = take_shot
+    rec_step = next(fn for fn in r.local_tools() if fn.__name__ == "record_step")
+    out1 = asyncio.run(rec_step(1, "done", 1))
+    out2 = asyncio.run(rec_step(2, "done", 1))
+    assert out1["ok"] and out2["ok"]
+    assert r.step_screenshots == {1: "step_01.png", 2: "step_02.png"}
+    judged = {"verdict": "pass", "reason": "ok", "confidence": "high", "failed_step": None, "failed_asserts": [],
+              "steps": [{"i": 1, "action": "goto", "ok": True}, {"i": 2, "action": "click", "ok": True}], "asserts": []}
+    ev = mx._write_case_files(case_dir, case, r, judged, {}, [], lambda t: t)
+    assert ev["step_screenshots"] == {"1": "artifacts/C1/step_01.png", "2": "artifacts/C1/step_02.png"}
+    assert ev["screenshot"] == "artifacts/C1/screenshot.png"
+    assert (case_dir / "step_01.png").is_file() and (case_dir / "step_02.png").is_file()

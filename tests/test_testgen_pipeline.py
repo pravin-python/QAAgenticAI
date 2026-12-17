@@ -191,3 +191,15 @@ def test_after_context_changes_the_brief_before_the_next_stage_and_it_is_saved(t
     res = pl.run_task_pipeline("car", "https://shop.example", "Check", probe=False, after_context=hook)
     assert "stopped_after" not in res  # the hook's requirement keeps the chain going
     assert [r["id"] for r in seen[0]["requirements"]] == ["[OBS-1]"] and seen[0]["requirements"][0]["live"] == {"by": "browse"}
+
+
+def test_cli_thorough_flag_defaults_false_and_forwards_true(monkeypatch):
+    import src.cli_qa as cli
+    from src.cli import app
+
+    seen = []
+    monkeypatch.setattr(pl, "run_task_pipeline", lambda *a, **k: seen.append(k.get("thorough")) or {"run_dir": "/tmp/run"})
+    monkeypatch.setattr(cli, "tool_list_projects", lambda: {"projects": [{"project_id": "car"}]})
+    r1 = CliRunner().invoke(app, ["testgen", "--url", "https://shop.example", "--project", "car", "--task", "x", "--expected", ""])
+    r2 = CliRunner().invoke(app, ["testgen", "--url", "https://shop.example", "--project", "car", "--task", "x", "--expected", "", "--thorough"])
+    assert r1.exit_code == 0 and r2.exit_code == 0 and seen == [False, True]

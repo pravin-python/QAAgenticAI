@@ -133,7 +133,8 @@ def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40] or "run"
 
 
-def start_job(project: str, url: str, task: str, expected: str, *, execute: bool, probe: bool, judge: bool, allow_host: bool) -> Dict[str, Any]:
+def start_job(project: str, url: str, task: str, expected: str, *, execute: bool, probe: bool, judge: bool, allow_host: bool,
+              thorough: bool = False) -> Dict[str, Any]:
     from src.qa_gen.agentic.pipeline import check_url  # the CLI's own URL check
 
     url = check_url(url)
@@ -146,6 +147,8 @@ def start_job(project: str, url: str, task: str, expected: str, *, execute: bool
     cmd = [sys.executable, str(ROOT / "qa_kb.py"), "testgen", f"--url={url}", f"--task={task}", f"--expected={expected.strip()}",
            f"--project={project}", f"--run-id={run_id}", "--execute" if execute else "--no-execute",
            "--probe" if probe else "--no-probe"]
+    if thorough:
+        cmd.append("--thorough")
     if not judge:
         cmd.append("--no-judge")
     if allow_host:
@@ -156,7 +159,7 @@ def start_job(project: str, url: str, task: str, expected: str, *, execute: bool
         proc = subprocess.Popen(["bash", "-c", '"$@"; echo $? > "$0"', str(stem.with_suffix(".exit")), *cmd], cwd=ROOT, env=env,
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     meta = {"project": project, "run_id": run_id, "url": url, "task": task, "expected": expected.strip(), "pid": proc.pid,
-            "started": time.time(), "execute": execute, "probe": probe, "judge": judge, "stem": str(stem)}
+            "started": time.time(), "execute": execute, "probe": probe, "judge": judge, "thorough": thorough, "stem": str(stem)}
     stem.with_suffix(".json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
     _procs()[stem.name] = proc
     return meta
@@ -326,6 +329,15 @@ def view_projects(ctx: Dict[str, Any]) -> None:
         expected = st.text_area("Expected behaviour", height=90, key=f"expected_{project}",
                                 placeholder="A query with no match shows 'Your search returned no results.'",
                                 help="What should happen? Optional, but test cases may quote it as their expected result.")
+        mode_choice = st.radio(
+            "Test scope",
+            ["Main mode (core flows only)", "Thorough mode (--thorough: full suite + accessibility & minor UI)"],
+            index=0,
+            horizontal=True,
+            key=f"scope_{project}",
+            help="Main mode focuses only on the main functional and negative user flows. Thorough mode adds accessibility, keyboard, boundary and minor UI checks.",
+        )
+        thorough = mode_choice.startswith("Thorough")
         with st.expander("Options"):
             execute = st.checkbox("Run the approved cases in a browser", value=True,
                                   help="Off: stop after the cases are written (no report).")
@@ -339,7 +351,8 @@ def view_projects(ctx: Dict[str, Any]) -> None:
         st.info("A run for this project is in progress; wait for it or stop it below.")
     if go:
         try:
-            meta = start_job(project, url, task, expected, execute=execute, probe=probe, judge=judge, allow_host=allow_host)
+            meta = start_job(project, url, task, expected, execute=execute, probe=probe, judge=judge, allow_host=allow_host,
+                             thorough=thorough)
         except ValueError as exc:
             st.error(str(exc))
         else:
@@ -389,7 +402,37 @@ def live_job_panel(stem_name: str, where: str) -> None:
     panel()
 
 
-def render_case(c: Dict[str, Any], v: Optional[Dict[str, Any]] = None, links: Optional[List[str]] = None) -> None:
+def _safe_artifact(run_dir: Optional[Path], rel_path: Optional[str]) -> Optional[Path]:
+    if not run_dir or not rel_path:
+        return None
+    p = (run_dir / rel_path).resolve()
+    if p.is_relative_to(run_dir.resolve()) and p.is_file():
+        return p
+    return None
+
+
+def _render_screenshots(run_dir: Optional[Path], exec_row: Optional[Dict[str, Any]], cid: str) -> None:
+    if not run_dir or not exec_row:
+        return
+    ev = exec_row.get("evidence") or {}
+    step_shots = ev.get("step_screenshots") or {}
+    rendered_steps = []
+    for sk in sorted(step_shots, key=lambda x: int(x) if str(x).isdigit() else 9999):
+        p = _safe_artifact(run_dir, step_shots[sk])
+        if p is not None:
+            rendered_steps.append((sk, p))
+    if rendered_steps:
+        st.markdown("**Step screenshots**")
+        cols = st.columns(min(3, len(rendered_steps)))
+        for idx, (sk, p) in enumerate(rendered_steps):
+            cols[idx % len(cols)].image(str(p), caption=f"{cid} · Step {sk}", width="stretch")
+    final_shot = _safe_artifact(run_dir, ev.get("screenshot"))
+    if final_shot is not None and not rendered_steps:
+        st.image(str(final_shot), caption=f"{cid} at the end of the run")
+
+
+def render_case(c: Dict[str, Any], v: Optional[Dict[str, Any]] = None, links: Optional[List[str]] = None,
+                run_dir: Optional[Path] = None) -> None:
     """One case: status, question, preconditions, steps, expected results, the judge's and the gates' findings, the result."""
     status = (c.get("review") or {}).get("status", "?")
     user = ((c.get("review") or {}).get("user_decision") or {}).get("decision")
@@ -423,6 +466,7 @@ def render_case(c: Dict[str, Any], v: Optional[Dict[str, Any]] = None, links: Op
     if v:
         label, colour = VERDICTS.get(v.get("verdict"), (v.get("verdict"), "gray"))
         st.markdown(f"**Result:** :{colour}[{label}]" + (f" — {v['reason']}" if v.get("reason") else ""))
+        _render_screenshots(run_dir, v, str(c.get("id") or ""))
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -466,7 +510,7 @@ def view_cases(ctx: Dict[str, Any]) -> None:
 
     for c in shown:
         with st.expander(f"{c['id']} · {c['title']}"):
-            render_case(c, verdicts.get(c["id"]))
+            render_case(c, verdicts.get(c["id"]), run_dir=d)
 
     if cs.get("not_covered"):
         with st.expander(f"Requirements without a case ({len(cs['not_covered'])})"):
@@ -503,12 +547,14 @@ def view_report(ctx: Dict[str, Any]) -> None:
     st.dataframe(pd.DataFrame([{"Case": c["id"], "Result": VERDICTS.get(c["verdict"], (c["verdict"],))[0], "Title": c["title"],
                                 "Why": c.get("reason") or ""} for c in results]), hide_index=True, width="stretch")
 
-    with_evidence = [c for c in results if c["verdict"] not in ("pass", "skipped")]
+    with_evidence = [c for c in results if c["verdict"] != "skipped" and (
+        c["verdict"] != "pass" or (c.get("evidence") or {}).get("screenshot") or (c.get("evidence") or {}).get("step_screenshots")
+    )]
     if with_evidence:
-        st.markdown("**Details of cases that did not pass**")
+        st.markdown("**Case details & screenshots**")
     for c in with_evidence:
         label, colour = VERDICTS.get(c["verdict"], (c["verdict"], "gray"))
-        with st.expander(f"{c['id']} · {c['title']}"):
+        with st.expander(f"{c['id']} · {c['title']} ({label})"):
             st.markdown(f":{colour}[{label}] — {c.get('reason') or ''}")
             if c.get("failed_step"):
                 st.markdown("**Failed step**")
@@ -517,9 +563,7 @@ def view_report(ctx: Dict[str, Any]) -> None:
                 st.markdown(f"- :red[{fa if isinstance(fa, str) else json.dumps(fa, ensure_ascii=False)}]")
             for h in c.get("hints") or []:
                 st.markdown(f"- {h}")
-            shot = (c.get("evidence") or {}).get("screenshot")
-            if shot and (d / shot).resolve().is_relative_to(d.resolve()) and (d / shot).is_file():
-                st.image(str(d / shot), caption=f"{c['id']} at the end of the run")
+            _render_screenshots(d, c, str(c.get("id") or ""))
 
     st.divider()
     report = d / "report.md"
@@ -826,7 +870,7 @@ def review_run(project: str, d: Path, busy: bool) -> None:
         st.rerun()
     for c in cases:
         with st.expander(f"{c['id']} · {c['title']}"):
-            render_case(c, verdicts.get(c["id"]), links.get(c["id"]))
+            render_case(c, verdicts.get(c["id"]), links.get(c["id"]), run_dir=d)
     if meta.get("links", {}).get("not_kept"):
         st.caption("Catalogue checks / behaviours no requirement kept: " + ", ".join(meta["links"]["not_kept"]))
 
@@ -863,7 +907,7 @@ def previous_section(project: str, d: Path, meta: Dict[str, Any]) -> None:
         st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
     for run, c, v, ln in details:
         with st.expander(f"{run} · {c.get('id')} · {c.get('title')}"):
-            render_case(c, v, ln)
+            render_case(c, v, ln, run_dir=OUT / project / run)
 
 
 def changes_section(meta: Dict[str, Any]) -> None:

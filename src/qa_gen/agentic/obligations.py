@@ -265,15 +265,30 @@ class PlanResult(list):
 last_plan_dropped: List[Obligation] = []  # the `dropped` of the last plan() call (same as its result's .dropped)
 
 
-def plan(brief: Any, m: Any, facts: Optional[Sequence[Any]], test_data: Optional[Dict[str, Any]] = None) -> PlanResult:
+_LIMIT_IN_TEXT = re.compile(r"\b(min(?:imum)?|max(?:imum)?|length|chars?|characters?|digits?|limit|at\s+least|at\s+most|between\s+\d+)\b", re.I)
+
+
+def _wants_boundary_in_main(r: Any) -> bool:
+    """In main mode, only plan boundary pairs when the requirement/task text actually mentions a limit or length."""
+    text = f"{_get(r, 'text') or ''} {_get(r, 'task_quote') or ''}"
+    return bool(_LIMIT_IN_TEXT.search(text))
+
+
+def plan(brief: Any, m: Any, facts: Optional[Sequence[Any]], test_data: Optional[Dict[str, Any]] = None,
+         *, thorough: Optional[bool] = None) -> PlanResult:
     """Test obligations of every requirement of `brief` (ContextBrief or dict), from the map `m` (UiMap, dict or None)
     and the harvested `facts`. Deterministic: the same inputs give the same obligations, ids and order. The result is a
-    list; its `.dropped` (and the module's `last_plan_dropped`) holds what did not fit either cap."""
+    list; its `.dropped` (and the module's `last_plan_dropped`) holds what did not fit either cap.
+    In main mode (`thorough=False`), only core functional/negative flows (and explicitly mentioned boundaries) are planned;
+    accessibility, state, toggle-reveals and unrequested boundary checks are skipped unless `thorough=True`."""
     global last_plan_dropped
     reqs = list(_get(brief, "requirements") or [])
     order = {_get(r, "id"): i for i, r in enumerate(reqs)}
     fl = _facts(facts)
     targets = list(_get(m, "targets") or []) if m is not None else []
+    kb = _get(brief, "kb") or {}
+    if thorough is None:
+        thorough = bool(kb["thorough"]) if isinstance(kb, dict) and "thorough" in kb else True
     change_mode = (_get(brief, "mode") or "") == "change"
     data_names = sorted(((test_data or {}).get("data") or {}).keys())
     fields_of = {rid: {_get(t, "id") for t in targets if _get(t, "kind") == "field" and rid in (_get(t, "requirement_ids") or [])}
@@ -299,12 +314,16 @@ def plan(brief: Any, m: Any, facts: Optional[Sequence[Any]], test_data: Optional
         if change_mode or _get(r, "source") == "change" or _get(r, "changed"):
             must.append([_regression(r, rt, rf)])
         must += negatives
-        must += _boundaries(r, rt, rf, order, fields_of)
+        if thorough or _wants_boundary_in_main(r):
+            must += _boundaries(r, rt, rf, order, fields_of)
         taken = set(claimed)  # this requirement's own ui claims count only for what survives the caps
-        should: List[List[Obligation]] = _states(r, rt, rf) + _toggles(r, rt, taken)
-        name_must, name_should = _accessibility(r, rt, rf, taken)
-        must += name_must
-        should += name_should
+        if thorough:
+            should: List[List[Obligation]] = _states(r, rt, rf) + _toggles(r, rt, taken)
+            name_must, name_should = _accessibility(r, rt, rf, taken)
+            must += name_must
+            should += name_should
+        else:
+            should = []
         kept_must, over_groups = _cap(must, MAX_MUST, _MUST_ORDER)
         over, dropped_must = _cap(over_groups, MAX_SHOULD, {})  # whole groups, best first
         for o in over:  # past the cap a must obligation is still asked for, as should (not dropped silently)
@@ -750,13 +769,13 @@ def _toggles(r: Any, rt: List[Any], claimed: set) -> List[List[Obligation]]:
     rid = _get(r, "id")
     out: List[List[Obligation]] = []
     for t in rt:
+        tid = _get(t, "id")
         nav = [s for s in (_get(t, "navigation") or []) if _CLICKY.match(s) and not _OTHER_PAGE.search(s)]
-        key = ("toggle", nav[0].lower()) if nav else None
+        trigger = sorted(set(_TARGET_REF.findall(" ".join(nav + list(_get(t, "state") or [])))) - {tid}, key=_id_key)
+        key = ("toggle", tuple(trigger) if trigger else nav[0].lower(), _get(t, "page")) if nav else None
         if not nav or key in claimed:
             continue
         claimed.add(key)
-        tid = _get(t, "id")
-        trigger = sorted(set(_TARGET_REF.findall(" ".join(nav + list(_get(t, "state") or [])))) - {tid}, key=_id_key)
         out.append([Obligation(requirement_id=rid, type="ui", kind="toggle_reveals", level="should",
                                title=f"UI: {nav[0]} reveals {_get(t, 'name') or tid}", target_ids=trigger + [tid],
                                page=_get(t, "page"), hints=[f"before: {tid} is hidden", f"{nav[0]}", f"after: {tid} is visible"],

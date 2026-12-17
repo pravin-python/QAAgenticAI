@@ -9,11 +9,6 @@ projects:
     sites: [https://mycarspares.co.uk]   # URLs of this project's site; `qa_kb.py testgen` picks the project from them
     execute:
       allowed_hosts: [mycarspares.co.uk]
-  mycarspares:
-    theme: Mgs/unero
-    sites: [https://mycarspares.co.uk]
-    execute:
-      allowed_hosts: [mycarspares.co.uk]
     # the owner-approved site: runs may open it without --allow-host (destructive clicks and data writes stay blocked)
     # Optional: how `testgen-execute` (stage 5) runs the cases of this project. Every key is optional; the defaults are the safe
     # ones. Uncomment and set it ONLY for an environment you may test (staging or a local copy), never to point tests at

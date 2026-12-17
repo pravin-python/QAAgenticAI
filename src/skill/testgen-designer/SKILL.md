@@ -69,8 +69,10 @@ A value computed at run time (a total, a discount) is `derived`: `{"formula": "s
 
 Write a case for every `must` obligation and name it in the case's `covers` (`"covers": ["R1.positive_flow.1"]`). One case
 may cover several obligations when one run checks them all (for a requirement that is itself about an error or empty
-message, one negative case can cover its `positive_flow` and its message obligation). Write the `should` ones when you
-can. An obligation that cannot be tested on the site goes to `not_covered` as one entry per obligation: `requirement_id`
+message, one negative case can cover its `positive_flow` and its message obligation). In **MAIN MODE** (when no `should`
+obligations are planned or the prompt asks for main flows only), do **not** write extra standalone cases for minor UI
+details — fold basic visibility/label/placeholder assertions into the main `functional` cases. In **THOROUGH MODE**, write
+the `should` obligations when you can. An obligation that cannot be tested on the site goes to `not_covered` as one entry per obligation: `requirement_id`
 is its requirement, `obligation_id` the obligation, and the reason starts with that id
 (`{"requirement_id": "R3", "obligation_id": "R3.limit_above.1", "reason": "R3.limit_above.1: <why>"}`). Such an entry
 explains that obligation only, never the whole requirement; leave out `obligation_id` (or write `"*"`) only when the WHOLE

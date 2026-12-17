@@ -59,6 +59,104 @@ def _tokens(target: Any) -> List[str]:
     return out[:6]
 
 
+_THEME_ASSET_RE = re.compile(r"/static/(?:version\d+/)?frontend/([A-Za-z0-9_]+/[A-Za-z0-9_]+)/")
+_FORM_RE = re.compile(r"<form\b([^>]*)>(.*?)</form>", re.I | re.S)
+_ATTR_RE = re.compile(r"""([a-zA-Z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+_CTRL_RE = re.compile(r"<(input|button|select|textarea)\b([^>]*)>", re.I)
+_CONTAINER_CLASS_RE = re.compile(r'\bclass\s*=\s*["\']([^"\']+)["\']', re.I)
+
+
+def _attrs(raw: str) -> Dict[str, str]:
+    return {m.group(1).lower(): (m.group(2) if m.group(2) is not None else m.group(3) or "") for m in _ATTR_RE.finditer(raw or "")}
+
+
+def _action_signature(action: str, method: str) -> Tuple[str, str]:
+    """Generic form action signature: collapses per-item IDs/tokens (`.../product/1327/`, `/uenc/.../`) so repeating
+    product-card/list forms never crowd out header, search, login or newsletter forms."""
+    p = urlsplit(action or "").path or "/"
+    p = re.sub(r"/uenc/[^/]+", "/uenc/<tok>", p)
+    p = re.sub(r"/\d+(?=/|$)", "/<id>", p)
+    return (method or "get").lower(), p.rstrip("/") or "/"
+
+
+def _parse_live_html(raw: str, safe_url: str) -> Dict[str, Any]:
+    themes_seen: Dict[str, int] = {}
+    for m in _THEME_ASSET_RE.finditer(raw):
+        t = m.group(1)
+        themes_seen[t] = themes_seen.get(t, 0) + 1
+    forms: List[Dict[str, Any]] = []
+    seen_sigs: set = set()
+    for fm in _FORM_RE.finditer(raw):
+        fa = _attrs(fm.group(1))
+        sig = _action_signature(fa.get("action") or "", fa.get("method") or "get")
+        fid = (fa.get("id") or "").strip()
+        # Keep unique forms (by action signature, or distinct non-numbered id) so repeating item forms appear once.
+        id_base = re.sub(r"[-_]\d+$", "", fid)
+        sig_key = (sig[0], sig[1], id_base)
+        if sig_key in seen_sigs:
+            continue
+        seen_sigs.add(sig_key)
+        ctrls = []
+        for cm in _CTRL_RE.finditer(fm.group(2)):
+            ca = _attrs(cm.group(2))
+            if ca.get("type", "").lower() == "hidden" and ca.get("name") in ("form_key", "uenc"):
+                continue
+            item = {k: ca[k] for k in ("id", "name", "type", "placeholder", "title", "class") if ca.get(k)}
+            if item:
+                item["tag"] = cm.group(1).lower()
+                ctrls.append(item)
+        entry: Dict[str, Any] = {k: fa[k] for k in ("id", "action", "method", "class") if fa.get(k)}
+        if ctrls:
+            entry["controls"] = ctrls[:6]
+        if entry:
+            forms.append(entry)
+    # Sort so named forms and GET forms (e.g. search, filter, login) appear first if capped at 15.
+    forms.sort(key=lambda f: (0 if f.get("id") else 1, 0 if (f.get("method") or "get").lower() == "get" else 1))
+    forms = forms[:15]
+    markers: Dict[str, int] = {}
+    for cm in _CONTAINER_CLASS_RE.finditer(raw):
+        for tok in cm.group(1).split():
+            tl = tok.lower()
+            if any(p in tl for p in ("carousel", "slider", "brand", "search", "instant", "mgs-", "owl-", "minicart", "swatch")):
+                markers[tok] = markers.get(tok, 0) + 1
+    top_markers = [k for k, _ in sorted(markers.items(), key=lambda kv: (-kv[1], kv[0]))[:20]]
+    return {
+        "url": safe_url,
+        "themes_seen": [k for k, _ in sorted(themes_seen.items(), key=lambda kv: (-kv[1], kv[0]))],
+        "forms": forms,
+        "notable_classes": top_markers,
+        "has_instantsearch_markup": "instantsearch" in raw.lower() or "mgs-instant" in raw.lower(),
+    }
+
+
+def prescan_live_page(url: Optional[str], project_id: str, allow_hosts: Sequence[str] = (),
+                      timeout_s: float = 8.0) -> Dict[str, Any]:
+    """Lightweight read-only HTML pre-scan before Stage 1 (no browser launch, never raises).
+    Collects the live storefront theme from `/static/.../frontend/<Vendor>/<theme>/`, deduplicated `<form>` actions &
+    controls, and notable widget/component class tokens so Stage 1 cites the files the live page actually renders."""
+    if not url:
+        return {}
+    try:
+        import urllib.request
+        from urllib.parse import urlsplit
+
+        from src.execution.browser_session import validate_target_url
+        from src.qa_gen.agentic.exec_data import load_exec_settings
+
+        configured = list(getattr(load_exec_settings(project_id), "allowed_hosts", None) or [])
+        hosts = sorted({h.strip().lower() for h in [*configured, *allow_hosts] if h and h.strip()})
+        safe_url = validate_target_url(url, hosts)
+        req = urllib.request.Request(safe_url, headers={"User-Agent": "Mozilla/5.0 QAAgenticAI-Prescan/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # noqa: S310 - validated by validate_target_url
+            final_url = resp.geturl()
+            if urlsplit(final_url).hostname != urlsplit(safe_url).hostname and (urlsplit(final_url).hostname or "").lower() not in hosts:
+                return {}
+            raw = resp.read(750_000).decode("utf-8", errors="replace")
+    except Exception:  # noqa: BLE001 - best-effort helper; offline/blocked environments skip cleanly
+        return {}
+    return _parse_live_html(raw, safe_url)
+
+
 _QUOTED = re.compile(r'"([^"\n]{2,60})"|\u201c([^\u201d\n]{2,60})\u201d')
 MAX_LABELS_PER_PAGE = 10
 

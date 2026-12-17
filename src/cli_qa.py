@@ -655,6 +655,7 @@ def cmd_testgen(
     allow_host: Optional[list[str]] = typer.Option(None, "--allow-host", help="A host other than localhost the run may use (repeatable; production hosts are refused unless listed)"),
     auth: str = typer.Option("", "--auth", help="Name of a login profile in the test-data file"),
     probe: bool = typer.Option(True, "--probe/--no-probe", help="Check the UI map on the live site before design (read-only page visits; also with --no-execute). Default: yes."),
+    thorough: bool = typer.Option(False, "--thorough", help="Generate the full thorough suite (accessibility, boundaries, keyboard and minor UI cases) instead of main flows only."),
 ) -> None:
     """Test generation from a task, all 6 stages in one go: asks for the URL, the task and the expected behaviour, then
     Context -> Explorer -> Designer + Judge -> Executor -> cases.md, execution.json and report.md.
@@ -702,7 +703,7 @@ def cmd_testgen(
         stages[stage](res)
 
     extra = {"execute": True, "auth": auth or None} if execute else {}
-    extra.update(allow_hosts=tuple(allow_host or ()), probe=probe)
+    extra.update(allow_hosts=tuple(allow_host or ()), probe=probe, thorough=thorough)
     res = _exec_call(run_task_pipeline, project, url, task, expected or "", run_id=run_id or None, out_base=out,
                      test_data=test_data, provider_name=provider, model_name=model, judge_provider=judge_provider,
                      judge_model=judge_model, use_judge=not no_judge, theme=theme or None, report=report, _broad=False, **extra)
