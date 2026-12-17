@@ -1,16 +1,22 @@
 from __future__ import annotations
 
 """Task mode end to end: URL + task + the behaviour the user expects -> stage 1 (Context) -> stage 2 (Explorer) ->
-stages 3-4 (Designer + Judge), in one run folder; with `execute=True` also stage 5 (the executor: the browser run, verdicts,
-`execution.json` and `report.md`, see `execute_stage`). Each stage is the same runner its own command uses; this only chains them.
+stage 3 (Designer, no AI judge), in one run folder; with `execute=True` also stage 5 (the executor: the browser run,
+verdicts, `execution.json` and `report.md`, see `execute_stage`). Each stage is the same runner its own command uses;
+this only chains them.
+
+There is no AI judge: a case leaving design waits as `pending_review` (or `rejected_by_checks` / `needs_clarification`)
+for the user's own decision (`user_review.apply_decisions` / `qa_kb.py testgen-review`). `execute=True` on the SAME call
+that just designed the cases therefore always stops right after design with no approved case yet (see
+`stage_stop_reason`) -- execute is a deliberate later call, once the user has approved something.
 
 The expected behaviour is part of the task the stages see (`compose_task`), so it can be quoted like the task: a
 requirement may come from it, and a test case may use its exact words as an expected result (`source: task`). The code
 checks still compare every value with the code; where the user and the code disagree, stage 1 reports it.
 
-The design stage leaves two files in the run folder: `cases.md` (for people: summary, coverage, obligations, every case, the
-judge's verdicts) and `cases.json` (for the next agent: the cases plus the judge's report under `judge`). A CSV is made on
-request with `qa_kb.py testgen-export`.
+The design stage leaves two files in the run folder: `cases.md` (for people: summary, coverage, obligations, every case)
+and `cases.json` (for the next agent: the cases plus their code-gate history under `judge`). A CSV is made on request
+with `qa_kb.py testgen-export`.
 
 Terminal logging and token counting come from `run_log.stage_logger` / `TokenTally`.  `run_task_pipeline` installs a
 tally, wraps each stage in `stage_logger`, and stores the per-stage token counts in the returned dict under
@@ -55,7 +61,6 @@ def check_url(url: str) -> str:
 def run_task_pipeline(project_id: str, url: str, task: str, expected: str = "", *, run_id: Optional[str] = None,
                       out_base: Optional[Path] = None, test_data: Optional[Path] = None,
                       provider_name: Optional[str] = None, model_name: Optional[str] = None,
-                      judge_provider: Optional[str] = None, judge_model: Optional[str] = None, use_judge: bool = True,
                       theme: Optional[str] = None,
                       report: Optional[Callable[[str, Dict[str, Any]], None]] = None,
                       execute: bool = False, auth: Optional[str] = None, allow_hosts: Sequence[str] = (),
@@ -144,10 +149,7 @@ def run_task_pipeline(project_id: str, url: str, task: str, expected: str = "", 
         with stage_logger("design", stage_no["design"], n_stages, tally=tally):
             step("design", run_design(d, test_data,
                                       stage_provider("designer", provider_name),
-                                      stage_model("designer", model_name),
-                                      stage_provider("judge", judge_provider),
-                                      stage_model("judge", judge_model),
-                                      use_judge=use_judge))
+                                      stage_model("designer", model_name)))
 
         if execute:
             why = stage_stop_reason("design", done["design"])

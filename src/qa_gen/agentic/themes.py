@@ -76,6 +76,35 @@ def project_for_url(url: str) -> Optional[str]:
     return hits[0] if len(hits) == 1 else None
 
 
+def config_issues(path: Optional[Path] = None) -> List[str]:
+    """Plain-language problems in `testgen.yaml` that make `project_for_url` silently wrong instead of loudly wrong:
+    right now, only "two projects list the same site host" (seen live: `car` and `mycarspares` both listing
+    mycarspares.co.uk, which made `project_for_url` return None for that host with no sign of why). Empty when the
+    file is missing, unreadable or clean -- call this once at CLI startup / `testgen-lint-config` to surface it."""
+    p = path or config_path()
+    if not p.is_file():
+        return []
+    try:
+        import yaml
+
+        data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    except Exception as exc:
+        return [f"{p}: could not be parsed as YAML ({type(exc).__name__}: {exc})"]
+    by_host: Dict[str, List[str]] = {}
+    for pid, conf in (data.get("projects") or {}).items():
+        for s in (conf or {}).get("sites") or []:
+            h = _host(s)
+            if h:
+                by_host.setdefault(h, []).append(pid)
+    issues = []
+    for host, pids in by_host.items():
+        if len(set(pids)) > 1:
+            issues.append(f"host {host!r} is listed under projects {', '.join(sorted(set(pids)))}: "
+                          f"project_for_url('{host}') cannot tell them apart and returns None until the duplicate is "
+                          f"removed from one project's `sites`")
+    return issues
+
+
 # ----------------------------------------------------------------------------------------------------------------------
 # themes in the repository
 # ----------------------------------------------------------------------------------------------------------------------

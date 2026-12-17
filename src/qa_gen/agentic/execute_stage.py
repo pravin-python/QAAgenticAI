@@ -229,6 +229,9 @@ def run_execute(run_dir: Path, *, base_url: Optional[str] = None, test_data: Opt
     ed = _ed()
     run_dir = Path(run_dir)
     run_dir = run_dir.parent if run_dir.is_file() else run_dir
+    # absolute: `_run_one` passes paths under `run_dir` (e.g. `guard_file`) to the MCP server as a CLI arg while also
+    # setting the server's cwd to a directory under `run_dir` -- a relative `run_dir` doubles into the server's resolved path
+    run_dir = run_dir.resolve()
     if not (run_dir / "cases.json").is_file():
         raise ExecuteError(f"No cases.json in {run_dir}. Run testgen-design first.")
     started = time.monotonic()
@@ -272,12 +275,21 @@ def run_execute(run_dir: Path, *, base_url: Optional[str] = None, test_data: Opt
             raise ExecuteError(f"Unknown auth profile {auth_name!r} (test data defines: {have}).")
         login_missing = ed.profile_missing(profile, exec_data)
 
+    opts = dict(mcp_options or {})
+    report_ask = opts.pop("report_ask", None)  # replaces the model that writes a catalogue run's report (tests)
     try:
-        return mcp_exec.execute_mcp(run_dir, case_set, settings=settings, base=base, allowed_hosts=allowed_hosts,
-                                    allow_writes=allow_writes, exec_data=exec_data, profile=profile, login_missing=login_missing,
-                                    only=wanted, headed=headed, fresh_login=fresh_login, t_start=t_start, started=started,
-                                    test_data=td, project_id=project_id, ed=ed, render_report=render_report, login_runner=runner,
-                                    **(mcp_options or {}))
+        res = mcp_exec.execute_mcp(run_dir, case_set, settings=settings, base=base, allowed_hosts=allowed_hosts,
+                                   allow_writes=allow_writes, exec_data=exec_data, profile=profile, login_missing=login_missing,
+                                   only=wanted, headed=headed, fresh_login=fresh_login, t_start=t_start, started=started,
+                                   test_data=td, project_id=project_id, ed=ed, render_report=render_report, login_runner=runner,
+                                   **opts)
+        if (run_dir / "catalogue.json").is_file() and (run_dir / "execution.json").is_file() and res.get("mode") == "executed":
+            # a catalogue run has no expected behaviour from the user, so its report is written by the AI (see ai_report)
+            from src.qa_gen.agentic import ai_report
+
+            res["ai_report"] = ai_report.write_ai_report(run_dir, redact=lambda t: ed.redact(t, exec_data),
+                                                         ask=report_ask, model_label=ai_report.model_label())
+        return res
     finally:
         redact_run_files(run_dir, exec_data)  # also when the run failed or raised
 

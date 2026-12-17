@@ -130,6 +130,11 @@ testgen_stages:
     provider: nvidia
     model: nvidia/nemotron-3.5-super-vl-120b-a12b
     thinking: true    # reasoning on: improves source/citation quality and revision loop success rate
+  report:   # the AI-written report of a catalogue run (no expected behaviour was given, so the AI explains the results)
+    provider: nvidia
+    model: nvidia/nemotron-3.5-lightning-30b-a3b
+    thinking: false
+    max_output_tokens: 6144
   judge:
     provider: nvidia
     model: nvidia/nemotron-3.5-lightning-30b-a3b

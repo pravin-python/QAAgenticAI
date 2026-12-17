@@ -54,6 +54,14 @@ def norm(text: Any) -> str:
     return _WS.sub(" ", str(text if text is not None else "").replace('\\"', '"')).strip()
 
 
+def _same_url(a: Optional[str], b: Optional[str]) -> bool:
+    """`a` and `b` are the same page, ignoring percent-encoding, case and a trailing slash."""
+    if not a or not b:
+        return False
+    norm_u = lambda u: unquote(u).strip().lower().rstrip("/")
+    return norm_u(a) == norm_u(b)
+
+
 @dataclass
 class CallRecord:
     n: int  # 1-based order of the call in the case
@@ -306,13 +314,17 @@ def evaluate_check(assertion: Any, claim: Dict[str, Any], calls: Sequence[CallRe
         call = resolve_call(calls, claim.get("call"), need_snapshot=False) or call
         blob = "\n".join(x for x in (call.text if call.tool == "browser_network_requests" else "", call.network or "") if x)
         row["url"] = call.url
-        statuses = [m.group("s") for m in _STATUS.finditer(blob)]
         quote = claim.get("quote")
         if quote and norm(quote) and norm(quote) in norm(blob):
             held = any(s == expected for s in re.findall(r"\b\d{3}\b", norm(quote)))
             if negate:
                 held = not held
             return _decide(row, said, held, "quote", call, "the network output")
+        matches = list(_STATUS.finditer(blob))
+        # the page itself (the document call.url navigated to), not any of its assets: a 404 document that loads static
+        # files fine (every one 200) must not read as "200 somewhere in the log, so held"
+        doc = [m.group("s") for m in matches if _same_url(m.group("u"), call.url)]
+        statuses = doc or [m.group("s") for m in matches]  # no entry names the document itself: fall back to every status
         if statuses:
             held = (expected in statuses) != negate
             return _decide(row, said, held, "code", call, "the network output")

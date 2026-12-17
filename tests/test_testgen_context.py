@@ -422,6 +422,31 @@ def test_researcher_api_failure_before_any_answer_is_reported(monkeypatch):
     assert out is None and info["errors"][-1]["error"].startswith("researcher failed: RuntimeError")
 
 
+EMPTY = '{"requirements": []}'
+
+
+def test_zero_requirements_with_zero_tool_calls_gets_one_revision_round(monkeypatch):
+    # Seen live (20261217-105217): a valid, empty answer with zero tool calls passed every check and ended the stage
+    # with no requirements. Nothing in `validate` flags "empty" as wrong, so this must be caught before `validate` runs.
+    _scripted(monkeypatch, [EMPTY, GOOD])
+    out, info = rs.research_task("p", "needs a name", None, {"commit": C}, lambda o: [])
+    assert out is not None and len(out.requirements) == 1 and out.requirements[0].id == "R1"
+    assert [r["round"] for r in info["rounds"]] == [1, 2]
+    assert "no tool calls" in info["rounds"][0]["issues"][0]
+    assert "revision_dropped" not in info
+
+
+def test_revision_turn_parse_failure_keeps_round_one_but_flags_it(monkeypatch):
+    # Seen live (20261217-110034): the revision turn's reply failed to parse, and round 1's flagged-wrong output was
+    # kept with no visible sign the revision was ever attempted or lost.
+    _scripted(monkeypatch, [GOOD, "not json at all"])
+    out, info = rs.research_task("p", "needs a name", None, {"commit": C}, lambda o: ["R1: fix it"])
+    assert out is not None and out.requirements[0].id == "R1"  # round 1's output, unrevised
+    assert [r["round"] for r in info["rounds"]] == [1]  # no round 2: the revision reply never parsed
+    assert info["revision_dropped"]["issues"] == ["R1: fix it"]
+    assert "could not be parsed" in info["revision_dropped"]["note"]
+
+
 def test_endless_repeat_reads_are_charged_to_the_budget_after_a_few_free_ones():
     # Seen live (car newsletter): the same read_source call 171 times in a row; free reminders never ended the loop.
     budget = rs.run_budget(3)

@@ -210,13 +210,13 @@ def test_a_repair_after_a_very_long_reply_asks_for_a_shorter_one():
 
 
 def test_every_testgen_stage_streams_its_requests_and_gets_its_own_stage_settings(monkeypatch):
-    """Each LLM stage (context, explorer, designer, judge) builds its agent on the streaming wrapper with its stage's
-    providers.yaml settings; the context stage once built its model without its stage name."""
+    """Each LLM stage (context, explorer, designer) builds its agent on the streaming wrapper with its stage's
+    providers.yaml settings; the context stage once built its model without its stage name. There is no AI judge stage."""
     from src.providers import registry as reg
-    from src.qa_gen.agentic import designer as ds, explorer as ex, judge as jd
+    from src.qa_gen.agentic import designer as ds, explorer as ex
 
     monkeypatch.setattr(mf, "_STAGE_YAML_CACHE", {"context": {"thinking": True}, "explorer": {"thinking": False},
-                                                  "designer": {"thinking": True}, "judge": {"thinking": False}})
+                                                  "designer": {"thinking": True}})
 
     class Registry:
         def get_adk_model(self, provider_name=None, model_name=None):
@@ -233,14 +233,12 @@ def test_every_testgen_stage_streams_its_requests_and_gets_its_own_stage_setting
     monkeypatch.setattr(LiteLlm, "generate_content_async", parent)
     agents = {"context": rs.build_researcher("p", rs.CallLog(progress=False)),
               "explorer": ex.build_explorer("p", rs.CallLog(progress=False)),
-              "designer": ds.build_designer("p", rs.CallLog(progress=False)),
-              "judge": jd.build_judge()}
+              "designer": ds.build_designer("p", rs.CallLog(progress=False))}
     for stage, agent in agents.items():
         seen.clear()
         out = collect(agent.model, request())
         assert seen == [True] and [r.partial for r in out] == [False], stage
     switch = {stage: agent.model._qa_thinking_switch for stage, agent in agents.items()}
-    assert switch == {"context": True, "explorer": False, "designer": True, "judge": False}
-    for stage in ("explorer", "judge"):
-        body = agents[stage].model._additional_args["extra_body"]
-        assert body["chat_template_kwargs"]["enable_thinking"] is False, stage
+    assert switch == {"context": True, "explorer": False, "designer": True}
+    body = agents["explorer"].model._additional_args["extra_body"]
+    assert body["chat_template_kwargs"]["enable_thinking"] is False

@@ -203,7 +203,7 @@ class UiMap(BaseModel):
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# Stage 3 (Designer) and stage 4 (Judge): the test cases and the judge's report, both in `cases.json` (key `judge`).
+# Stage 3 (Designer, no AI judge): the test cases, in `cases.json`.
 # The expected result of every check comes from the task or the KB code (`source` + `ref`), never from the live site.
 # ----------------------------------------------------------------------------------------------------------------------
 CaseType = Literal["functional", "negative", "boundary", "regression", "ui"]
@@ -410,43 +410,6 @@ class CaseSet(BaseModel):
     obligations: List[Dict[str, Any]] = Field(default_factory=list)  # test obligations planned by code
     # obligations the planner left out (past its caps), each with its reason: never lost silently
     obligations_dropped: List[Dict[str, Any]] = Field(default_factory=list)
-    # the judge stage's data (formerly judge.json): {run_id, model, rounds, final: [{case, status, content_hash,
-    # gate_problems, judge}], set_level: {coverage_gaps, not_covered, not_covered_rejected}, set_key}
+    # per-round gate-problem history, under the key `judge` for historical reasons (this was the AI judge's data before
+    # it was removed as unreliable; see design_stage.write_outputs / design_stage.load_cases): {run_id, rounds}
     judge: Dict[str, Any] = Field(default_factory=dict)
-
-
-class CaseRubric(BaseModel):
-    """The judge's reading of one case (4b)."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    case_id: str
-    relevance: int = 0  # 1-5
-    assertions_follow_source: int = 0  # 1-5
-    clarity: int = 0  # 1-5
-    testability: int = 0  # 1-5
-    priority_ok: bool = True
-    verdict: str = "revise"  # approve | revise | reject
-    problems: List[str] = Field(default_factory=list)
-    bad_assertions: List[Dict[str, Any]] = Field(default_factory=list)  # {id, reason}
-
-    @field_validator("problems", mode="before")
-    @classmethod
-    def _listify(cls, v: Any) -> List[str]:
-        return _str_list(v)
-
-
-class CoverageGap(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    requirement_id: str
-    missing: str
-
-
-class JudgeOutput(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-
-    cases: List[CaseRubric] = Field(default_factory=list)
-    coverage_gaps: List[CoverageGap] = Field(default_factory=list)
-    # one per `not_covered` entry of the designer: is the reason a real one (not testable on the site), or a skipped case?
-    not_covered: List[Dict[str, Any]] = Field(default_factory=list)  # {requirement_id, accept: bool, reason}

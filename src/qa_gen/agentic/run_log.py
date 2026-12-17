@@ -196,7 +196,7 @@ _STAGE_LABELS: Dict[str, str] = {
     "context": "Context",
     "explore": "UI map",
     "probe": "Live probe",
-    "design": "Designer + Judge",
+    "design": "Designer",
     "execute": "Executor",
 }
 
@@ -204,7 +204,7 @@ _STAGE_DESC: Dict[str, str] = {
     "context": "what the page must do, with code citations",
     "explore": "the elements the cases need, from the templates (no browser)",
     "probe": "one read-only visit of the live pages, to check the UI map against the site",
-    "design": "designing test cases, then checking them (and the AI review when on)",
+    "design": "designing test cases, then checking them against code gates (no AI judge; the user approves or rejects)",
     "execute": "running approved cases in a browser",
 }
 

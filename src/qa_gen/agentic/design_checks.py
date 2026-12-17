@@ -207,6 +207,49 @@ def _same_site(url: str, base: str) -> bool:
     return (a.hostname or "").lower() == (b.hostname or "").lower() and a.port == b.port
 
 
+# stage 2 validation lists that cast doubt on a target, a page or a requirement's mapping (explore_checks), with what each
+# means for a test built on it. Shown to the designer in its prompt (map_for_prompt), so it prefers a certain element over
+# a doubtful one.
+MAP_DOUBTS = {
+    "pages_behind_a_setting": "the page is used only when an admin setting is on",
+    "widget_templates_not_used": "the requirement's JS widget renders templates that no mapped target uses (the element "
+                                 "tested may be the wrong one)",
+    "templates_not_on_page": "the target's template is not rendered by the page's layout handle",
+    "locators_ambiguous_in_file": "the locator matches several elements of its template",
+    "locators_shared_with_other_templates": "the locator also matches elements of other templates on the site",
+    "locators_not_in_code": "the locator was not found in the cited code",
+    "no_template_cited": "no template is cited for the target",
+    "not_in_live_theme": "the cited template is not the copy the live theme renders",
+    "no_locator": "the target has no locator",
+    "locators_unparsed": "the locator could not be parsed",
+    "config_dependent": "the target is shown only under admin settings",
+}
+_DOUBT_SKIP_FIELDS = {"target", "page", "requirement", "requirement_id", "note"}
+
+
+def map_warnings(m: UiMap) -> Dict[str, List[str]]:
+    """The map's doubts keyed by `target:<id>`, `page:<path>` and `req:<id>` (from ui_map.validation and `unmapped`)."""
+    out: Dict[str, List[str]] = {}
+    v = m.validation or {}
+    keys = [k for k in MAP_DOUBTS if isinstance(v.get(k), list)]
+    keys += [k for k in ("problems", "warnings") if isinstance(v.get(k), list)]
+    for key in keys:
+        for x in v.get(key) or []:
+            if not isinstance(x, dict) or x.get("default_takes_this_branch"):
+                continue
+            extra = {k: val for k, val in x.items() if k not in _DOUBT_SKIP_FIELDS and val not in (None, "", [], {})}
+            text = f"{key}: {MAP_DOUBTS.get(key, x.get('code') or x.get('detail') or '')}"
+            if extra:
+                text += " " + json.dumps(extra, ensure_ascii=False, default=str)[:240]
+            for slot, val in (("target", x.get("target")), ("page", _path_of(x["page"]) if x.get("page") else None),
+                              ("req", x.get("requirement") or x.get("requirement_id"))):
+                if val and text not in out.setdefault(f"{slot}:{val}", []):
+                    out[f"{slot}:{val}"].append(text)
+    for u in m.unmapped:
+        out.setdefault(f"req:{u.requirement_id}", []).append(f"unmapped: {u.reason}"[:300])
+    return out
+
+
 class MapIndex:
     def __init__(self, m: UiMap, brief: ContextBrief, repo: Optional[RepoAtCommit] = None) -> None:
         self.targets: Dict[str, UiTarget] = {t.id: t for t in m.targets}

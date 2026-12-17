@@ -1,4 +1,4 @@
-"""Catalogue mode: the catalogues, the row selection, the live page exploration (fake browser), the task text, the case links,
+"""Catalogue mode: the catalogues, the row selection, the live page exploration (fake browser), the task text,
 and the user's approve / reject decisions."""
 from __future__ import annotations
 
@@ -110,7 +110,7 @@ def _fake_pipeline(calls):
     return run
 
 
-def test_run_catalogue_explores_composes_runs_without_execution_and_links_cases(tmp_path):
+def test_run_catalogue_explores_composes_and_runs_without_execution(tmp_path):
     calls = []
 
     def explorer(d, **kw):
@@ -120,14 +120,11 @@ def test_run_catalogue_explores_composes_runs_without_execution_and_links_cases(
     res = cat.run_catalogue("unit", "https://shop.test", "cart", include=["MAG-CART-012", "TC011"], allow_hosts=("shop.test",),
                             out_base=tmp_path, run_id="r1", explorer=explorer, pipeline=_fake_pipeline(calls))
     assert len(calls) == 1 and calls[0]["execute"] is False and calls[0]["url"] == "https://shop.test/checkout/cart/"
-    assert calls[0]["use_judge"] is False  # catalogue mode: code gates + the user's decision, no AI judge
+    assert "use_judge" not in calls[0]  # there is no AI judge: code gates + the user's own decision
     assert "[OBS-1]" in calls[0]["expected"] and "[MAG-CART-012]" in calls[0]["expected"]
     meta = json.loads((tmp_path / "unit" / "r1" / "catalogue.json").read_text())
     assert [i["id"] for i in meta["items"]] == ["MAG-CART-012", "TC011"] and meta["behaviours"][0]["id"] == "OBS-1"
-    links = meta["links"]
-    assert links["by_case"] == {"C1": ["MAG-CART-012"], "C2": ["OBS-1", "MAG-CART-012"]}
-    assert links["not_kept"] == [] and links["not_covered"] == ["TC011"]
-    assert res["catalogue"]["links"] == links
+    assert "links" not in meta and "links" not in res["catalogue"]
 
 
 def test_run_catalogue_goes_on_without_behaviours_when_the_exploration_fails(tmp_path):
@@ -141,6 +138,28 @@ def test_run_catalogue_goes_on_without_behaviours_when_the_exploration_fails(tmp
     meta = json.loads((tmp_path / "unit" / "r2" / "catalogue.json").read_text())
     assert meta["exploration"]["error"].startswith("RuntimeError") and meta["behaviours"] == []
     assert calls and "[OBS-" not in calls[0]["expected"]
+    # a real crash must be a loud, distinct warning, not read as "the page had nothing interesting"
+    assert "did not complete" in meta["exploration_warning"] and "RuntimeError" in meta["exploration_warning"]
+
+
+def test_exploration_warning_fires_when_the_model_never_engaged_but_not_on_a_clean_page(tmp_path):
+    # Seen live (Context stage): the same flakiness class -- a valid reply with zero tool calls and nothing recorded.
+    # The explorer returning normally with no behaviours must still be flagged when it never even tried.
+    def never_engaged(d, **kw):
+        return {"ok": False, "behaviours": [], "tool_calls": 0}
+
+    cat.run_catalogue("unit", "https://shop.test", "cart", include=["TC011"], out_base=tmp_path, run_id="r3",
+                      explorer=never_engaged, pipeline=_fake_pipeline([]))
+    meta = json.loads((tmp_path / "unit" / "r3" / "catalogue.json").read_text())
+    assert "no tool calls" in meta["exploration_warning"]
+
+    def genuinely_clean(d, **kw):
+        return {"ok": False, "behaviours": [], "tool_calls": 14}
+
+    cat.run_catalogue("unit", "https://shop.test", "cart", include=["TC011"], out_base=tmp_path, run_id="r4",
+                      explorer=genuinely_clean, pipeline=_fake_pipeline([]))
+    meta2 = json.loads((tmp_path / "unit" / "r4" / "catalogue.json").read_text())
+    assert "exploration_warning" not in meta2
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -276,14 +295,14 @@ def _run(tmp_path, cases):
 def test_user_decisions_approve_reject_reset_and_refuse_what_cannot_run(tmp_path):
     from src.qa_gen.agentic.design_stage import content_hash, load_cases
 
-    d = _run(tmp_path, [_case("C1", "revise"), _case("C2", "approved"), _case("C3", "rejected_by_checks"),
+    d = _run(tmp_path, [_case("C1", "pending_review"), _case("C2", "approved"), _case("C3", "rejected_by_checks"),
                         _case("C4", "needs_clarification", needs_clarification="Is it shown?")])
     before = {c.id: content_hash(load_cases(d), c.id) for c in load_cases(d).cases}
     out = ur.apply_decisions(d, {"C1": "approve", "C2": "reject", "C3": "approve", "C4": "approve", "C9": "approve"})
     assert out["changed"] == ["C1", "C2"] and set(out["refused"]) == {"C3", "C4"} and out["unknown"] == ["C9"]
     cs = load_cases(d)
     by = {c.id: c for c in cs.cases}
-    assert by["C1"].review["status"] == "approved" and by["C1"].review["auto_status"] == "revise"
+    assert by["C1"].review["status"] == "approved" and by["C1"].review["auto_status"] == "pending_review"
     assert by["C1"].review["user_decision"]["decision"] == "approve"
     assert by["C2"].review["status"] == "rejected_by_user" and by["C2"].review["auto_status"] == "approved"
     assert {c.id: content_hash(cs, c.id) for c in cs.cases} == before  # a decision never makes an execution stale
@@ -296,7 +315,7 @@ def test_user_decisions_approve_reject_reset_and_refuse_what_cannot_run(tmp_path
 
     out = ur.apply_decisions(d, {"C1": "reset", "C2": "reset"})
     by = {c.id: c for c in load_cases(d).cases}
-    assert by["C1"].review["status"] == "revise" and by["C2"].review["status"] == "approved"
+    assert by["C1"].review["status"] == "pending_review" and by["C2"].review["status"] == "approved"
     assert "user_decision" not in by["C1"].review and "auto_status" not in by["C2"].review
     with pytest.raises(ValueError, match="unknown decision"):
         ur.apply_decisions(d, {"C1": "maybe"})
@@ -311,25 +330,6 @@ def test_statuses_rows_show_the_ai_status_and_why_a_case_cannot_be_approved(tmp_
     assert not rows["C3"]["approvable"] and "code checks" in rows["C3"]["not_approvable_reason"]
     assert rows["C3"]["gate_problems"] == "A1: bad"
     assert ur.parse_ids("C1, C2 C3,,") == ["C1", "C2", "C3"]
-
-
-def test_links_read_the_requirement_id_and_fix_a_wrong_row_number(tmp_path):
-    # live run 20261216-075152: the context stage made the row id the requirement id, and wrote [TC009] (the favicon row)
-    # for the logo row TC011; the names it quotes decide
-    d = tmp_path / "r"
-    d.mkdir()
-    (d / "catalogue.json").write_text(json.dumps({
-        "items": [{"id": "TC011", "name": "Verify the website logo"}, {"id": "TC001", "name": "Open the page URL"}],
-        "behaviours": [{"id": "OBS-4", "text": "logo"}]}))
-    (d / "requirements.json").write_text(json.dumps({"requirements": [
-        {"id": "[TC009]", "text": "Verify the website logo. Pass: The logo is visible.", "task_quote": "x"},
-        {"id": "[TC001]", "text": "Open the page URL. Pass: The page loads.", "task_quote": "x"},
-        {"id": "[OBS-4]", "text": "Website logo visible", "task_quote": "seen"}]}))
-    (d / "cases.json").write_text(json.dumps({"cases": [{"id": "C1", "title": "Logo", "requirement_ids": ["[TC009]", "[OBS-4]"]},
-                                                        {"id": "C2", "title": "Loads", "requirement_ids": ["[TC001]"]}]}))
-    links = cat.link_cases(d)
-    assert links["by_case"] == {"C1": ["TC011", "OBS-4"], "C2": ["TC001"]}
-    assert links["not_kept"] == [] and links["not_covered"] == []
 
 
 def test_a_name_exists_check_on_an_element_found_by_its_name_is_tautological():

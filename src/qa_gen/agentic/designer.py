@@ -9,13 +9,15 @@ brief and the map cite. The model writes cases that name the obligations they co
 (`fact`); code fills the literals and citations, so the model reads with tools only what is missing. Why: in live runs
 most designer turns re-read code stages 1 and 2 had already read, and rate limits then used up the time limit.
 
-Flow: design -> parse JSON (one repair turn) -> evaluate (stage 4: auto-fix + code gates, then the judge on the cases
-that changed) -> while problems are left, a TARGETED revision turn in the same session: only the failing cases (each with
-its problems, facts and code lines) and the set-level problems (uncovered obligations, requirements) are sent; the reply
-holds replacements and new cases keyed by id, merged by code; approved and gate-clean cases are frozen. At most
-`max_rounds()` revisions. Time is ACTIVE time (researcher.Deadline): provider rate-limit waits and the evaluation (judge)
-do not count; at the soft limit the model is told to answer now, without tools. The hard cap (a multiple of the soft
-limit) counts ACTIVE time too (researcher.wait_bounded around the whole run), so provider back-off and the paused judge
+Flow: design -> parse JSON (one repair turn) -> evaluate (stage 4: auto-fix + code gates on the cases that changed) ->
+while problems are left, a TARGETED revision turn in the same session: only the failing cases (each with its problems,
+facts and code lines) and the set-level problems (uncovered obligations, requirements) are sent; the reply holds
+replacements and new cases keyed by id, merged by code; gate-clean cases are frozen. At most `max_rounds()` revisions.
+There is no AI judge: a case leaving design is `pending_review` (or `rejected_by_checks` / `needs_clarification`) until
+the user approves or rejects it themselves (user_review.apply_decisions / testgen-review); only an approved case is ever
+executed. Time is ACTIVE time (researcher.Deadline): provider rate-limit waits and the evaluation (the gates) do not
+count; at the soft limit the model is told to answer now, without tools. The hard cap (a multiple of the soft limit)
+counts ACTIVE time too (researcher.wait_bounded around the whole run), so provider back-off and the paused evaluation
 never use it up and never discard a round already written. Repeated case ids are renamed on the designer's output before the gates, so the
 gates, the revision request and the merge use the same ids.
 """
@@ -54,7 +56,7 @@ def max_rounds() -> int:
 
 
 def run_seconds() -> int:
-    """Active-time limit (provider waits and the judge excluded) for design + revisions; then the answer is forced and
+    """Active-time limit (provider waits and the gate evaluation excluded) for design + revisions; then the answer is forced and
     the last evaluated set is kept. The hard cap, also of active time, is QA_DESIGNER_HARD_FACTOR (2.5) times this."""
     return _env_int("QA_DESIGNER_SECONDS", 1800, 60)
 
@@ -154,7 +156,7 @@ def _is_empty_state(t: Any) -> bool:
 
 
 def map_for_prompt(m: UiMap) -> Dict[str, Any]:
-    from src.qa_gen.agentic.judge import map_warnings
+    from src.qa_gen.agentic.design_checks import map_warnings
 
     v = m.validation or {}
     live_labels = (v.get("live") or {}).get("labels") or {}
@@ -270,7 +272,7 @@ def design_prompt(brief: ContextBrief, m: UiMap, test_data: Dict[str, Any], fact
 def revision_prompt(issues: List[str]) -> str:
     """The whole-set revision (used when the evaluation gives no per-case request)."""
     return (
-        "The checker (code gates, then an independent judge) found these problems in your test cases:\n- "
+        "The checker (code gates) found these problems in your test cases:\n- "
         + "\n- ".join(issues)
         + "\n\nFix them: read the code you need, then reply with the COMPLETE corrected JSON object only (all cases, not "
           "just the changed ones). Where neither the task nor the code says what should happen, set needs_clarification "
@@ -285,7 +287,7 @@ def targeted_revision_prompt(revision: Dict[str, Any], notes: Optional[Sequence[
     previous revision did differently from the reply (renamed or ignored ids)."""
     frozen = list(revision.get("frozen") or [])
     failing = list(revision.get("failing") or [])
-    out = ["The checker (code gates, then an independent judge) reviewed your test cases."]
+    out = ["The checker (code gates) reviewed your test cases."]
     if notes:
         out.append("HOW YOUR LAST REPLY WAS MERGED:\n- " + "\n- ".join(notes))
     if frozen:
@@ -418,7 +420,7 @@ async def _bounded(agent: Any, flow: Any, deadline: Deadline, log: CallLog) -> A
     """researcher.run_bounded with this module's `_run` (so tests can replace it): provider waits are reported to the
     deadline, the soft limit is enforced by the guarded before_model, and the hard cap of ACTIVE time (researcher.
     wait_bounded) raises asyncio.TimeoutError. The evaluation between turns runs inside `deadline.paused()`, so neither
-    the judge nor the gates use that cap up, and a round already evaluated is never cut off by it."""
+    the gate evaluation nor anything else uses that cap up, and a round already evaluated is never cut off by it."""
     from src.providers.model_fallback import release_wait_meter, use_wait_meter
 
     log.deadline = deadline
@@ -433,7 +435,7 @@ def design(project_id: str, brief: ContextBrief, m: UiMap, test_data: Dict[str, 
            provider_name: Optional[str] = None, model_name: Optional[str] = None, *,
            facts: Optional[Sequence[Any]] = None, obligations: Optional[Sequence[Any]] = None,
            excerpts: Optional[Sequence[Dict[str, Any]]] = None) -> Tuple[Any, Dict[str, Any]]:
-    """Run the designer. `evaluate(output, round)` is stage 4 (auto-fix, gates, judge) and returns `(evaluated set,
+    """Run the designer. `evaluate(output, round)` is stage 4 (auto-fix, code gates) and returns `(evaluated set,
     issues)` or `(evaluated set, issues, revision)`; with a `revision` request ({failing, set_problems, frozen}) the
     revision is targeted and merged by code, else the whole set is asked again. A revision is asked while issues are
     left, at most `max_rounds()` times and while active time is left. Evaluation time does not count (deadline paused).
@@ -476,7 +478,7 @@ def design(project_id: str, brief: ContextBrief, m: UiMap, test_data: Dict[str, 
         renamed(out)
         notes: List[str] = []
         for rnd in range(1, max_rounds() + 2):
-            with deadline.paused():  # the gates and the judge do not use the designer's time
+            with deadline.paused():  # the gate evaluation does not use the designer's time
                 res = await evaluate(out, rnd)
             evaluated, issues = res[0], res[1]
             revision = res[2] if len(res) > 2 else None

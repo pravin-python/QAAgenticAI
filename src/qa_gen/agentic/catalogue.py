@@ -11,12 +11,13 @@ Flow (`run_catalogue`, CLI `qa_kb.py testgen-catalogue`, UI page "Catalogue"):
      saw (what is shown, what a click / hover / typing does), each tied to the browser call it saw it in;
   3. one task text from both (`compose`): every catalogue row and every observed behaviour is one line with its id in
      brackets ([MAG-CART-003], [TC011], [OBS-2]); the normal pipeline then runs: Context (the KB code of the area) ->
-     Explorer -> live probe -> Designer + Judge, without execution;
+     Explorer -> Designer (no live probe: the live explore of step 2 already saw what the page does), without execution;
      Right after Context, `live_requirements` makes sure the live findings are requirements (code, not the model): every
      observed behaviour is one (the model dropped all four live findings of a homepage run, among them a menu link that
      opens a 404 page), a row whose feature the browse saw on the page is testable, one the page lacks is not UI-testable;
-  4. `link_cases` writes `catalogue.json`: which catalogue rows / behaviours each case covers;
-  5. the user approves or rejects the cases (`user_review`), and `testgen-execute` runs only the approved ones.
+  4. the user approves or rejects the cases (`user_review`), and `testgen-execute` runs only the approved ones; a catalogue
+     run has no expected behaviour from the user, so its `report.md` is written by the AI (`ai_report`; the code report
+     stays as `report_data.md`).
 """
 
 import json
@@ -413,37 +414,6 @@ def live_requirements(brief: Any, meta: Dict[str, Any]) -> Dict[str, Any]:
     return done
 
 
-def link_cases(run_dir: Path) -> Dict[str, Any]:
-    """catalogue.json `links`: catalogue rows / behaviours -> requirements -> cases, from the ids kept in the requirement
-    texts (or their task quotes). Rows no requirement kept are listed under `not_kept`."""
-    d = Path(run_dir)
-    meta = _read(d / "catalogue.json") or {}
-    reqs = (_read(d / "requirements.json") or {}).get("requirements") or []
-    cases = (_read(d / "cases.json") or {}).get("cases") or []
-    rows = {i["id"]: i for i in meta.get("items") or []}
-    obs = {b["id"] for b in meta.get("behaviours") or []} | {ch["id"] for ch in meta.get("code_changes") or []}
-    req_ids: Dict[str, List[str]] = {str(r.get("id")): _requirement_items(r, rows, obs) for r in reqs}
-    by_case: Dict[str, List[str]] = {}
-    for c in cases:
-        got: List[str] = []
-        for rid in c.get("requirement_ids") or []:
-            got += [x for x in req_ids.get(str(rid), []) if x not in got]
-        got += [x for x in ids_in(c.get("title")) if x not in got]
-        by_case[str(c.get("id"))] = got
-    by_item: Dict[str, List[str]] = {}
-    for cid, xs in by_case.items():
-        for x in xs:
-            by_item.setdefault(x, []).append(cid)
-    wanted = ([i["id"] for i in meta.get("items") or []] + [b["id"] for b in meta.get("behaviours") or []]
-              + [ch["id"] for ch in meta.get("code_changes") or []])
-    kept = {x for xs in req_ids.values() for x in xs}
-    meta["links"] = {"by_case": by_case, "by_item": {k: by_item[k] for k in sorted(by_item)},
-                     "not_kept": [x for x in wanted if x not in kept],
-                     "not_covered": [x for x in wanted if x in kept and x not in by_item]}
-    _write(d / "catalogue.json", meta)
-    return meta["links"]
-
-
 def _read(p: Path) -> Any:
     try:
         return json.loads(p.read_text(encoding="utf-8"))
@@ -465,7 +435,7 @@ def run_catalogue(project_id: str, site: str, area_id: str, *, page: str = "", c
                   allow_writes: bool = False, auth: bool = False, explore_seconds: Optional[int] = None,
                   run_id: Optional[str] = None, out_base: Optional[Path] = None, test_data: Optional[Path] = None,
                   provider_name: Optional[str] = None, model_name: Optional[str] = None,
-                  probe: bool = True, report: Optional[Callable[[str, Dict[str, Any]], None]] = None, fresh: bool = False,
+                  probe: bool = False, report: Optional[Callable[[str, Dict[str, Any]], None]] = None, fresh: bool = False,
                   explorer: Optional[Callable[..., Dict[str, Any]]] = None, pipeline: Optional[Callable[..., Dict[str, Any]]] = None,
                   executor: Optional[Callable[..., Dict[str, Any]]] = None,
                   code_diff: Optional[Callable[..., Dict[str, Any]]] = None) -> Dict[str, Any]:
@@ -493,9 +463,8 @@ def run_catalogue(project_id: str, site: str, area_id: str, *, page: str = "", c
     suite = None if fresh else retest.load_suite(project_id, area_id, url, base)
     if suite is not None and not retest.suite_cases(suite):
         suite = None
-    handled = retest.handled_items(suite)
     sel = select_items(area_id, catalogues=catalogues, allow_writes=allow_writes, have=run_has(allow_writes=allow_writes, auth=auth),
-                       include=include, limit=limit, exclude=handled if include is None else ())
+                       include=include, limit=limit)
     run_id = run_id or new_run_id(area_id)
     d = make_run_dir(project_id, run_id, base)
     meta: Dict[str, Any] = {"mode": "retest" if suite else "catalogue", "area": asdict(area), "url": url,
@@ -505,7 +474,7 @@ def run_catalogue(project_id: str, site: str, area_id: str, *, page: str = "", c
     if suite:
         meta["suite"] = {"key": retest.suite_key(area_id, url), "approved": len(retest.suite_cases(suite, "approved")),
                          "rejected": len(retest.suite_cases(suite, "rejected")), "kb_commit": retest.suite_commit(suite),
-                         "runs": sorted(suite.get("runs") or {}), "items_decided": handled}
+                         "runs": sorted(suite.get("runs") or {})}
     _write(d / "catalogue.json", meta)
 
     # 1. retest: the approved cases of the suite run again (rejected ones never do)
@@ -525,6 +494,14 @@ def run_catalogue(project_id: str, site: str, area_id: str, *, page: str = "", c
         ex = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:300]}", "behaviours": [], "rejected": []}
     behaviours = list(ex.get("behaviours") or [])
     meta["exploration"] = {k: v for k, v in ex.items() if k != "behaviours"}
+    # "no behaviours" alone is ambiguous: a genuinely clean/boring page looks identical to the explorer crashing or
+    # the model never engaging (seen live, same flakiness as the Context stage: zero tool calls, a valid empty answer).
+    # Flag only the two cases that are actually a problem, so they are not read as "the page had nothing interesting".
+    if ex.get("error"):
+        meta["exploration_warning"] = f"the live explore did not complete: {ex['error']}"
+    elif not behaviours and not ex.get("tool_calls"):
+        meta["exploration_warning"] = ("the live explore made no tool calls and recorded no behaviour: it may not "
+                                       "have run at all, not that the page has nothing to test")
     if suite:
         diff = retest.diff_behaviours(behaviours, retest.known_behaviours(suite))
         meta["behaviour_diff"] = {"new": [b["id"] for b in diff["new"]],
@@ -539,7 +516,8 @@ def run_catalogue(project_id: str, site: str, area_id: str, *, page: str = "", c
     if report:
         report("live_explore", meta["exploration"] | {"behaviours": len(behaviours)}
                | ({"new": len(meta["behaviour_diff"]["new"]), "changed": len(meta["behaviour_diff"]["changed"]),
-                   "unchanged": len(meta["behaviour_diff"]["same"])} if suite else {}))
+                   "unchanged": len(meta["behaviour_diff"]["same"])} if suite else {})
+               | ({"warning": meta["exploration_warning"]} if "exploration_warning" in meta else {}))
 
     # 3. retest: the code changed since the suite's commit that reaches this page
     if suite:
@@ -571,11 +549,7 @@ def run_catalogue(project_id: str, site: str, area_id: str, *, page: str = "", c
 
     res = (pipeline or run_task_pipeline)(project_id, url, task, expected, run_id=run_id, out_base=base,
                                           test_data=test_data, provider_name=provider_name, model_name=model_name,
-                                          use_judge=False, report=report, execute=False, allow_hosts=tuple(allow_hosts),
+                                          report=report, execute=False, allow_hosts=tuple(allow_hosts),
                                           probe=probe, after_context=after_context)
-    try:
-        link_cases(d)
-    except Exception:  # noqa: BLE001 - the links only help the reader
-        pass
     res["catalogue"] = _read(d / "catalogue.json")
     return res

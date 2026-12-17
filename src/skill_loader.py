@@ -36,7 +36,6 @@ AGENT_SKILLS: Dict[str, Tuple[str, ...]] = {
     "testgen_researcher": ("testgen-researcher/SKILL.md",),
     "testgen_explorer": ("testgen-explorer/SKILL.md",),
     "testgen_designer": ("testgen-designer/SKILL.md",),
-    "testgen_judge": ("testgen-judge/SKILL.md",),
 }
 
 

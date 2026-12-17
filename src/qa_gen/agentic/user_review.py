@@ -4,8 +4,9 @@ from __future__ import annotations
 (`execute_stage.decide_cases`), so this is how a person picks what runs.
 
 The decision is kept in the case's `review` (never part of the case's content hash, so an approval does not make an earlier
-execution stale): `review.status` becomes `approved` or `rejected_by_user`, `review.auto_status` keeps what the code gates and
-the judge decided, `review.user_decision` holds `{decision, at, note}`. `reset` puts the automatic status back.
+execution stale): `review.status` becomes `approved` or `rejected_by_user`, `review.auto_status` keeps what the code gates
+decided (there is no AI judge: `pending_review`, `rejected_by_checks` or `needs_clarification`), `review.user_decision` holds
+`{decision, at, note}`. `reset` puts the automatic status back.
 
 A case the code gates rejected cannot be approved (its steps or checks cannot be run as written), nor can a case with an open
 question (the executor reports it as needing clarification whatever its status): change the case or answer the question first.
@@ -36,8 +37,9 @@ def why_not_approvable(case: Any) -> Optional[str]:
 
 
 def apply_decisions(run_dir: Path, decisions: Mapping[str, str], *, note: str = "") -> Dict[str, Any]:
-    """Apply `{case id: approve | reject | reset}` to `cases.json` (and rewrite `cases.md`). Returns `{changed, refused,
-    unknown, statuses}`; nothing is written when no case changed. ValueError for an unknown decision word."""
+    """Apply `{case id: approve | reject | reset}` to `cases.json` (and rewrite `cases.md`). Returns
+    `{changed, refused, unknown, statuses}`; nothing is written when no case changed. ValueError for an unknown decision
+    word."""
     from src.qa_gen.agentic.design_stage import load_cases, render_md
 
     d = Path(run_dir)

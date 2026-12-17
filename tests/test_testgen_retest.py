@@ -1,6 +1,8 @@
 """Catalogue mode, retest: the page's saved suite (approved / rejected cases), the approved ones run again automatically,
-new cases only for what changed (live behaviour, code, catalogue rows not decided before)."""
+new cases only for what changed (live behaviour, code -- catalogue rows have no "already decided" memory, so every row
+stays eligible on a retest)."""
 import json
+import subprocess
 
 from src.qa_gen.agentic import catalogue as cat
 from src.qa_gen.agentic import retest
@@ -10,7 +12,7 @@ from src.qa_gen.agentic.models import Assertion, CaseSet, Step, TestCase
 URL = "https://shop.test/checkout/cart/"
 
 
-def _case(cid, status="not_judged"):
+def _case(cid, status="pending_review"):
     return TestCase(id=cid, title=f"case {cid}", steps=[Step(action="goto", url="/checkout/cart/")],
                     assertions=[Assertion(id="A1", kind="text_contains", expected="x", source="kb", ref="r")],
                     review={"status": status}, requirement_ids=["R1"])
@@ -32,8 +34,7 @@ def _first_run(base, name="20261216-100000-catalogue-cart", commit="aaaaaaaaaa11
             {"id": "OBS-1", "element": "Logo ", "action": "none", "kind": "display",
              "result": 'The logo "DRB Car Spares" links to https://shop.test/', "text": '"Logo": the logo "DRB Car Spares".'},
             {"id": "OBS-2", "element": "here", "action": "click", "kind": "navigation",
-             "result": 'Opens the homepage with title "Home"', "text": 'Click "here": opens the homepage.'}],
-        "links": {"by_case": {"C1": ["TC011", "OBS-1"], "C2": ["OBS-2"], "C3": ["TC001"], "C4": []}}}))
+             "result": 'Opens the homepage with title "Home"', "text": 'Click "here": opens the homepage.'}]}))
     return d
 
 
@@ -47,7 +48,6 @@ def test_saving_decisions_builds_the_pages_suite_and_reset_takes_cases_out(tmp_p
     suite = retest.load_suite("unit", "cart", URL, tmp_path)
     assert retest.suite_path("unit", "cart", URL, tmp_path).parent.name == ".suites"  # the UI skips dot folders
     assert [(c["id"], c["decision"]) for c in retest.suite_cases(suite)] == [("C1", "approved"), ("C2", "rejected"), ("C3", "approved")]
-    assert retest.handled_items(suite) == {"TC011": "approved", "TC001": "approved"}
     assert {b["id"] for b in retest.known_behaviours(suite)} == {"OBS-1", "OBS-2"}  # both decided (approved / rejected)
     assert retest.suite_commit(suite) == "aaaaaaaaaa11"
     ur.apply_decisions(d, {"C1": "reset", "C2": "reset", "C3": "reset"})
@@ -137,8 +137,7 @@ def test_a_retest_runs_the_approved_cases_and_designs_only_what_changed(tmp_path
     assert meta["behaviour_diff"]["new"] == ["OBS-3"] and [s["id"] for s in meta["behaviour_diff"]["same"]] == ["OBS-1", "OBS-2"]
     assert "[OBS-3]" in calls["expected"] and "[OBS-1]" not in calls["expected"] and "[OBS-2]" not in calls["expected"]
     assert "[CHG-1] (code changed since the last test) Mini cart changed" in calls["expected"]
-    picked = [i["id"] for i in meta["items"]]
-    assert "TC011" not in picked and "TC001" not in picked and picked  # decided rows are not picked again
+    assert meta["items"]  # catalogue rows are not tracked by past decision: every row stays eligible on a retest
 
 
 def test_a_retest_with_nothing_changed_designs_nothing(tmp_path, monkeypatch):
@@ -168,9 +167,32 @@ def test_a_case_no_longer_approved_in_its_run_is_left_out(tmp_path):
     ur.apply_decisions(first, {"C1": "approve", "C3": "approve"})
     suite = retest.load_suite("unit", "cart", URL, tmp_path)
     data = json.loads((first / "cases.json").read_text())  # C3 edited by hand back to an automatic status
-    data["cases"][2]["review"]["status"] = "revise"
+    data["cases"][2]["review"]["status"] = "pending_review"
     (first / "cases.json").write_text(json.dumps(data))
     new = tmp_path / "unit" / "r4"
     new.mkdir()
     rows = retest.prepare_previous(new, suite)
-    assert rows[0]["cases"] == ["C1"] and rows[0]["left_out"] == [{"id": "C3", "why": "no longer approved (revise)"}]
+    assert rows[0]["cases"] == ["C1"] and rows[0]["left_out"] == [{"id": "C3", "why": "no longer approved (pending_review)"}]
+
+
+def _git_repo(d, commits: int):
+    d.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q"], cwd=d, check=True)
+    subprocess.run(["git", "config", "user.email", "t@t.test"], cwd=d, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=d, check=True)
+    for i in range(commits):
+        (d / "f.txt").write_text(str(i))
+        subprocess.run(["git", "add", "."], cwd=d, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", str(i)], cwd=d, check=True)
+    return d
+
+
+def test_a_one_commit_mirror_is_flagged_as_shallow_not_as_unchanged(tmp_path):
+    # Seen live: `car`'s git mirror holds exactly one commit, so `same_commit` is vacuously always true and the
+    # code-diff retest path never had anything to compare -- that is a mirror limit, not a "nothing changed" finding.
+    one = _git_repo(tmp_path / "one", 1)
+    many = _git_repo(tmp_path / "many", 3)
+    assert retest._mirror_has_one_commit(one) is True
+    assert retest._mirror_has_one_commit(many) is False
+    assert retest._mirror_has_one_commit(None) is False
+    assert retest._mirror_has_one_commit(tmp_path / "does-not-exist") is False

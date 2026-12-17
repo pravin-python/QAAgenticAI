@@ -1,5 +1,5 @@
-"""Offline tests of test-generation stages 3-4 (Designer + Judge): the deterministic gates, the judge's reply checks and
-final statuses, the designer's revision loop and the stage runner. No database, no network, no model, no git commits."""
+"""Offline tests of test-generation stage 3 (Designer): the deterministic gates, final statuses, the designer's revision
+loop and the stage runner. No database, no network, no model, no git commits."""
 
 from __future__ import annotations
 
@@ -10,12 +10,11 @@ from pathlib import Path
 import pytest
 
 from src.qa_gen.agentic import designer as dz
-from src.qa_gen.agentic import judge as jz
 from src.qa_gen.agentic.context_checks import RepoAtCommit
 from src.qa_gen.agentic.design_checks import (issues_for_revision, literal_fragments, load_test_data, set_from_output,
                                               validate_cases)
 from src.qa_gen.agentic.design_stage import render_csv, render_md, run_design, seed_ledger
-from src.qa_gen.agentic.models import (ContextBrief, DesignerOutput, JudgeOutput, Requirement, UiMap, UiPage, UiTarget)
+from src.qa_gen.agentic.models import ContextBrief, DesignerOutput, Requirement, UiMap, UiPage, UiTarget
 from src.retrieval.evidence import EvidenceLedger
 
 C = "abc1234567"
@@ -290,34 +289,6 @@ def test_coverage_duplicates_writes_and_cases_that_check_nothing(repo):
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# judge
-# ----------------------------------------------------------------------------------------------------------------------
-def test_judge_sees_the_cited_lines_and_its_reply_is_checked(repo):
-    cs = _gate(repo, [_case("C1"), _case("C2", reqs=("R1",), assertions=[
-        {"kind": "url_contains", "expected": "keyword=", "source": "kb", "ref": f"{T}:2-2@{C}"}]), _case("C3", assertions=[])])
-    payload = jz.judge_payload(cs, _brief(), _map(), repo)
-    assert "Have no brands." in payload["cited_code"][f"{T}:14-14@{C}"] and payload["cited_code"][f"{T}:14-14@{C}"].startswith("14: ")
-    assert [t["id"] for t in payload["ui_targets"]] == ["T1", "T2", "T3"]
-    assert payload["cases"][2]["already_found_by_code"] == ["case: no assertion and no needs_clarification question"]
-    reply = JudgeOutput.model_validate({"cases": [
-        {"case_id": "C1", "relevance": 5, "assertions_follow_source": 5, "clarity": 9, "testability": 4, "verdict": "APPROVE"},
-        {"case_id": "C2", "relevance": 5, "assertions_follow_source": 2, "clarity": 5, "testability": 5, "verdict": "approve"},
-        {"case_id": "C9", "relevance": 5, "verdict": "approve"}],
-        "coverage_gaps": [{"requirement_id": "R1", "missing": "no positive search"}, {"requirement_id": "R7", "missing": "x"}]})
-    checked = jz.check_judge(reply, cs)
-    v = {c["case_id"]: c for c in checked["cases"]}
-    assert v["C1"]["verdict"] == "approve" and v["C1"]["clarity"] == 5
-    assert v["C2"]["verdict"] == "revise"  # a score below 3 cannot approve
-    assert checked["not_judged"] == ["C3"] and checked["unknown_case_ids"] == ["C9"] and len(checked["coverage_gaps"]) == 1
-    jz.finalize(cs, checked)
-    assert [c.review["status"] for c in cs.cases] == ["approved", "revise", "rejected_by_checks"]
-    assert cs.coverage == {"R1": [], "R2": ["C1"]}
-    issues = issues_for_revision(cs, checked)
-    assert any(i.startswith("C2 (judge: revise)") for i in issues) and any("coverage gap" in i for i in issues)
-    md, csv_text = render_md(cs), render_csv(cs)
-    assert "## C1: case C1" in md and "**approved**" in md and csv_text.splitlines()[0].startswith("id,status,title")
-
-
 # ----------------------------------------------------------------------------------------------------------------------
 # designer loop and stage runner
 # ----------------------------------------------------------------------------------------------------------------------
@@ -362,14 +333,14 @@ def test_stage_runner_writes_exactly_cases_json_and_cases_md(repo, tmp_path, mon
 
     monkeypatch.setattr(dz, "design", fake_design)
     monkeypatch.setattr("src.qa_gen.agentic.design_stage.RepoAtCommit", lambda d, c: repo)
-    res = run_design(run, use_judge=False, repo_dir=repo.repo_dir)
+    res = run_design(run, repo_dir=repo.repo_dir)
     data = json.loads((run / "cases.json").read_text(encoding="utf-8"))
     assert set(res["paths"]) == {"cases_json", "cases_md"}
     assert sorted(f.name for f in run.iterdir()) == ["cases.json", "cases.md", "requirements.json", "ui_map.json"]
-    assert data["stage"]["n"] == 3 and data["cases"][0]["review"]["status"] == "not_judged"
+    assert data["stage"]["n"] == 3 and data["cases"][0]["review"]["status"] == "pending_review"
     assert data["validation"]["ok"] and data["done_when"]["every_case_passes_the_code_gates"]
     assert (run / "cases.md").read_text(encoding="utf-8").startswith("# Test cases: p")
-    assert data["judge"]["rounds"][0]["judge"] is None and data["judge"]["final"][0]["case"] == "C1"
+    assert data["judge"]["rounds"][0]["round"] == 1  # the per-round gate history, kept under the old key name "judge"
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -445,77 +416,6 @@ def test_model_scalars_become_text_instead_of_failing_the_reply():
     assert c.id == "1" and c.steps[0].data == "10" and c.needs_clarification is None and c.assertions[0].ref == ""
 
 
-def test_judge_verdict_rules_payload_and_not_covered(repo):
-    cs = _gate(repo, [_case("C1"), _case("C2", reqs=("R1",), assertions=[
-        {"kind": "count", "target": "T6", "expected": 1, "count_op": "gte", "source": "kb", "ref": f"`{T}:1-14@{C}`"}],
-        preconditions=["Admin setting brand/result/on = 1"])], not_covered=[{"requirement_id": "R1", "reason": "too hard"}])
-    payload = jz.judge_payload(cs, _brief(), _map(), repo)
-    assert any(k.startswith("`") for k in payload["cited_code"])  # backticked refs still get their lines
-    long = jz.excerpt(f"{T}:1-14@{C}", repo, ["Have no brands."])
-    assert "14: " in long
-    reply = JudgeOutput.model_validate({"cases": [
-        {"case_id": "C1", "relevance": 5, "assertions_follow_source": 5, "clarity": 5, "testability": 5, "verdict": "approve",
-         "bad_assertions": [{"id": "A1", "reason": "x"}]},
-        {"case_id": "C2", "relevance": 5, "assertions_follow_source": 5, "clarity": 5, "testability": 5, "verdict": "approve",
-         "priority_ok": False}],
-        "not_covered": [{"requirement_id": "R1", "accept": False, "reason": "a search box is testable"}]})
-    checked = jz.check_judge(reply, cs)
-    assert [c["verdict"] for c in checked["cases"]] == ["revise", "revise"]
-    assert checked["not_covered_rejected"] == ["R1"]
-    assert any("not accepted" in i for i in issues_for_revision(cs, checked))
-
-
-def test_judge_model_differs_from_the_designers_when_one_is_listed():
-    class Llm:
-        models = ["big", "mid", "tiny"]
-        fast_model = "tiny"
-
-    class Reg:
-        def _get_spec(self, p):
-            return type("S", (), {"llm": Llm})
-
-        def resolve_llm_model(self, provider_name=None, model_name=None, fast=False):
-            return provider_name, model_name or "big"
-
-    assert jz.resolve_judge_model(None, None, ("nv", "big"), Reg()) == ("nv", "mid")
-    assert jz.resolve_judge_model(None, None, ("nv", "mid"), Reg()) == ("nv", "big")
-    assert jz.resolve_judge_model("nv", "x", ("nv", "big"), Reg()) == ("nv", "x")
-
-
-def test_a_failed_judge_keeps_earlier_verdicts_and_the_best_round(repo, tmp_path, monkeypatch):
-    from src.qa_gen.agentic import design_stage as st
-
-    run = tmp_path / "run"
-    run.mkdir()
-    (run / "requirements.json").write_text(json.dumps(_brief().model_dump(mode="json")), encoding="utf-8")
-    (run / "ui_map.json").write_text(json.dumps(_map().model_dump(mode="json")), encoding="utf-8")
-    calls = []
-
-    async def fake_judge(cs, *a, **k):
-        calls.append(len(calls))
-        if len(calls) == 1:
-            return {"cases": [{"case_id": "C1", "verdict": "approve"}, {"case_id": "C2", "verdict": "revise"}],
-                    "coverage_gaps": [], "not_judged": [], "not_covered": [], "not_covered_rejected": []}
-        return {"error": "rate limited", "errors": []}
-
-    def fake_design(project, brief, m, test_data, evaluate, *a, **k):
-        c2 = _case("C2", reqs=("R1",), assertions=[{"kind": "url_contains", "expected": "keyword=", "source": "kb",
-                                                    "ref": f"{T}:2-2@{C}"}])
-        out = DesignerOutput.model_validate({"cases": [_case("C1"), c2]})
-        asyncio.run(evaluate(out, 1))
-        c2["title"] = "changed"
-        res = asyncio.run(evaluate(DesignerOutput.model_validate({"cases": [_case("C1"), c2]}), 2))
-        return res[0], {"rounds": [], "kb_calls": [], "seconds": 1.0}
-
-    monkeypatch.setattr(dz, "design", fake_design)
-    monkeypatch.setattr(jz, "judge_async", fake_judge)
-    monkeypatch.setattr("src.qa_gen.agentic.design_stage.RepoAtCommit", lambda d, c: repo)
-    res = st.run_design(run, repo_dir=repo.repo_dir)
-    status = {c.id: c.review["status"] for c in res["cases"].cases}
-    assert len(calls) == 3  # round 1, round 2 and its retry
-    assert status["C1"] == "approved"  # unchanged since round 1: its verdict is carried forward
-
-
 def test_values_the_case_entered_need_no_source_but_the_text_around_them_does(repo):
     from src.qa_gen.agentic.design_checks import _rest_after_own, case_values
     from src.qa_gen.agentic.models import TestCase
@@ -554,9 +454,10 @@ def test_values_the_case_entered_need_no_source_but_the_text_around_them_does(re
     assert cs.cases[0].assertions[0].ref == f"{T}:2-6@{C}"  # moved 4 lines (more than stage 1's 3) to `name="keyword"`
     warned = {(w["case"], w["code"]) for w in cs.validation["warnings"]}
     assert {("C1", "value_from_case_data"), ("C1", "citation_widened"), ("C2", "value_from_case_data")} <= warned
-    payload = jz.judge_payload(cs, _brief(), _map(), repo)
-    told = {c["id"]: c["values_the_case_entered_itself"] for c in payload["cases"]}
-    assert told["C1"] and "zzqxwv" in told["C1"][0] and not told["C3"]
+    by_id = {c.id: c for c in cs.cases}
+    c1_warnings = [w["detail"] for w in by_id["C1"].review.get("gate_warnings") or [] if w.get("code") == "value_from_case_data"]
+    c3_warnings = [w for w in by_id["C3"].review.get("gate_warnings") or [] if w.get("code") == "value_from_case_data"]
+    assert c1_warnings and "zzqxwv" in c1_warnings[0] and not c3_warnings
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -717,24 +618,6 @@ def test_a_case_covering_a_list_filter_without_reading_the_items_is_a_coverage_g
     cs = _gap_gate(repo, [{**url_only, "assertions": [_URL_ONLY, items]}], facts=[f], obligations=[o])
     assert "filter_results_unchecked" not in {g["code"] for g in cs.validation["requirement_gaps"]}
 
-
-def test_the_judge_reply_copying_its_prompt_example_or_asking_for_an_answered_requirement_is_not_kept(repo):
-    from src.qa_gen.agentic.models import CaseSet
-
-    ex = sorted(jz.prompt_examples())
-    assert ex and all(x.startswith(("the behaviour", "why it can")) for x in ex)  # placeholders, not copyable sentences
-    cs = _gate(repo, [_case("C1"), _case("C2", reqs=("R1",), needs_clarification="Which field filters the brands?",
-                                         steps=[{"action": "goto", "url": "/brands"}], assertions=[])],
-               not_covered=[{"requirement_id": "R1", "obligation_id": "R1.positive_flow.1", "reason": "R1.positive_flow.1: unclear"}])
-    copied = "<why it can or cannot be checked on the site, from the designer's reason, in your own words>"
-    out = JudgeOutput.model_validate({"cases": [], "coverage_gaps": [
-        {"requirement_id": "R1", "missing": "no case checks the brand filter"},
-        {"requirement_id": "R2", "missing": "<the behaviour no case checks, in your own words>"}],
-        "not_covered": [{"requirement_id": "R1", "obligation_id": "R1.positive_flow.1", "accept": True, "reason": copied}]})
-    res = jz.check_judge(out, cs)
-    assert res["coverage_gaps"] == []  # R1 is answered by a question; R2's gap was the placeholder
-    assert {d["requirement_id"] for d in res["coverage_gaps_dropped"]} == {"R1", "R2"}
-    assert res["not_covered"][0]["accept"] is True and "no reason of its own" in res["not_covered"][0]["reason"]
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -898,46 +781,6 @@ def test_two_opposite_checks_of_one_element_at_one_moment_are_rejected_a_toggle_
     assert not _issue(cs, "C1", "contradictory_assertions") and not _issue(cs, "C1", "after_step_out_of_range")
     cs = _gate(repo, [_case("C1", steps=toggle, assertions=[{**both[0], "after_step": 9}])])
     assert [p["item"] for p in _issue(cs, "C1", "after_step_out_of_range")] == ["A1"]
-
-
-def test_the_judge_cannot_call_a_toggle_a_contradiction_code_overrules_that_claim():
-    from src.qa_gen.agentic.design_checks import contradicting_pairs
-    from src.qa_gen.agentic.judge_claims import check_claim
-    toggle = _tc([{"action": "goto", "url": "/p"}, {"action": "click", "target": "the tab"}, {"action": "click", "target": "the tab"}],
-                 [{"kind": "visible", "target": "panel", "after_step": 2}, {"kind": "hidden", "target": "panel", "after_step": 3}])
-    claim = "A1 (visible) and A2 (hidden) contradict each other: the same panel cannot be visible and hidden."
-    assert not contradicting_pairs(toggle)
-    assert check_claim(claim, toggle, ["A1", "A2"], None, None, None)  # overruled, with the reason
-    same = _tc([{"action": "goto", "url": "/p"}, {"action": "click", "target": "the tab"}],
-               [{"kind": "visible", "target": "panel"}, {"kind": "hidden", "target": "panel"}])
-    assert contradicting_pairs(same) and check_claim(claim, same, ["A1", "A2"], None, None, None) is None
-
-
-def test_the_judge_cannot_hold_a_case_back_for_an_ambiguous_locator_the_executor_never_gets():
-    from types import SimpleNamespace as NS
-    from src.qa_gen.agentic.judge_claims import check_claim
-    case = _tc([{"action": "goto", "url": "/"}, {"action": "click", "target": "T2"}], [{"kind": "visible", "target": "T1", "after_step": 2}])
-    claim = "T2 locator matches multiple elements (ambiguous): the case clicks a button that may not be the intended opener."
-    one_shown = NS(targets=[NS(id="T2", live={"count": 2, "shown_count": 1, "described": 'button named "Menu"'}),
-                            NS(id="T1", live={"count": 2, "shown_count": 0, "described": 'container with "Contact Us"'})])
-    assert check_claim(claim, case, ["A1"], None, one_shown, None)  # overruled: one copy is shown, and the executor is given words
-    two_shown = NS(targets=[NS(id="T2", live={"count": 2, "shown_count": 2, "described": 'button named "Menu"'}), one_shown.targets[1]])
-    assert check_claim(claim, case, ["A1"], None, two_shown, None) is None  # two copies on screen at once: the claim stands
-    no_words = NS(targets=[NS(id="T2", live={"count": 2, "shown_count": 1}), one_shown.targets[1]])
-    assert check_claim(claim, case, ["A1"], None, no_words, None) is None
-
-
-def test_a_claim_that_asks_for_a_check_another_case_already_makes_is_overruled():
-    from types import SimpleNamespace as NS
-    from src.qa_gen.agentic.judge_claims import check_claim
-    case = _tc([{"action": "goto", "url": "/"}], [{"kind": "visible", "target": "x"}])
-    case.id = "C2"
-    other = _tc([{"action": "goto", "url": "/"}], [{"kind": "hidden", "target": "x"}])
-    other.id = "C5"
-    cs = NS(cases=[case, other])
-    text = "The case does not verify that the sidebar is hidden on page load. R1 is covered by C5, but C2 does not include that check."
-    assert check_claim(text, case, ["A1"], cs, None, None)
-    assert check_claim(text.replace("C5", "C9"), case, ["A1"], cs, None, None) is None
 
 
 # ---- `{{chars:N}}`: a long boundary value is written by code, never typed out by the model ------------------------------

@@ -1474,6 +1474,13 @@ def research_task(project_id: str, task: str, url: Optional[str], kb: Dict[str, 
             return None
         best["out"] = out
         issues = validate(out)
+        if not issues and not out.requirements and not log.calls:
+            # a valid but empty answer with no investigation at all: nothing in `validate` catches this shape (zero
+            # requirements is not by itself wrong), so without this it silently ends the run instead of using the
+            # one-revision retry every other validation issue already gets
+            issues = ["you answered with zero requirements and made no tool calls. Call search / read_source to "
+                      "investigate the task first, or if genuinely nothing applies here, say so in a requirement "
+                      "with status 'unclear' and why."]
         info["rounds"].append({"round": 1, "requirements": len(out.requirements), "issues": issues})
         if issues and deadline.soft_reached():
             info["errors"].append({"error": f"researcher reached the {run_seconds()} s time limit (QA_RESEARCHER_SECONDS) "
@@ -1489,6 +1496,11 @@ def research_task(project_id: str, task: str, url: Optional[str], kb: Dict[str, 
                 out = revised
                 best["out"] = out
                 info["rounds"].append({"round": 2, "requirements": len(out.requirements), "issues": validate(out)})
+            else:
+                # round 1's output is kept as-is, unrevised, even though `issues` says it needs a fix: that must be
+                # visible to whoever reads requirements.json, not silently lost in the parse-error list
+                info["revision_dropped"] = {"issues": issues,
+                                            "note": "the revision turn's reply could not be parsed; round 1's output was kept unrevised"}
         return out
 
     # Soft limit: run_seconds() of active time (provider rate-limit waits do not count), then the answer is forced.

@@ -3,18 +3,18 @@ from __future__ import annotations
 """Catalogue mode, retest: the saved suite of one page and what changed since it was decided.
 
 A page (project + area + page path) keeps a suite in `<out>/<project>/.suites/<key>.json`: per catalogue run, the cases the
-user approved or rejected, the live behaviours and catalogue rows those cases cover, and the KB commit the run was made
-at. `sync_suite` rebuilds a run's part from its `cases.json` each time the user saves decisions.
+user approved or rejected and the KB commit the run was made at. `sync_suite` rebuilds a run's part from its `cases.json`
+each time the user saves decisions.
 
 When the page is tested again:
 
 1. every approved case of the suite runs again, automatically, on a copy of its own run's files
    (`<new run>/previous/<source run>/`: the cases, `ui_map.json`, `requirements.json`). Rejected cases never run;
 2. the live page is explored again, and only behaviours that are new or changed since the suite was decided are kept;
-3. the code of the KB is compared with the commit of the suite: changes that reach the page become requirements `CHG-n`;
-4. catalogue rows the user already decided on are not picked again by default.
+3. the code of the KB is compared with the commit of the suite: changes that reach the page become requirements `CHG-n`.
 
-Only what 2-4 found is designed into new cases; if nothing changed, no case is generated.
+Catalogue rows are not tracked by past decision: every row is offered again each run (there is no per-row "already
+decided" memory). Only what 2-3 found is designed into new cases; if nothing changed, no case is generated.
 """
 
 import json
@@ -70,16 +70,6 @@ def suite_cases(suite: Optional[Dict[str, Any]], decision: Optional[str] = None)
     return out
 
 
-def handled_items(suite: Optional[Dict[str, Any]]) -> Dict[str, str]:
-    """Catalogue row id -> "approved" when a case covering it was approved in some run, else "rejected"."""
-    out: Dict[str, str] = {}
-    for c in suite_cases(suite):
-        for x in c.get("covers") or []:
-            if not x.startswith(("OBS-", "CHG-")) and out.get(x) != "approved":
-                out[x] = c["decision"]
-    return out
-
-
 def known_behaviours(suite: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """The live behaviours the decided cases of the suite cover, newest run first (each has `run`)."""
     out: List[Dict[str, Any]] = []
@@ -100,14 +90,11 @@ def suite_commit(suite: Optional[Dict[str, Any]]) -> Optional[str]:
 def sync_suite(run_dir: Path) -> Optional[Dict[str, Any]]:
     """Rebuild this catalogue run's part of its page's suite from the user's decisions in `cases.json`. Returns the suite
     (None for a run that is not a catalogue run). Cases nobody decided on are not part of the suite."""
-    from src.qa_gen.agentic.catalogue import link_cases
-
     d = Path(run_dir)
     meta = _read(d / "catalogue.json")
     cs = _read(d / "cases.json")
     if not meta or not cs:
         return None
-    links = ((meta.get("links") or {}).get("by_case")) or link_cases(d).get("by_case") or {}
     project = cs.get("project") or d.parent.name
     area_id = (meta.get("area") or {}).get("id") or ""
     url = meta.get("url") or cs.get("base_url") or ""
@@ -119,14 +106,13 @@ def sync_suite(run_dir: Path) -> Optional[Dict[str, Any]]:
         if ud.get("decision") not in DECIDED:
             continue
         decided.append({"id": c["id"], "title": c.get("title"), "type": c.get("type"), "decision": DECIDED[ud["decision"]],
-                        "at": ud.get("at"), "note": ud.get("note"), "covers": list(links.get(c["id"]) or [])})
-    covered = {x for c in decided for x in c["covers"]}
+                        "at": ud.get("at"), "note": ud.get("note")})
     if decided:
         suite["runs"][d.name] = {
             "kb_commit": (cs.get("kb") or {}).get("commit"), "url": url, "cases": decided,
             "behaviours": [{k: b.get(k) for k in ("id", "element", "action", "result", "kind", "text")}
-                           for b in meta.get("behaviours") or [] if b.get("id") in covered],
-            "changes": [ch for ch in meta.get("code_changes") or [] if ch.get("id") in covered]}
+                           for b in meta.get("behaviours") or []],
+            "changes": list(meta.get("code_changes") or [])}
     else:
         suite["runs"].pop(d.name, None)
     suite["updated"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -177,6 +163,22 @@ def same_commit(a: Optional[str], b: Optional[str]) -> bool:
     return bool(a and b and (a.startswith(b[:10]) or b.startswith(a[:10])))
 
 
+def _mirror_has_one_commit(repo_dir: Optional[Path]) -> bool:
+    """True when the project's git mirror holds a single commit (a shallow/one-shot ingest), in which case `same_commit`
+    is vacuously always true and the code-diff path below never has anything to diff against -- that is a limit of the
+    mirror, not a finding that nothing changed, and must not be reported as one (seen live: `car`'s mirror is 1 commit)."""
+    if repo_dir is None:
+        return False
+    import subprocess
+
+    try:
+        out = subprocess.run(["git", "-C", str(repo_dir), "rev-list", "--count", "HEAD"],
+                             capture_output=True, text=True, timeout=10, check=False)
+        return out.returncode == 0 and out.stdout.strip() in ("0", "1")
+    except Exception:  # noqa: BLE001 - this only shapes a message; a git/subprocess problem falls back to the old wording
+        return False
+
+
 def changes_for_page(requirements: Iterable[Any], url: str) -> List[Dict[str, Any]]:
     """The change-mode requirements whose pages include this page, as `CHG-n` lines."""
     page = page_path(url)
@@ -205,11 +207,16 @@ def code_changes(project: str, from_commit: Optional[str], url: str) -> Dict[str
     if not from_commit:
         res["note"] = "the suite has no KB commit"
         return res
-    if same_commit(from_commit, to):
-        res["note"] = "the KB is at the same commit as the suite: no code change"
-        return res
     if kb.get("repo_dir") is None:
         res["error"] = "the project's git mirror is missing"
+        return res
+    if same_commit(from_commit, to):
+        if _mirror_has_one_commit(kb["repo_dir"]):
+            res["note"] = ("code-diff coverage unavailable: the project's git mirror holds only one commit, so there "
+                          "is nothing to diff the suite's commit against -- this does NOT confirm the code is unchanged")
+            res["shallow_mirror"] = True
+        else:
+            res["note"] = "the KB is at the same commit as the suite: no code change"
         return res
     patch = diff_commits(kb["repo_dir"], from_commit, to)
     repo = RepoAtCommit(kb["repo_dir"], to)

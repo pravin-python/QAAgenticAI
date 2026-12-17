@@ -150,7 +150,7 @@ def test_pipeline_runs_stage_5_only_when_asked_and_when_a_case_is_approved(tmp_p
     assert res["stopped_after"] == "design" and "no approved test case" in res["stop_reason"]
 
 
-def test_testgen_command_chains_the_executor_unless_no_execute_is_given(monkeypatch):
+def test_testgen_command_always_stops_after_design_and_hints_at_review_and_execute(monkeypatch):
     import src.cli_qa as cli
     from src.cli import app
     from src.qa_gen.agentic import pipeline as pl
@@ -159,20 +159,17 @@ def test_testgen_command_chains_the_executor_unless_no_execute_is_given(monkeypa
     monkeypatch.setattr(pl, "run_task_pipeline", lambda project, url, task, expected, **kw: got.update(kw) or {"run_dir": "/tmp/run"})
     monkeypatch.setattr(cli, "tool_list_projects", lambda: {"projects": [{"project_id": "car"}]})
     base = ["testgen", "--url", "https://shop.example", "--project", "car", "--task", "x", "--expected", ""]
-    assert CliRunner().invoke(app, base).exit_code == 0
-    assert got["execute"] is True  # stage 5 runs by default
-    got.clear()
-    assert CliRunner().invoke(app, [*base, "--no-execute"]).exit_code == 0
-    assert "execute" not in got
-    r = CliRunner().invoke(app, [*base, "--execute", "--allow-host", "a.example", "--allow-host", "b.example", "--auth", "shop"])
+    r = CliRunner().invoke(app, [*base, "--allow-host", "a.example", "--allow-host", "b.example"])
     assert r.exit_code == 0, r.output
-    assert got["execute"] is True and got["auth"] == "shop" and got["allow_hosts"] == ("a.example", "b.example")
-    assert "execution.json" in r.output and "report.md" in r.output
-    assert CliRunner().invoke(app, [*base, "--no-execute", "--auth", "shop"]).exit_code == 2  # --auth needs --execute
+    assert "execute" not in got and "auth" not in got  # there is no --execute/--auth any more: design only
+    assert got["allow_hosts"] == ("a.example", "b.example")
+    assert "cases.md" in r.output and "cases.json" in r.output
+    assert "testgen-review" in r.output and "testgen-execute" in r.output  # next-step hints
+
     monkeypatch.setattr(pl, "run_task_pipeline", lambda *a, **k: {"run_dir": "/tmp/run", "stopped_after": "design",
                                                                    "stop_reason": "stage design produced no approved test case"})
-    r = CliRunner().invoke(app, [*base, "--execute"])
-    assert r.exit_code == 1 and "Not executed" in r.output and "Stopped after" not in r.output
+    r = CliRunner().invoke(app, base)
+    assert r.exit_code == 1 and "Stopped after" in r.output
 
 
 def test_testgen_execute_command_passes_its_options_and_failing_cases_are_not_a_command_failure(tmp_path, monkeypatch):
@@ -321,8 +318,9 @@ def test_requests_the_host_allow_list_blocked_are_one_line_not_a_wall_of_observa
 
 
 def test_only_approved_cases_are_ever_runnable_whatever_else_is_asked():
-    cases = [mk_case("C1"), mk_case("C2", status="revise"), mk_case("C3", status="rejected_by_checks"), mk_case("C4", status="rejected_by_judge"),
-             mk_case("C5", status="not_judged"), mk_case("C6", status="needs_clarification", needs_clarification="which?")]
+    cases = [mk_case("C1"), mk_case("C2", status="pending_review"), mk_case("C3", status="rejected_by_checks"),
+             mk_case("C4", status="rejected_by_user"), mk_case("C5", status="pending_review"),
+             mk_case("C6", status="needs_clarification", needs_clarification="which?")]
     for only in (None, ["C1", "C2", "C3", "C4", "C5", "C6"]):  # naming a case with --only does not approve it
         d = ex.decide_cases(cases, only=only, allow_writes=True, missing={})
         assert [c for c, v in d.items() if v.get("state") == "runnable"] == ["C1"]

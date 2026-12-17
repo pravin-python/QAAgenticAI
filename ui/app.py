@@ -1,10 +1,11 @@
 """Disposable Streamlit UI around the agentic test-generation pipeline (`qa_kb.py testgen`).
 
-Four views: Projects (pick a project, start a run), Catalogue (test one page / functionality against the QA catalogues and what
-the live page does, then approve or reject the cases and run the approved ones), Cases (what the designer + judge wrote), Report
-(what the browser run found). It adds no logic of its own: a run is the same `qa_kb.py testgen` / `testgen-catalogue` /
+Three pages, in this order: Projects (the list, and add a project = ingest it), Tasks (start a run) and Catalogue (test one page / functionality against the QA catalogues and what
+the live page does, then approve or reject the cases and run the approved ones). Tasks and Catalogue each have Cases (what the designer
+wrote, no AI judge: you approve or reject it yourself) and Report (what the browser run found). It adds no logic of its own: a run is the same `qa_kb.py testgen` / `testgen-catalogue` /
 `testgen-execute` command, started as a background process, and every view only reads the files those commands leave in
 `testgen_output/<project>/<run_id>/` (the approve / reject decisions are written by `user_review`, as `testgen-review` does).
+Regular-task runs and catalogue runs are kept apart: the sidebar run list, Cases and Report follow the page.
 Delete the `ui/` folder to remove it.
 
     venv/bin/streamlit run ui/app.py
@@ -30,11 +31,62 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 OUT = ROOT / "testgen_output"  # the pipeline's default base folder (pipeline.DEFAULT_OUTPUT_DIR)
-JOBS = OUT / ".ui_jobs"  # one <project>__<run_id>.json (+ .log, .exit) per run started from this UI
+JOBS = OUT / ".ui_jobs"  # one <project>__<run_id>.json (+ .exit) per run started from this UI
+INGEST = OUT / ".ui_ingest"  # the same files for "Add a project" (ingest) jobs, kept apart so they never show up as test runs
+# One running log, not one file per run: every task-mode run and every catalogue-mode run (and the execute run of
+# either's cases) appends to GENERAL_LOG. Ingest jobs keep their own per-job log file (a different concern, not a test
+# run). A header line tells one run's section apart from the next in the shared file.
+GENERAL_LOG = JOBS / "general.log"
+_LOG_HEADER_RE = re.compile(r"^=== (?P<key>\S+) started .*? ===\s*$", re.M)
+
+
+def _log_header(key: str, label: str) -> bytes:
+    return f"\n=== {key} started {datetime.now().isoformat(timespec='seconds')} :: {label} ===\n".encode("utf-8")
+
+
+def _log_section(log_path: Path, key: str) -> str:
+    """This run's own slice of a shared log file: from its header to the next run's header, or the end of the file.
+    "" if the file or this run's header is not there."""
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    matches = list(_LOG_HEADER_RE.finditer(text))
+    starts = [m.end() for m in matches if m.group("key") == key]
+    if not starts:
+        return ""
+    start = starts[-1]  # the newest section, if this run's key was ever reused (e.g. re-running the same cases)
+    end = next((m.start() for m in matches if m.start() > start), len(text))
+    return text[start:end]
+
+
+def _log_text(meta: Dict[str, Any]) -> str:
+    """A job's own log text: its section of the shared log it was started into, or (a job started before logs were
+    merged) its own now-gone per-run .log file."""
+    log_path = meta.get("log")
+    if log_path:
+        return _log_section(Path(log_path), Path(meta["stem"]).name)
+    try:
+        return Path(meta["stem"]).with_suffix(".log").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _popen_logged(cmd: List[str], log_path: Path, exit_path: Path, key: str, label: str) -> subprocess.Popen:
+    """Start `cmd` in the background; its stdout+stderr are appended to `log_path`, preceded by a header naming this
+    run (`key`, the job's unique stem name, so its section can be found again; `label` is just the human-readable
+    text after it). `exit_path` records the exit code, written by bash, so "finished" survives a Streamlit restart."""
+    JOBS.mkdir(parents=True, exist_ok=True)
+    env = {**os.environ, "NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "160", "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
+    with open(log_path, "ab") as log:
+        log.write(_log_header(key, label))
+        log.flush()
+        return subprocess.Popen(["bash", "-c", '"$@"; echo $? > "$0"', str(exit_path), *cmd], cwd=ROOT, env=env,
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
 # Stage names shown to the user. "UI map" (the explore stage: elements from the templates, no browser) was "Explore",
 # too close to "Live explore"; the internal keys and file names stay as they were.
 BROWSE, RULES, ELEMENTS, CHECK_SITE, WRITE, WRITE_REVIEW, RUN, RERUN = (
-    "Live explore", "Context", "UI map", "Live probe", "Design", "Design + judge", "Execute", "Previous cases")
+    "Live explore", "Context", "UI map", "Live probe", "Design", "Design", "Execute", "Previous cases")
 STAGES = [  # (label, file the stage leaves in the run folder)
     (RULES, "requirements.json"),
     (ELEMENTS, "ui_map.json"),
@@ -55,8 +107,8 @@ VERDICTS = {  # execution.json verdict -> (label, streamlit colour)
     "blocked": ("BLOCKED", "violet"),
     "skipped": ("SKIPPED", "gray"),
 }
-REVIEW_COLOURS = {"approved": "green", "revise": "orange", "rejected_by_checks": "red", "rejected": "red", "rejected_by_user": "red",
-                  "rejected_by_judge": "red", "needs_clarification": "violet"}
+REVIEW_COLOURS = {"approved": "green", "pending_review": "blue", "rejected_by_checks": "red", "rejected": "red",
+                  "rejected_by_user": "red", "needs_clarification": "violet"}
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 st.set_page_config(page_title="QA Agent", page_icon="🧪", layout="wide")
@@ -104,6 +156,18 @@ def run_dirs(project: str) -> List[Path]:
     return sorted((p for p in base.iterdir() if p.is_dir() and not p.name.startswith(".")), key=lambda p: p.name, reverse=True)
 
 
+KIND_TASK, KIND_CATALOGUE, KIND_PROJECTS = "Regular tasks", "Catalogue", "Projects"
+
+
+def is_catalogue_run(d: Path) -> bool:
+    """A run made by `testgen-catalogue` (folder `<time>-catalogue-<slug>`, holds catalogue.json); every other run is a regular task."""
+    return (d / "catalogue.json").exists() or "-catalogue-" in d.name
+
+
+def runs_of_kind(project: str, kind: str) -> List[Path]:
+    return [d for d in run_dirs(project) if is_catalogue_run(d) == (kind == KIND_CATALOGUE)]
+
+
 def stages_done(d: Path) -> List[str]:
     return [label for label, f in STAGES if (d / f).exists()]
 
@@ -133,7 +197,7 @@ def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40] or "run"
 
 
-def start_job(project: str, url: str, task: str, expected: str, *, execute: bool, probe: bool, judge: bool, allow_host: bool) -> Dict[str, Any]:
+def start_job(project: str, url: str, task: str, expected: str, *, probe: bool, allow_host: bool) -> Dict[str, Any]:
     from src.qa_gen.agentic.pipeline import check_url  # the CLI's own URL check
 
     url = check_url(url)
@@ -143,20 +207,15 @@ def start_job(project: str, url: str, task: str, expected: str, *, execute: bool
     run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{_slug(task)}"
     JOBS.mkdir(parents=True, exist_ok=True)
     stem = JOBS / f"{project}__{run_id}"
+    # stages 1-3 only (no AI judge, and never executes on its own): review_run's "Run the N approved case(s)" button
+    # (start_execute_job) is the deliberate, separate next step, once the user has approved something
     cmd = [sys.executable, str(ROOT / "qa_kb.py"), "testgen", f"--url={url}", f"--task={task}", f"--expected={expected.strip()}",
-           f"--project={project}", f"--run-id={run_id}", "--execute" if execute else "--no-execute",
-           "--probe" if probe else "--no-probe"]
-    if not judge:
-        cmd.append("--no-judge")
+           f"--project={project}", f"--run-id={run_id}", "--probe" if probe else "--no-probe"]
     if allow_host:
         cmd.append(f"--allow-host={urlsplit(url).hostname}")
-    env = {**os.environ, "NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "160", "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
-    with open(stem.with_suffix(".log"), "wb") as log:
-        # bash records the exit code of the command, so "finished" survives a Streamlit restart
-        proc = subprocess.Popen(["bash", "-c", '"$@"; echo $? > "$0"', str(stem.with_suffix(".exit")), *cmd], cwd=ROOT, env=env,
-                                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    proc = _popen_logged(cmd, GENERAL_LOG, stem.with_suffix(".exit"), stem.name, f"{project}: {task[:80]}")
     meta = {"project": project, "run_id": run_id, "url": url, "task": task, "expected": expected.strip(), "pid": proc.pid,
-            "started": time.time(), "execute": execute, "probe": probe, "judge": judge, "stem": str(stem)}
+            "started": time.time(), "probe": probe, "stem": str(stem), "kind": "task", "log": str(GENERAL_LOG)}
     stem.with_suffix(".json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
     _procs()[stem.name] = proc
     return meta
@@ -185,9 +244,8 @@ def job_status(meta: Dict[str, Any]) -> str:
 
 def stop_reason(meta: Dict[str, Any]) -> str:
     """Why the pipeline stopped before its last stage, as the CLI prints it ("Not executed: ..." / "Stopped after the X stage: ...")."""
-    try:
-        text = ANSI.sub("", Path(meta["stem"]).with_suffix(".log").read_text(encoding="utf-8", errors="replace"))
-    except OSError:
+    text = ANSI.sub("", _log_text(meta))
+    if not text:
         return ""
     text = re.sub(r"\s+", " ", text)  # the terminal wraps long lines
     m = (re.search(r"Not executed: (.+?)\. Test cases:", text) or re.search(r"Stopped after the (\w+) stage: (.+?)\. No test cases", text)
@@ -212,10 +270,7 @@ def jobs_for(project: str) -> List[Dict[str, Any]]:
 
 
 def log_tail(meta: Dict[str, Any], lines: int = 40) -> str:
-    try:
-        text = Path(meta["stem"]).with_suffix(".log").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
+    text = _log_text(meta)
     return "\n".join(ANSI.sub("", text).replace("\r", "\n").splitlines()[-lines:])
 
 
@@ -225,29 +280,38 @@ def probe_error(d: Path) -> str:
     return str(live.get("error") or "") if live.get("ok") is False else ""
 
 
-def render_job(meta: Dict[str, Any], where: str = "") -> None:
+def render_job(meta: Dict[str, Any], where: str = "", show_stages: bool = True) -> None:
     status = job_status(meta)
     d = OUT / meta["project"] / meta["run_id"]
     if meta.get("stages"):  # catalogue and execute-only jobs name their own stages
         labels = [OLD_STAGE_NAMES.get(l, l) for l in meta["stages"]]
+        if meta.get("kind") == "catalogue":
+            labels = [l for l in labels if l not in CATALOGUE_HIDDEN]
+        if meta.get("kind") == "execute" and RUN in labels and REPORT not in labels:
+            labels.append(REPORT)  # executing the approved cases also writes the report
         wanted = [(l, STAGE_FILES[l]) for l in labels if l in STAGE_FILES]
     else:
-        wanted = [(l, f) for l, f in STAGES if (l != RUN or meta["execute"]) and (l != CHECK_SITE or meta["probe"])]
+        # a plain testgen job never executes (it always stops after design, for the user's own review): only an
+        # execute-only job (meta.get("stages") == [RUN]) reaches the RUN stage, handled in the branch above
+        wanted = [(l, f) for l, f in STAGES if l != RUN and (l != CHECK_SITE or meta["probe"])]
     # a stage is done when this job wrote its file (an execute-only job finds the execution.json of an earlier run)
     done = [l for l, f in wanted if (d / f).exists() and (d / f).stat().st_mtime >= meta["started"] - 2] if d.is_dir() else []
-    left = st.columns(len(wanted))
-    current_marked = False
     probe_failed = probe_error(d) if d.is_dir() else ""
-    for col, (label, _) in zip(left, wanted):
-        if label in done:
-            col.markdown(f"✅ **{label}**")
-        elif label == CHECK_SITE and probe_failed:
-            col.markdown(f"⚠️ **{label}**")
-        elif status == "running" and not current_marked:
-            col.markdown(f"⏳ **{label}**")
-            current_marked = True
-        else:
-            col.markdown(f":gray[○ {label}]")
+    if show_stages:
+        # omitted where the full six-stage flow strip is already shown right above (task and catalogue run panels):
+        # this per-job row names only the stages *that job* runs, which duplicates it there.
+        left = st.columns(len(wanted))
+        current_marked = False
+        for col, (label, _) in zip(left, wanted):
+            if label in done:
+                col.markdown(f"✅ **{label}**")
+            elif label == CHECK_SITE and probe_failed:
+                col.markdown(f"⚠️ **{label}**")
+            elif status == "running" and not current_marked:
+                col.markdown(f"⏳ **{label}**")
+                current_marked = True
+            else:
+                col.markdown(f":gray[○ {label}]")
     elapsed = (time.time() - meta["started"]) if status == "running" else None
     icon = {"running": "🟡 Running", "done": "🟢 Finished", "incomplete": "🟠 Finished without a report",
             "failed": "🔴 Failed (see the log)", "stopped": "⚪ Stopped"}[status]
@@ -272,29 +336,41 @@ def render_job(meta: Dict[str, Any], where: str = "") -> None:
 # ----------------------------------------------------------------------------------------------------------------------
 # sidebar: project + run (shared by all views)
 # ----------------------------------------------------------------------------------------------------------------------
-def sidebar() -> Dict[str, Any]:
+def sidebar(kind: str) -> Dict[str, Any]:
+    """`kind` is the page being shown (Tasks, Catalogue or Projects): the run list, Cases and Report follow it."""
     st.sidebar.title("🧪 QA Agent")
     info = load_projects()
     projects = [p["project_id"] for p in info["projects"]]
     if info["error"]:
         st.sidebar.warning(f"Knowledge base not reachable, showing projects that have runs.\n\n{info['error']}")
     if not projects:
-        st.sidebar.error("No projects. Ingest a project first.")
-        st.stop()
-    project = st.sidebar.selectbox("Project", projects, key="project")
-    runs = run_dirs(project)
+        st.sidebar.error("No projects yet. Add one on the Projects page.")
+        return {"project": None, "info": None, "kind": kind, "run": None}
+    project = st.sidebar.selectbox("Project", projects, key="project")  # on every page, so the choice survives a visit to Projects
+    if kind == KIND_PROJECTS:
+        if st.sidebar.button("Refresh", width="stretch"):
+            st.cache_data.clear()
+            st.rerun()
+        return {"project": project, "info": next(p for p in info["projects"] if p["project_id"] == project), "kind": kind, "run": None}
+    # Regular-task runs and catalogue runs are kept apart: the Tasks page lists task runs, the Catalogue page catalogue runs.
+    pending = st.session_state.pop("select_run", None)  # set by a run that was just started or finished
+    runs = runs_of_kind(project, kind)
     run_name = None
-    if runs:
-        names = [r.name for r in runs]
-        if st.session_state.get("select_run") in names:  # set by a run that just finished/started
-            st.session_state["run"] = st.session_state.pop("select_run")
-        run_name = st.sidebar.selectbox("Run", names, key="run", help="Cases and Report show this run")
+    # a run that was just started is listed at once, before the pipeline has made its folder (only while its job is running)
+    starting = {m["run_id"] for m in jobs_for(project) if m.get("run_id") and not (OUT / project / m["run_id"]).is_dir()
+                and (job_status(m) == "running" or m["run_id"] == pending) and is_catalogue_run(OUT / project / m["run_id"]) == (kind == KIND_CATALOGUE)}
+    if runs or starting:
+        names = sorted({r.name for r in runs} | starting, reverse=True)
+        if pending in names:
+            st.session_state[f"run_{kind}"] = pending
+        run_name = st.sidebar.selectbox("Catalogue run" if kind == KIND_CATALOGUE else "Task run", names, key=f"run_{kind}",
+                                        help="The Cases and Report tabs show this run")
     else:
-        st.sidebar.caption("No runs for this project yet.")
+        st.sidebar.caption("No catalogue runs for this project yet." if kind == KIND_CATALOGUE else "No task runs for this project yet.")
     if st.sidebar.button("Refresh", width="stretch"):
         st.cache_data.clear()
         st.rerun()
-    return {"project": project, "info": next(p for p in info["projects"] if p["project_id"] == project),
+    return {"project": project, "info": next(p for p in info["projects"] if p["project_id"] == project), "kind": kind,
             "run": (OUT / project / run_name) if run_name else None}
 
 
@@ -304,42 +380,35 @@ def sidebar() -> Dict[str, Any]:
 def view_projects(ctx: Dict[str, Any]) -> None:
     project = ctx["project"]
     sites = project_sites()
-    rows = []
-    for p in load_projects()["projects"]:
-        runs = run_dirs(p["project_id"])
-        rows.append({"Project": p["project_id"], "KB snapshot": p["active_snapshot_id"], "Sources": p["source_count"],
-                     "Sites": ", ".join(sites.get(p["project_id"], [])) or "—", "Runs": len(runs),
-                     "Last run": datetime.fromtimestamp(runs[0].stat().st_mtime) if runs else None})
-    st.subheader("Projects")
-    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch",
-                 column_config={"Last run": st.column_config.DatetimeColumn(format="YYYY-MM-DD HH:mm")})
-    st.caption("The project selected in the sidebar is the one tested below.")
-
     st.subheader(f"Start a test run · {project}")
     jobs = jobs_for(project)
     running = [m for m in jobs if job_status(m) == "running"]
-    with st.form("start", border=True):
+    # the form shows the run picked in the sidebar (its URL, task and expected behaviour); change them and start to run a variation
+    from src.qa_gen.agentic.pipeline import EXPECTED_HEADER
+
+    d = ctx["run"]
+    with st.form("start", border=True, clear_on_submit=True):
         url = st.text_input("URL", value=(sites.get(project) or [""])[0], key=f"url_{project}", placeholder="https://shop.example.com",
                             help="The site under test.")
-        task = st.text_area("Task", height=90, key=f"task_{project}", placeholder="Test the search feature",
+        task = st.text_area("Task", value="", height=90, key=f"task_{project}", placeholder="Test the search feature",
                             help="What should be tested?")
-        expected = st.text_area("Expected behaviour", height=90, key=f"expected_{project}",
+        expected = st.text_area("Expected behaviour", value="", height=90, key=f"expected_{project}",
                                 placeholder="A query with no match shows 'Your search returned no results.'",
                                 help="What should happen? Optional, but test cases may quote it as their expected result.")
         with st.expander("Options"):
-            execute = st.checkbox("Run the approved cases in a browser", value=True,
-                                  help="Off: stop after the cases are written (no report).")
             probe = st.checkbox(f"{CHECK_SITE} first (read-only page visits)", value=True)
-            judge = st.checkbox("AI judge reviews the cases", value=True)
             allow_host = st.checkbox("Allow this site's host for the browser run", value=False,
                                      help="Hosts other than localhost are refused unless allowed here or in testgen.yaml. "
-                                          "Clicks such as 'place order' and data writes stay blocked.")
+                                          "Clicks such as 'place order' and data writes stay blocked. Needed once you "
+                                          "approve cases below and run them.")
         go = st.form_submit_button("Start testing", type="primary", disabled=bool(running))
     if running:
         st.info("A run for this project is in progress; wait for it or stop it below.")
+    st.caption("No AI judge: once the cases are written, approve or reject them on the Cases tab, then run the "
+               "approved ones there.")
     if go:
         try:
-            meta = start_job(project, url, task, expected, execute=execute, probe=probe, judge=judge, allow_host=allow_host)
+            meta = start_job(project, url, task, expected, probe=probe, allow_host=allow_host)
         except ValueError as exc:
             st.error(str(exc))
         else:
@@ -347,33 +416,36 @@ def view_projects(ctx: Dict[str, Any]) -> None:
             st.rerun()
 
     jobs = [m for m in jobs if m.get("kind") != "catalogue"]
-    if jobs:
-        st.subheader("Runs started from this page")
-        latest = jobs[0]
-        live_job_panel(Path(latest["stem"]).name, "projects")
-        if len(jobs) > 1:
-            st.dataframe(pd.DataFrame([{"Run": m["run_id"], "Task": m["task"][:80], "Status": job_status(m),
-                                        "Started": datetime.fromtimestamp(m["started"])} for m in jobs[1:]]),
-                         hide_index=True, width="stretch",
-                         column_config={"Started": st.column_config.DatetimeColumn(format="YYYY-MM-DD HH:mm")})
+    shown = next((m for m in jobs if d and m.get("run_id") == d.name), None)  # the job of the selected run
+    if d:
+        st.divider()
+        st.subheader(f"Run · {d.name}")
+        cs, rq = read_json(d / "cases.json") or {}, read_json(d / "requirements.json") or {}
+        if cs or rq:
+            # cases.json / requirements.json hold the task as the user actually gave it; prefer them over any job's
+            # meta, since a later "execute" job for the same run_id carries a synthetic task ("Run the approved cases
+            # of ...") rather than the original one.
+            d_task, _, d_expected = (cs.get("task") or rq.get("task") or "").partition(f"\n\n{EXPECTED_HEADER}\n")
+            d_url = cs.get("base_url") or rq.get("url") or ""
+        else:
+            sel = next((m for m in jobs if m.get("run_id") == d.name and m.get("task") and m.get("kind") != "execute"), None)
+            d_url, d_task, d_expected = (sel.get("url") or "", sel.get("task") or "", sel.get("expected") or "") if sel else ("", "", "")
+        with st.container(height=220, border=True):
+            st.markdown(f"**URL:** {d_url or '—'}\n\n---\n\n**Task:** {d_task or '—'}\n\n---\n\n**Expected behaviour:** {d_expected or '—'}")
+        if d.is_dir():
+            # the job's own strip below only lists the stages *that job* runs (e.g. an execute-only job knows just
+            # Execute/Report); show the full six-stage picture first so the page is never missing earlier stages.
+            render_task_flow(d, any(m.get("run_id") == d.name and job_status(m) == "running" for m in jobs))
+        if shown:
+            live_job_panel(Path(shown["stem"]).name, "projects", show_stages=False)
+        elif d.is_dir():
+            s = run_summary(d)
+            st.caption(f"Stages done: {' → '.join(s['stages']) or 'none'} · {s['cases']} case(s)"
+                       + (f" · {', '.join(f'{k} {v}' for k, v in s['counts'].items())}" if s["counts"] else "")
+                       + " · not started from this page (no live log).")
 
-    runs = run_dirs(project)
-    if runs:
-        st.subheader("All runs")
-        table = []
-        for r in runs:
-            s = run_summary(r)
-            c = s["counts"]
-            table.append({"Run": s["run"], "Task": s["task"][:90], "Stages": " → ".join(s["stages"]) or "—", "Cases": s["cases"],
-                          "Approved": s["approved"],
-                          "Pass": c.get("pass", 0) if s["executed"] else None,
-                          "Fail": (c.get("fail_app_bug", 0) + c.get("fail_test_defect", 0) + c.get("fail_needs_review", 0)) if s["executed"] else None,
-                          "Blocked": c.get("blocked", 0) if s["executed"] else None, "Modified": s["modified"]})
-        st.dataframe(pd.DataFrame(table), hide_index=True, width="stretch",
-                     column_config={"Modified": st.column_config.DatetimeColumn(format="YYYY-MM-DD HH:mm")})
 
-
-def live_job_panel(stem_name: str, where: str) -> None:
+def live_job_panel(stem_name: str, where: str, show_stages: bool = True) -> None:
     """The progress of one job (`<project>__<run_id>[__exec]`); re-reads every 3 s while it runs, and reloads the page once when it ends."""
     meta = read_json(JOBS / f"{stem_name}.json")
     if not meta:
@@ -382,21 +454,20 @@ def live_job_panel(stem_name: str, where: str) -> None:
 
     @st.fragment(run_every=3 if active else None)
     def panel() -> None:
-        render_job(meta, where)
+        render_job(meta, where, show_stages=show_stages)
         if active and job_status(meta) != "running":
             st.rerun()  # the run just ended: refresh the run lists and the other views
 
     panel()
 
 
-def render_case(c: Dict[str, Any], v: Optional[Dict[str, Any]] = None, links: Optional[List[str]] = None) -> None:
-    """One case: status, question, preconditions, steps, expected results, the judge's and the gates' findings, the result."""
+def render_case(c: Dict[str, Any], v: Optional[Dict[str, Any]] = None) -> None:
+    """One case: status, question, preconditions, steps, expected results, the gates' findings, the result."""
     status = (c.get("review") or {}).get("status", "?")
     user = ((c.get("review") or {}).get("user_decision") or {}).get("decision")
     st.markdown(f":{REVIEW_COLOURS.get(status, 'gray')}[{status}]" + (" (your decision)" if user else "")
-                + f" · {c.get('type')} · {c.get('priority')} priority"
-                + (" · writes data" if c.get("writes_data") else "") + ("" if c.get("automatable", True) else " · manual only")
-                + (f" · covers {', '.join(links)}" if links else ""))
+                + f" · {c.get('priority')} priority"
+                + (" · writes data" if c.get("writes_data") else "") + ("" if c.get("automatable", True) else " · manual only"))
     if c.get("needs_clarification"):
         st.warning(c["needs_clarification"])
     for label, key in (("Preconditions", "preconditions"), ("State needed", "state_requirements")):
@@ -413,11 +484,7 @@ def render_case(c: Dict[str, Any], v: Optional[Dict[str, Any]] = None, links: Op
                                     "Source": a.get("source"), "Reference": a.get("ref") or ""} for a in c["assertions"]]),
                      hide_index=True, width="stretch")
     rv = c.get("review") or {}
-    judge = rv.get("judge") or {}
-    problems = [*(judge.get("problems") or []), *(f"{g.get('code')}: {g.get('detail')}" for g in rv.get("gate_problems") or [])]
-    if judge:
-        st.caption(f"Judge: {judge.get('verdict')} · relevance {judge.get('relevance')}/5 · follows source "
-                   f"{judge.get('assertions_follow_source')}/5 · clarity {judge.get('clarity')}/5 · testability {judge.get('testability')}/5")
+    problems = [f"{g.get('code')}: {g.get('detail')}" for g in rv.get("gate_problems") or []]
     for p in problems:
         st.markdown(f"- :orange[{p}]")
     if v:
@@ -426,12 +493,275 @@ def render_case(c: Dict[str, Any], v: Optional[Dict[str, Any]] = None, links: Op
 
 
 # ----------------------------------------------------------------------------------------------------------------------
+# page: projects (the list, and "Add a project" = ingest the repository, and a BRD if given, into the knowledge base)
+# ----------------------------------------------------------------------------------------------------------------------
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,39}$")
+
+
+def valid_repo(repo: str) -> bool:
+    """A git URL (https / ssh) or a folder on this machine. Never something that could be read as a command-line option."""
+    if not repo or repo.startswith("-") or any(c.isspace() for c in repo):
+        return False
+    return bool(re.match(r"^(https?://|ssh://|git@)\S+$", repo)) or Path(repo).expanduser().is_dir()
+
+
+def add_site_to_config(project: str, site: str) -> str:
+    """Append `projects.<project>.sites: [site]` to testgen.yaml as text (a YAML round trip would drop its comments).
+    Returns "" when written or already there, else the reason it was left alone. The file is restored if the result does not parse."""
+    import yaml
+
+    path = ROOT / "testgen.yaml"
+    try:
+        before = path.read_text(encoding="utf-8")
+        known = (yaml.safe_load(before) or {}).get("projects") or {}
+    except Exception as exc:
+        return f"testgen.yaml could not be read ({type(exc).__name__})"
+    if project in known:
+        return "" if (known[project] or {}).get("sites") else f"testgen.yaml already has a `{project}` entry without sites; add the URL there"
+    text = before if before.endswith("\n") else before + "\n"
+    path.write_text(text + f"  {project}:\n    sites: [{json.dumps(site)}]   # added from the UI (Projects page)\n", encoding="utf-8")
+    try:
+        ok = ((yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("projects") or {}).get(project, {}).get("sites") == [site]
+    except Exception:
+        ok = False
+    if not ok:
+        path.write_text(before, encoding="utf-8")
+        return "testgen.yaml was left unchanged: the new entry did not parse"
+    project_sites.clear()
+    return ""
+
+
+def start_ingest_job(project: str, repo: str, *, branch: str, brd: Optional[Any]) -> Dict[str, Any]:
+    """`qa_kb.py ingest-repo` (or `ingest-project` when a BRD file is given) as a detached process, state kept in files like a test run."""
+    job_id = f"{time.strftime('%Y%m%d-%H%M%S')}-ingest"
+    INGEST.mkdir(parents=True, exist_ok=True)
+    stem = INGEST / f"{project}__{job_id}"
+    cmd = [sys.executable, str(ROOT / "qa_kb.py"), "ingest-project" if brd is not None else "ingest-repo", f"--project={project}", f"--repo={repo}"]
+    if branch:
+        cmd.append(f"--branch={branch}")
+    if brd is not None:
+        brd_path = INGEST / f"{project}__{job_id}__{_slug(Path(brd.name).stem)}{Path(brd.name).suffix.lower()}"
+        brd_path.write_bytes(brd.getvalue())
+        cmd.append(f"--brd={brd_path}")
+    env = {**os.environ, "NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "160", "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
+    with open(stem.with_suffix(".log"), "wb") as log:
+        proc = subprocess.Popen(["bash", "-c", '"$@"; echo $? > "$0"', str(stem.with_suffix(".exit")), *cmd], cwd=ROOT, env=env,
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    meta = {"project": project, "run_id": job_id, "repo": repo, "branch": branch, "brd": brd.name if brd is not None else "",
+            "pid": proc.pid, "started": time.time(), "stem": str(stem), "kind": "ingest"}
+    stem.with_suffix(".json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    _procs()[stem.name] = proc
+    return meta
+
+
+def ingest_jobs() -> List[Dict[str, Any]]:
+    if not INGEST.is_dir():
+        return []
+    return sorted((m for m in (read_json(p) for p in INGEST.glob("*.json")) if m), key=lambda m: m["started"], reverse=True)
+
+
+def ingest_panel(meta: Dict[str, Any]) -> None:
+    """Progress of one ingest job; re-reads every 3 s while it runs, and reloads the page once when it ends (so the project appears)."""
+    active = job_status(meta) == "running"
+
+    @st.fragment(run_every=3 if active else None)
+    def panel() -> None:
+        status = job_status(meta)
+        icon = {"running": "🟡 Adding", "done": "🟢 Added", "incomplete": "🟠 Stopped early", "failed": "🔴 Failed (see the log)",
+                "stopped": "⚪ Stopped"}[status]
+        elapsed = f" · {int((time.time() - meta['started']) // 60)} min {int((time.time() - meta['started']) % 60)} s" if status == "running" else ""
+        st.caption(f"{icon} · `{meta['project']}`{elapsed} · {meta['repo']}" + (f" · branch {meta['branch']}" if meta.get("branch") else "")
+                   + (f" · BRD {meta['brd']}" if meta.get("brd") else ""))
+        st.code(log_tail(meta) or "(no output yet)", language=None, height=220)
+        if status == "running" and st.button("Stop", key=f"stop_ingest_{Path(meta['stem']).name}"):
+            stop_job(meta)
+            st.rerun()
+        if active and status != "running":
+            st.cache_data.clear()
+            st.rerun()
+
+    panel()
+
+
+def view_history(default_project: str) -> None:
+    """Every run, any project and either kind (regular task or catalogue), mixed into one table you filter instead of
+    switching between a project and a radio: the jobs started from this UI, then the run folders."""
+    st.subheader("Run history")
+    info = load_projects()
+    all_projects = [p["project_id"] for p in info["projects"]] or ([default_project] if default_project else [])
+    f1, f2 = st.columns(2)
+    project_pick = f1.multiselect("Project", all_projects, default=all_projects, key="history_projects")
+    kind_pick = f2.multiselect("Run kind", [KIND_TASK, KIND_CATALOGUE], default=[KIND_TASK, KIND_CATALOGUE], key="history_kinds")
+    if not project_pick or not kind_pick:
+        st.caption("Pick at least one project and one run kind to see runs.")
+        return
+
+    started_rows, run_rows = [], []
+    for project in project_pick:
+        for kind in kind_pick:
+            cat = kind == KIND_CATALOGUE
+            for m in jobs_for(project):
+                if m.get("run_id") and is_catalogue_run(OUT / project / m["run_id"]) == cat:
+                    started_rows.append({"Project": project, "Kind": kind, "Run": m["run_id"], "Task": (m.get("task") or "")[:80],
+                                         "Status": job_status(m), "Started": datetime.fromtimestamp(m["started"])})
+            for r in runs_of_kind(project, kind):
+                s = run_summary(r)
+                c = s["counts"]
+                run_rows.append({"Project": project, "Kind": kind, "Run": s["run"], "Task": s["task"][:90],
+                                 "Stages": " → ".join(s["stages"]) or "—", "Cases": s["cases"], "Approved": s["approved"],
+                                 "Pass": c.get("pass", 0) if s["executed"] else None,
+                                 "Fail": (c.get("fail_app_bug", 0) + c.get("fail_test_defect", 0) + c.get("fail_needs_review", 0)) if s["executed"] else None,
+                                 "Blocked": c.get("blocked", 0) if s["executed"] else None, "Modified": s["modified"]})
+
+    if started_rows:
+        st.markdown("**Started from this page**")
+        st.dataframe(pd.DataFrame(started_rows), hide_index=True, width="stretch",
+                     column_config={"Started": st.column_config.DatetimeColumn(format="YYYY-MM-DD HH:mm")})
+    if not run_rows:
+        st.caption("No runs for this project / kind selection yet.")
+        return
+    st.markdown("**All runs**")
+    st.dataframe(pd.DataFrame(run_rows), hide_index=True, width="stretch",
+                 column_config={"Modified": st.column_config.DatetimeColumn(format="YYYY-MM-DD HH:mm")})
+    st.caption("Pick a run in the sidebar of the Tasks or Catalogue page to open its cases and report.")
+
+
+def view_project_list(ctx: Dict[str, Any]) -> None:
+    sites = project_sites()
+    info = load_projects()
+    rows = []
+    for p in info["projects"]:
+        runs = runs_of_kind(p["project_id"], KIND_TASK)
+        rows.append({"Project": p["project_id"], "KB snapshot": p["active_snapshot_id"], "Sources": p["source_count"],
+                     "Sites": ", ".join(sites.get(p["project_id"], [])) or "—", "Task runs": len(runs),
+                     "Catalogue runs": len(runs_of_kind(p["project_id"], KIND_CATALOGUE)),
+                     "Last task run": datetime.fromtimestamp(runs[0].stat().st_mtime) if runs else None})
+    st.subheader("Projects")
+    if rows:
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch",
+                     column_config={"Last task run": st.column_config.DatetimeColumn(format="YYYY-MM-DD HH:mm")})
+        st.caption("The project picked in the sidebar is the one the Tasks and Catalogue pages test.")
+    else:
+        st.info("No projects yet. Add the first one below.")
+
+    st.subheader("Add a project")
+    st.caption("This reads the repository into the knowledge base so the tests can be written from the code. "
+               "It can take several minutes; it runs in the background and you can leave this page.")
+    jobs = ingest_jobs()
+    busy = any(job_status(m) == "running" for m in jobs)
+    existing = {p["project_id"] for p in info["projects"]}
+    with st.form("add_project", border=True):
+        c1, c2 = st.columns(2)
+        name = c1.text_input("Project name", placeholder="my-shop", help="Lower case letters, digits, - and _ (2 to 40 characters). It names the project everywhere.")
+        site = c2.text_input("Site URL (optional)", placeholder="https://shop.example.com",
+                             help="The live site. It is saved to testgen.yaml so a test run can pick the project from the URL.")
+        repo = st.text_input("Repository", placeholder="https://github.com/org/repo.git  or  /path/to/local/repo",
+                             help="A git URL or a folder on this machine.")
+        brd = None  # the BRD upload is hidden for now (start_ingest_job still handles a file: show st.file_uploader here to bring it back)
+        with st.expander("Options"):
+            branch = st.text_input("Branch (default: the repository's default)", value="")
+        go = st.form_submit_button("Add project", type="primary", disabled=busy)
+    if busy:
+        st.info("A project is being added; wait for it or stop it below.")
+    if go:
+        name, repo, site, branch = name.strip().lower(), repo.strip(), site.strip(), branch.strip()
+        error = ""
+        if not SLUG_RE.match(name):
+            error = "The project name must be 2 to 40 characters: lower case letters, digits, - and _, starting with a letter or digit."
+        elif name in existing:
+            error = f"`{name}` already exists. Pick another name."
+        elif not valid_repo(repo):
+            error = "The repository must be a git URL (https://… or git@…) or an existing folder on this machine."
+        elif branch and (branch.startswith("-") or any(c.isspace() for c in branch)):
+            error = "The branch name is not valid."
+        elif site:
+            try:
+                from src.qa_gen.agentic.pipeline import check_url
+
+                site = check_url(site)
+            except Exception as exc:
+                error = f"The site URL is not valid: {exc}"
+        if error:
+            st.error(error)
+        else:
+            note = add_site_to_config(name, site) if site else ""
+            start_ingest_job(name, repo, branch=branch, brd=brd)
+            if note:
+                st.session_state["add_note"] = note
+            st.rerun()
+    if st.session_state.get("add_note"):
+        st.warning(st.session_state["add_note"])
+    if jobs:
+        st.markdown("**Latest project job**")
+        ingest_panel(jobs[0])
+        if len(jobs) > 1:
+            st.dataframe(pd.DataFrame([{"Project": m["project"], "Repository": m["repo"], "Status": job_status(m),
+                                        "Started": datetime.fromtimestamp(m["started"])} for m in jobs[1:]]),
+                         hide_index=True, width="stretch",
+                         column_config={"Started": st.column_config.DatetimeColumn(format="YYYY-MM-DD HH:mm")})
+
+
+# ----------------------------------------------------------------------------------------------------------------------
 # view 2: cases
 # ----------------------------------------------------------------------------------------------------------------------
+def _no_run_hint(ctx: Dict[str, Any]) -> str:
+    if ctx.get("kind") == KIND_CATALOGUE:
+        return "No catalogue run for this project yet. Start one in the \"Test a page\" tab."
+    return "No task run for this project yet. Start one in the \"Start a run\" tab."
+
+
+def task_review_section(project: str, d: Path, cs: Dict[str, Any], verdicts: Dict[str, Any]) -> None:
+    """Regular tasks only: approve or reject each case yourself (there is no AI judge), then run the approved ones.
+    Catalogue mode has its own version of this under its "Test a page" tab (review_run), with catalogue-only context
+    (behaviours, area, retests) this run has none of."""
+    from src.qa_gen.agentic.user_review import apply_decisions
+
+    cases = cs.get("cases") or []
+    if not cases:
+        return
+    busy = _job_running(project)
+    rows = [{"Approve": (c.get("review") or {}).get("status") == "approved", "ID": c["id"], "Title": c["title"],
+             "Checks": CHECK_LABELS.get((c.get("review") or {}).get("auto_status", (c.get("review") or {}).get("status")),
+                                        (c.get("review") or {}).get("status")),
+             "Your decision": ((c.get("review") or {}).get("user_decision") or {}).get("decision") or "—",
+             "Result": VERDICTS.get((verdicts.get(c["id"]) or {}).get("verdict"), ("—",))[0]} for c in cases]
+    st.markdown("**No AI judge: tick the cases to run, then save.** Unticked cases are saved as rejected by you. Cases "
+                "the code checks rejected, or with an open question, cannot be approved (the reason is shown when you save).")
+    editor_key = f"taskrev_{d.name}_{d.stat().st_mtime_ns}"
+    ta, tb = st.columns(2)
+    if ta.button("Approve all", key=f"task_approve_all_{d.name}", width="stretch"):
+        _set_all_approve(editor_key, len(rows), True)
+    if tb.button("Clear all", key=f"task_clear_all_{d.name}", width="stretch"):
+        _set_all_approve(editor_key, len(rows), False)
+    edited = st.data_editor(pd.DataFrame(rows), hide_index=True, width="stretch", key=editor_key,
+                            disabled=["ID", "Title", "Checks", "Your decision", "Result"],
+                            column_config={"Approve": st.column_config.CheckboxColumn(width="small")})
+    b1, b2, b3 = st.columns(3)
+    if b1.button("Save decisions", type="primary", key=f"tasksave_{d.name}", width="stretch"):
+        want = {r["ID"]: ("approve" if r["Approve"] else "reject") for r in edited.to_dict("records")}
+        out = apply_decisions(d, want, note="ui")
+        for cid, why in out["refused"].items():
+            st.warning(f"{cid} not approved: {why}")
+        st.success(f"Saved: {len(out['changed'])} case(s) changed.")
+        if not out["refused"]:
+            st.rerun()
+    if b2.button("Clear my decisions", key=f"taskreset_{d.name}", width="stretch",
+                 help="Forget your decisions: every case goes back to the status the code checks gave it."):
+        apply_decisions(d, {c["id"]: "reset" for c in cases})
+        st.rerun()
+    n_ok = sum(1 for c in (read_json(d / "cases.json") or {}).get("cases") or [] if (c.get("review") or {}).get("status") == "approved")
+    if b3.button(f"Run the {n_ok} approved case(s)", key=f"taskrun_{d.name}", width="stretch", disabled=busy or not n_ok,
+                 help="Runs them in a browser through Playwright MCP (testgen-execute); results appear in the Report tab."):
+        start_execute_job(project, d, allow_host=True)
+        st.session_state["select_run"] = d.name
+        st.rerun()
+    st.divider()
+
+
 def view_cases(ctx: Dict[str, Any]) -> None:
     d = ctx["run"]
     if not d:
-        st.info("No run yet. Start one in the Projects view.")
+        st.info(_no_run_hint(ctx))
         return
     cs = read_json(d / "cases.json")
     if not cs:
@@ -445,28 +775,31 @@ def view_cases(ctx: Dict[str, Any]) -> None:
     st.subheader("Cases")
     st.caption(f"Run `{d.name}` · {cs.get('base_url') or ''}")
     st.markdown("**Task:** " + ((cs.get("task") or "").replace("\n\n", "\n\n> ") if cs.get("task") else "—"))
+    running = any(m.get("run_id") == d.name and job_status(m) == "running" for m in jobs_for(ctx["project"]))
+    if ctx.get("kind") == KIND_CATALOGUE:
+        render_catalogue_flow(d, running)
+    else:
+        render_task_flow(d, running)
     status_of = lambda c: (c.get("review") or {}).get("status", "?")
     m = st.columns(4)
     m[0].metric("Cases", len(cases))
     m[1].metric("Approved", sum(status_of(c) == "approved" for c in cases))
-    m[2].metric("Need revision", sum(status_of(c) == "revise" for c in cases))
+    m[2].metric("Pending review", sum(status_of(c) == "pending_review" for c in cases))
     m[3].metric("Rejected", sum(status_of(c).startswith("reject") for c in cases))
 
-    f1, f2 = st.columns(2)
-    statuses = sorted({status_of(c) for c in cases})
-    types = sorted({c.get("type", "") for c in cases})
-    pick_status = f1.multiselect("Review status", statuses, default=statuses)
-    pick_type = f2.multiselect("Type", types, default=types)
-    shown = [c for c in cases if status_of(c) in pick_status and c.get("type", "") in pick_type]
+    if ctx.get("kind") == KIND_CATALOGUE:
+        review_run(ctx["project"], d, _job_running(ctx["project"]))
+    else:
+        task_review_section(ctx["project"], d, cs, verdicts)
 
-    st.dataframe(pd.DataFrame([{"ID": c["id"], "Title": c["title"], "Type": c.get("type"), "Priority": c.get("priority"),
-                                "Review": status_of(c), "Requirements": ", ".join(c.get("requirement_ids") or []),
+    statuses = sorted({status_of(c) for c in cases})
+    pick_status = st.multiselect("Review status", statuses, default=statuses)
+    shown = [c for c in cases if status_of(c) in pick_status]
+
+    st.dataframe(pd.DataFrame([{"ID": c["id"], "Title": c["title"], "Priority": c.get("priority"),
+                                "Review": status_of(c),
                                 "Result": VERDICTS.get((verdicts.get(c["id"]) or {}).get("verdict"), ("—",))[0]} for c in shown]),
                  hide_index=True, width="stretch")
-
-    for c in shown:
-        with st.expander(f"{c['id']} · {c['title']}"):
-            render_case(c, verdicts.get(c["id"]))
 
     if cs.get("not_covered"):
         with st.expander(f"Requirements without a case ({len(cs['not_covered'])})"):
@@ -481,7 +814,7 @@ def view_cases(ctx: Dict[str, Any]) -> None:
 def view_report(ctx: Dict[str, Any]) -> None:
     d = ctx["run"]
     if not d:
-        st.info("No run yet. Start one in the Projects view.")
+        st.info(_no_run_hint(ctx))
         return
     ex = read_json(d / "execution.json")
     st.subheader("Report")
@@ -524,7 +857,7 @@ def view_report(ctx: Dict[str, Any]) -> None:
     st.divider()
     report = d / "report.md"
     if report.exists():
-        with st.expander("Full report (report.md)"):
+        with st.expander("Report written by the AI (report.md)" if is_catalogue_run(d) else "Full report (report.md)", expanded=is_catalogue_run(d)):
             st.markdown(report.read_text(encoding="utf-8"))
         b1, b2 = st.columns(2)
         b1.download_button("Download report.md", report.read_bytes(), file_name=f"{d.name}-report.md", width="stretch")
@@ -535,24 +868,24 @@ def view_report(ctx: Dict[str, Any]) -> None:
 # ----------------------------------------------------------------------------------------------------------------------
 # view: catalogue (one page / functionality against the QA catalogues + its live behaviour; approve; run the approved)
 # ----------------------------------------------------------------------------------------------------------------------
-CATALOGUE_STAGES = [BROWSE, RULES, ELEMENTS, CHECK_SITE, WRITE]
+# Catalogue flow as the user sees it: Live explore + Context -> Design -> (your approval) -> Execute -> Report. The UI map and the live probe
+# still run inside the generation job (they feed the design) but are not shown as steps of their own.
+REPORT, APPROVAL = "Report", "Your approval"
+CATALOGUE_STAGES = [BROWSE, RULES, WRITE]
+CATALOGUE_HIDDEN = (ELEMENTS, CHECK_SITE)
 STAGE_FILES[WRITE] = "cases.json"
+STAGE_FILES[REPORT] = "report.md"
 STAGE_FILES[RERUN] = "previous.json"  # a retest: the saved approved cases run again first
-# Status of a case before your decision, catalogue mode (code gates only, no AI judge).
-CHECK_LABELS = {"not_judged": "passed the checks", "rejected_by_checks": "failed the checks",
+# Status of a case before your decision (code gates only, no AI judge).
+CHECK_LABELS = {"pending_review": "passed the checks", "rejected_by_checks": "failed the checks",
                 "needs_clarification": "open question", "approved": "approved"}
 
 
 def _spawn(stem: Path, cmd: List[str], meta: Dict[str, Any]) -> Dict[str, Any]:
-    """Start `cmd` in the background like `start_job` (log, exit-code file, job json)."""
-    JOBS.mkdir(parents=True, exist_ok=True)
-    for suffix in (".exit", ".log"):
-        stem.with_suffix(suffix).unlink(missing_ok=True)
-    env = {**os.environ, "NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "160", "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
-    with open(stem.with_suffix(".log"), "wb") as log:
-        proc = subprocess.Popen(["bash", "-c", '"$@"; echo $? > "$0"', str(stem.with_suffix(".exit")), *cmd], cwd=ROOT, env=env,
-                                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-    meta = {**meta, "pid": proc.pid, "started": time.time(), "stem": str(stem)}
+    """Start `cmd` in the background like `start_job` (exit-code file, job json), its output appended to GENERAL_LOG."""
+    stem.with_suffix(".exit").unlink(missing_ok=True)
+    proc = _popen_logged(cmd, GENERAL_LOG, stem.with_suffix(".exit"), stem.name, meta.get("task") or stem.name)
+    meta = {**meta, "pid": proc.pid, "started": time.time(), "stem": str(stem), "log": str(GENERAL_LOG)}
     stem.with_suffix(".json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
     _procs()[stem.name] = proc
     return meta
@@ -586,7 +919,7 @@ def start_catalogue_job(project: str, site: str, area: str, page: str, items: Li
     stages = ([RERUN] if retest and not fresh else []) + list(CATALOGUE_STAGES)
     return _spawn(JOBS / f"{project}__{run_id}", cmd, {
         "project": project, "run_id": run_id, "url": url, "task": f"Catalogue: {area_obj.label} ({url})", "expected": "",
-        "execute": False, "probe": True, "judge": False, "stages": stages, "kind": "catalogue", "allow_host": allow_host})
+        "execute": False, "probe": True, "stages": stages, "kind": "catalogue", "allow_host": allow_host})
 
 
 def start_execute_job(project: str, run_dir: Path, *, allow_host: bool, auth: str = "") -> Dict[str, Any]:
@@ -599,15 +932,77 @@ def start_execute_job(project: str, run_dir: Path, *, allow_host: bool, auth: st
         cmd.append(f"--auth={auth.strip()}")
     return _spawn(JOBS / f"{project}__{run_dir.name}__exec", cmd, {
         "project": project, "run_id": run_dir.name, "url": cs.get("base_url") or "", "task": f"Run the approved cases of {run_dir.name}",
-        "expected": "", "execute": True, "probe": False, "judge": False, "stages": [RUN], "kind": "execute"})
+        "expected": "", "execute": True, "probe": False, "stages": [RUN, REPORT], "kind": "execute"})
 
 
 def _job_running(project: str) -> bool:
     return any(job_status(m) == "running" for m in jobs_for(project))
 
 
-def catalogue_runs(project: str) -> List[Path]:
-    return [d for d in run_dirs(project) if (d / "catalogue.json").exists()]
+def _flow_states(done: List[tuple], running: bool) -> List[tuple]:
+    """Turn an ordered [(label, is_done), ...] list into [(label, state), ...] -- done | now | waiting_you | next --
+    the first not-done entry is "current" (waiting_you for the Approval step, else now/next), everything after it "next"."""
+    out, current = [], False
+    for label, ok in done:
+        if ok:
+            out.append((label, "done"))
+        elif not current:
+            current = True
+            out.append((label, "waiting_you" if label == APPROVAL and not running else "now" if running else "next"))
+        else:
+            out.append((label, "next"))
+    return out
+
+
+def catalogue_flow(d: Path, running: bool) -> List[tuple]:
+    """The steps of a catalogue run as (label, state). Read from the files the pipeline leaves."""
+    cs = read_json(d / "cases.json") or {}
+    decided = any((c.get("review") or {}).get("user_decision") for c in cs.get("cases") or [])
+    return _flow_states([(BROWSE, (d / "live_explore.json").exists()), (RULES, (d / "requirements.json").exists()),
+                          (WRITE, (d / "cases.json").exists()), (APPROVAL, decided), (RUN, (d / "execution.json").exists()),
+                          (REPORT, (d / "report.md").exists())], running)
+
+
+def task_flow(d: Path, running: bool) -> List[tuple]:
+    """The steps of a regular-task run as (label, state). Task mode runs Context before Explore/Live probe -- the
+    opposite order of catalogue mode -- and never writes live_explore.json, so it needs its own file checks."""
+    cs = read_json(d / "cases.json") or {}
+    decided = any((c.get("review") or {}).get("user_decision") for c in cs.get("cases") or [])
+    browsed = (d / "ui_map.json").exists() or (d / "live_probe.json").exists()
+    return _flow_states([(RULES, (d / "requirements.json").exists()), (BROWSE, browsed),
+                          (WRITE, (d / "cases.json").exists()), (APPROVAL, decided), (RUN, (d / "execution.json").exists()),
+                          (REPORT, (d / "report.md").exists())], running)
+
+
+def _render_flow(flow: List[tuple]) -> None:
+    icons = {"done": "✅", "now": "⏳", "waiting_you": "", "next": "○"}
+    # APPROVAL is the one step with no file of its own (`decided`, not a stage file): its label should say what state it
+    # is actually in, not repeat "Your approval" under every icon from done to still-to-come.
+    approval_text = {"done": "Approved", "waiting_you": "Required approval"}
+    for_state = lambda label, state: approval_text.get(state, "Approval") if label == APPROVAL else label
+    cols = st.columns(len(flow), gap="medium")
+    for col, (label, state) in zip(cols, flow):
+        text = for_state(label, state)
+        if state == "waiting_you":
+            # fit-content so the red box hugs the text (only a hair of padding beyond it), not the whole column
+            inner = (f"<div style='display:inline-block;width:fit-content;border:2px solid #e03131;"
+                     f"border-radius:6px;padding:0.3em;'><b>{text}</b></div>")
+        elif state == "next":
+            inner = f"<span style='color:gray'>{icons[state]} {text}</span>"
+        else:
+            inner = f"<b>{icons[state]} {text}</b>"
+        # every column is the same width regardless of its label's length, so without centering, shorter and longer
+        # labels line up flush-left and the row reads as uneven spacing rather than six equal steps. Markdown shortcodes
+        # (:gray[], **bold**) do not render once nested inside a raw HTML block, so this uses plain HTML throughout.
+        col.markdown(f"<div style='text-align:center'>{inner}</div>", unsafe_allow_html=True)
+
+
+def render_catalogue_flow(d: Path, running: bool) -> None:
+    _render_flow(catalogue_flow(d, running))
+
+
+def render_task_flow(d: Path, running: bool) -> None:
+    _render_flow(task_flow(d, running))
 
 
 def view_catalogue(ctx: Dict[str, Any]) -> None:
@@ -655,21 +1050,19 @@ def view_catalogue(ctx: Dict[str, Any]) -> None:
     if suite:
         ok, no = retest.suite_cases(suite, "approved"), retest.suite_cases(suite, "rejected")
         st.info(f"**This page was tested before.** Saved: {len(ok)} approved case(s), which run again automatically, and "
-                f"{len(no)} rejected case(s), which never run. New cases are generated only for what changed: behaviour of "
-                "the live page that is new or different, code changed since then that reaches this page, and the checks "
-                "ticked below (checks you already decided on are not ticked).")
+                f"{len(no)} rejected case(s), which never run. New cases are generated for what changed: behaviour of "
+                "the live page that is new or different, code changed since then that reaches this page, and whichever "
+                "catalogue checks you tick below.")
         with st.expander(f"Saved cases for this page ({len(ok) + len(no)})"):
             st.dataframe(pd.DataFrame([{"Decision": c["decision"], "ID": c["id"], "Title": c.get("title"),
-                                        "Covers": ", ".join(c.get("covers") or []), "From run": c["run"]}
-                                       for c in ok + no]), hide_index=True, width="stretch")
+                                        "From run": c["run"]} for c in ok + no]), hide_index=True, width="stretch")
         fresh = st.checkbox("Start over: ignore the saved cases", value=False, key=f"cat_fresh_{project}_{area}",
                             help="Generate for every ticked check and every behaviour of the page; the saved cases do not run.")
-    handled = retest.handled_items(suite) if suite and not fresh else {}
 
     # ---- 2. which catalogue rows -------------------------------------------------------------------------------------
     try:
         sel = cat.select_items(area, catalogues=catalogues or list(cat.DEFAULT_CATALOGUES), allow_writes=allow_writes,
-                               have=cat.run_has(allow_writes=allow_writes, auth=with_login), exclude=handled)
+                               have=cat.run_has(allow_writes=allow_writes, auth=with_login))
     except ValueError as exc:
         st.error(str(exc))
         return
@@ -678,11 +1071,10 @@ def view_catalogue(ctx: Dict[str, Any]) -> None:
                 f"{len(sel['skipped'])} cannot (listed below). The recommended ones are ticked; tick as many as you want.")
     table = pd.DataFrame([{"Use": it.id in chosen, "ID": it.id, "Check": it.name, "Pass when": it.pass_,
                            "Priority": it.priority, "Only if present": it.conditional,
-                           "Scope": "this page" if "any" not in it.areas else "any page",
-                           **({"Saved": handled.get(it.id, "")} if handled else {})} for it in sel["usable"]])
+                           "Scope": "this page" if "any" not in it.areas else "any page"} for it in sel["usable"]])
     edited = st.data_editor(table, hide_index=True, width="stretch",
-                            key=f"cat_rows_{project}_{area}_{allow_writes}_{with_login}_{bool(handled)}",
-                            disabled=["ID", "Check", "Pass when", "Priority", "Only if present", "Scope", "Saved"],
+                            key=f"cat_rows_{project}_{area}_{allow_writes}_{with_login}",
+                            disabled=["ID", "Check", "Pass when", "Priority", "Only if present", "Scope"],
                             column_config={"Use": st.column_config.CheckboxColumn(width="small")}) if len(table) else table
     picked = list(edited.loc[edited["Use"], "ID"]) if len(edited) else []
     if sel["skipped"]:
@@ -705,26 +1097,24 @@ def view_catalogue(ctx: Dict[str, Any]) -> None:
             st.error(str(exc))
         else:
             st.session_state["select_run"] = meta["run_id"]
-            st.session_state[f"cat_review_{project}"] = meta["run_id"]
             st.rerun()
 
     jobs = [m for m in jobs_for(project) if m.get("kind") in ("catalogue", "execute")]
-    if jobs:
-        st.markdown("**Latest catalogue job**")
-        live_job_panel(Path(jobs[0]["stem"]).name, "catalogue")
+    d = ctx["run"]
+    job = next((m for m in jobs if d and m.get("run_id") == d.name), None)  # the job of the run picked in the sidebar
+    if job:
+        st.markdown(f"**Job of run `{d.name}`**")
+        live_job_panel(Path(job["stem"]).name, "catalogue")
+    st.caption("Once the cases are written, approve or reject them on the Cases tab, then run the approved ones there.")
 
-    # ---- 3. approve / reject, then run -------------------------------------------------------------------------------
-    st.divider()
-    runs = catalogue_runs(project)
-    if not runs:
-        st.caption("No catalogue run yet.")
-        return
-    names = [r.name for r in runs]
-    key = f"cat_review_{project}"
-    if st.session_state.get(key) not in names:
-        st.session_state[key] = names[0]
-    run_name = st.selectbox("Review the cases of", names, key=key)
-    review_run(project, OUT / project / run_name, busy)
+
+def _set_all_approve(editor_key: str, n_rows: int, value: bool) -> None:
+    """Pre-seed a data_editor's "Approve" checkbox column before it is created, so one click ticks or clears every
+    row -- st.data_editor only toggles one cell per click otherwise. Must run before the widget with this key is
+    instantiated in the same script run; st.rerun() after a button click guarantees that."""
+    st.session_state[editor_key] = {"edited_rows": {i: {"Approve": value} for i in range(n_rows)},
+                                     "added_rows": [], "deleted_rows": []}
+    st.rerun()
 
 
 def review_run(project: str, d: Path, busy: bool) -> None:
@@ -764,12 +1154,13 @@ def review_run(project: str, d: Path, busy: bool) -> None:
                              hide_index=True, width="stretch")
             if ex_info.get("features_not_answered"):
                 st.caption("Not answered by the browse: " + ", ".join(ex_info["features_not_answered"]))
-    if ex_info and not meta.get("behaviours"):
-        st.warning(f"\"{BROWSE}\" recorded no behaviour: {ex_info.get('error') or ex_info.get('stop_reason') or 'no reason given'}")
+    if meta.get("exploration_warning"):
+        st.error(f"\"{BROWSE}\": {meta['exploration_warning']}")
+    elif ex_info and not meta.get("behaviours"):
+        st.caption(f"\"{BROWSE}\" recorded no behaviour: {ex_info.get('stop_reason') or 'the page had nothing new to see'}")
     if not cs:
         st.info("No cases yet: the run is still going, or it stopped before the design stage (see the job log above).")
         return
-    links = (meta.get("links") or {}).get("by_case") or {}
     cases = cs.get("cases") or []
     ex = read_json(d / "execution.json") or {}
     verdicts = {c["id"]: c for c in ex.get("cases") or []}
@@ -780,8 +1171,7 @@ def review_run(project: str, d: Path, busy: bool) -> None:
         live = [w["detail"] for w in rv.get("gate_warnings") or [] if w.get("code") == "live_page_differs"]
         if live:
             differs[c["id"]] = live
-        rows.append({"Approve": rv.get("status") == "approved", "ID": c["id"], "Title": c["title"], "Type": c.get("type"),
-                     "Covers": ", ".join(links.get(c["id"]) or []),
+        rows.append({"Approve": rv.get("status") == "approved", "ID": c["id"], "Title": c["title"],
                      "Checks": CHECK_LABELS.get(auto, auto) + (" · expected to fail: the live page differs" if live else ""),
                      "Your decision": (rv.get("user_decision") or {}).get("decision") or "—",
                      "Result": VERDICTS.get((verdicts.get(c["id"]) or {}).get("verdict"), ("—",))[0]})
@@ -792,8 +1182,14 @@ def review_run(project: str, d: Path, busy: bool) -> None:
     m[3].metric("Decided by you", sum(r["Your decision"] != "—" for r in rows))
     st.markdown("**Tick the cases to run, then save.** Unticked cases are saved as rejected by you. Cases the code checks "
                 "rejected, or with an open question, cannot be approved (the reason is shown when you save).")
-    edited = st.data_editor(pd.DataFrame(rows), hide_index=True, width="stretch", key=f"rev_{d.name}_{d.stat().st_mtime_ns}",
-                            disabled=["ID", "Title", "Type", "Covers", "Checks", "Your decision", "Result"],
+    editor_key = f"rev_{d.name}_{d.stat().st_mtime_ns}"
+    ta, tb = st.columns(2)
+    if ta.button("Approve all", key=f"approve_all_{d.name}", width="stretch"):
+        _set_all_approve(editor_key, len(rows), True)
+    if tb.button("Clear all", key=f"clear_all_{d.name}", width="stretch"):
+        _set_all_approve(editor_key, len(rows), False)
+    edited = st.data_editor(pd.DataFrame(rows), hide_index=True, width="stretch", key=editor_key,
+                            disabled=["ID", "Title", "Checks", "Your decision", "Result"],
                             column_config={"Approve": st.column_config.CheckboxColumn(width="small")})
     if differs:
         with st.expander(f"{len(differs)} case(s) the live page already contradicts: they will fail if run"):
@@ -824,11 +1220,6 @@ def review_run(project: str, d: Path, busy: bool) -> None:
         start_execute_job(project, d, allow_host=True)
         st.session_state["select_run"] = d.name
         st.rerun()
-    for c in cases:
-        with st.expander(f"{c['id']} · {c['title']}"):
-            render_case(c, verdicts.get(c["id"]), links.get(c["id"]))
-    if meta.get("links", {}).get("not_kept"):
-        st.caption("Catalogue checks / behaviours no requirement kept: " + ", ".join(meta["links"]["not_kept"]))
 
 
 def previous_section(project: str, d: Path, meta: Dict[str, Any]) -> None:
@@ -843,16 +1234,15 @@ def previous_section(project: str, d: Path, meta: Dict[str, Any]) -> None:
         sd = Path(src["dir"])
         cases = {c["id"]: c for c in (read_json(sd / "cases.json") or {}).get("cases") or []}
         ex = {c["id"]: c for c in (read_json(sd / "execution.json") or {}).get("cases") or []}
-        links = ((read_json(OUT / project / src["run"] / "catalogue.json") or {}).get("links") or {}).get("by_case") or {}
         if src.get("error"):
             st.warning(f"{src['run']}: {src['error']}")
         for cid in src.get("cases") or []:
             c, v = cases.get(cid) or {"id": cid, "title": "?"}, ex.get(cid) or {}
-            rows.append({"From run": src["run"], "ID": cid, "Title": c.get("title"), "Covers": ", ".join(links.get(cid) or []),
+            rows.append({"From run": src["run"], "ID": cid, "Title": c.get("title"),
                          "Result": VERDICTS.get(v.get("verdict"), ("—",))[0], "Reason": v.get("reason") or ""})
-            details.append((src["run"], c, v or None, links.get(cid)))
+            details.append((src["run"], c, v or None))
         for lo in src.get("left_out") or []:
-            rows.append({"From run": src["run"], "ID": lo["id"], "Title": "", "Covers": "", "Result": "not run", "Reason": lo["why"]})
+            rows.append({"From run": src["run"], "ID": lo["id"], "Title": "", "Result": "not run", "Reason": lo["why"]})
     counts = prev.get("counts") or {}
     m = st.columns(4)
     m[0].metric("Ran again", prev.get("cases", 0))
@@ -861,9 +1251,9 @@ def previous_section(project: str, d: Path, meta: Dict[str, Any]) -> None:
     m[3].metric("Rejected, not run", prev.get("rejected_not_run", 0))
     if rows:
         st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
-    for run, c, v, ln in details:
+    for run, c, v in details:
         with st.expander(f"{run} · {c.get('id')} · {c.get('title')}"):
-            render_case(c, v, ln)
+            render_case(c, v)
 
 
 def changes_section(meta: Dict[str, Any]) -> None:
@@ -893,13 +1283,42 @@ def changes_section(meta: Dict[str, Any]) -> None:
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-ctx = sidebar()
-tab_projects, tab_catalogue, tab_cases, tab_report = st.tabs(["Projects", "Catalogue", "Cases", "Report"])
-with tab_projects:
-    view_projects(ctx)
-with tab_catalogue:
-    view_catalogue(ctx)
-with tab_cases:
-    view_cases(ctx)
-with tab_report:
-    view_report(ctx)
+
+
+def page_tasks() -> None:
+    t_run, t_cases, t_report = st.tabs(["Start a run", "Cases", "Report"])
+    with t_run:
+        if ctx["project"]:
+            view_projects(ctx)
+        else:
+            st.info("No project yet. Add one on the Projects page.")
+    with t_cases:
+        view_cases(ctx)
+    with t_report:
+        view_report(ctx)
+
+
+def page_catalogue() -> None:
+    t_test, t_cases, t_report = st.tabs(["Test a page", "Cases", "Report"])
+    with t_test:
+        if ctx["project"]:
+            view_catalogue(ctx)
+        else:
+            st.info("No project yet. Add one on the Projects page.")
+    with t_cases:
+        view_cases(ctx)
+    with t_report:
+        view_report(ctx)
+
+
+def page_projects() -> None:
+    view_project_list(ctx)
+    st.divider()
+    view_history(ctx["project"])
+
+
+page = st.navigation([st.Page(page_projects, title="Projects", url_path="projects", default=True),
+                      st.Page(page_tasks, title="Tasks", url_path="tasks"),
+                      st.Page(page_catalogue, title="Catalogue", url_path="catalogue")], position="top")
+ctx = sidebar({"Catalogue": KIND_CATALOGUE, "Projects": KIND_PROJECTS}.get(page.title, KIND_TASK))
+page.run()

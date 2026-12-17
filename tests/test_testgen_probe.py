@@ -122,22 +122,21 @@ def test_an_unparseable_reply_says_where_and_the_repair_turn_says_how():
 
 
 def test_every_stage_repair_turn_passes_the_parser_error_on():
-    """The researcher and the judge sent a bare "reply with the JSON only", and got the same broken reply back."""
+    """The researcher sent a bare "reply with the JSON only", and got the same broken reply back."""
     from pathlib import Path
-    from src.qa_gen.agentic import designer, explorer, judge, researcher
-    for mod in (researcher, judge):
-        src = Path(mod.__file__).read_text()
-        assert "Reply with ONLY that JSON object now" not in src and "json_repair_prompt(" in src
+    from src.qa_gen.agentic import designer, explorer, researcher
+    src = Path(researcher.__file__).read_text()
+    assert "Reply with ONLY that JSON object now" not in src and "json_repair_prompt(" in src
     err = "JSONDecodeError: Expecting ',' delimiter near a⟪HERE⟫b"
     assert "⟪HERE⟫" in designer.repair_prompt(err) and "double quote" in designer.repair_prompt(err)
     assert "⟪HERE⟫" in explorer._repair_prompt(err) and "double quote" in explorer._repair_prompt(err)
 
 
 def test_standalone_stage_runners_use_the_models_of_providers_yaml(monkeypatch):
-    """testgen-design / -explore / -judge alone must pick the same per-stage model as the pipeline."""
+    """testgen-design / -explore alone must pick the same per-stage model as the pipeline. There is no AI judge."""
     from pathlib import Path
     import src.qa_gen.agentic.design_stage as ds, src.qa_gen.agentic.explore_stage as es, src.qa_gen.agentic.context_stage as cs
-    for mod, stage in ((ds, "designer"), (ds, "judge"), (es, "explorer"), (cs, "context")):
+    for mod, stage in ((ds, "designer"), (es, "explorer"), (cs, "context")):
         assert f'stage_model("{stage}"' in Path(mod.__file__).read_text()
 
 

@@ -1,7 +1,8 @@
 """Offline tests of the Stage 3 flow after the 2026-12-10 rework: evidence prepared by code before the designer (facts,
 obligations, code excerpts), auto-fix before the gates, the new gates (data dependency, obligation coverage) and assertion
-kinds, the targeted revision merged by code, the judge called only for changed cases, partial writes and the active-time
-deadline. No database, no network, no model, no git commits."""
+kinds, the targeted revision merged by code, partial writes and the active-time deadline. There is no AI judge: a case
+leaving design is `pending_review`, `rejected_by_checks` or `needs_clarification`, never auto-approved. No database, no
+network, no model, no git commits."""
 
 from __future__ import annotations
 
@@ -10,12 +11,10 @@ from pathlib import Path
 from typing import Any, List
 
 from src.qa_gen.agentic import designer as dz
-from src.qa_gen.agentic import judge as jz
 from src.qa_gen.agentic.design_checks import (autofix_cases, expects_items, issues_for_revision, needs_items,
                                               set_from_output, validate_cases)
-from src.qa_gen.agentic.design_stage import (combine_judgement, content_hash, evidence_excerpts, judge_plan,
-                                             prepare_evidence, revision_request)
-from src.qa_gen.agentic.models import DesignerOutput, JudgeOutput, TestCase, UiTarget
+from src.qa_gen.agentic.design_stage import content_hash, evidence_excerpts, prepare_evidence, revision_request
+from src.qa_gen.agentic.models import DesignerOutput, TestCase, UiTarget
 from src.qa_gen.agentic.researcher import Deadline
 from src.retrieval.evidence import EvidenceLedger
 from tests.test_testgen_design import C, T, _brief, _case, _ledger, _map, repo  # noqa: F401 - `repo` is a fixture
@@ -271,56 +270,6 @@ def test_must_obligations_without_a_case_block_the_set_and_go_to_the_revision(re
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# judge: payload, cache, combination
-# ----------------------------------------------------------------------------------------------------------------------
-def test_judge_payload_holds_facts_obligations_made_up_values_and_map_doubts(repo):
-    ev, led = _evidence(repo)
-    m = _map()
-    m.validation["widget_templates_not_used"] = [{"requirement": "R2", "js": "w.js", "templates": ["a.html"]}]
-    fid = _fact(ev, "message", "Have no brands.").id
-    cs = _validate(repo, [_case("C1", assertions=[{"kind": "text_contains", "target": "T3", "fact": fid}]),
-                          _case("C2", reqs=("R1",), type="functional", steps=[{"action": "goto", "url": "/brand/result"}],
-                                assertions=[{"kind": "url_contains", "expected": "keyword=", "source": "kb", "ref": f"{T}:2-2@{C}"}])],
-                   m=m, ledger=led, facts=ev["facts"], obligations=ev["obligations"])
-    cs.facts = [f.model_dump() for f in ev["facts"]]
-    cs.obligations = [o.model_dump() for o in ev["obligations"]]
-    p = jz.judge_payload(cs, _brief(), m, repo, only=["C1"])
-    assert [c["id"] for c in p["cases"]] == ["C1"] and p["other_cases_not_to_judge"][0]["id"] == "C2"
-    c1 = p["cases"][0]
-    assert c1["facts"][0]["id"] == fid and c1["obligations_covered"][0]["id"] == "R2.message_on_no_match.1"
-    assert c1["values_the_case_made_up"] == ["zzqxwv"]
-    assert any("widget_templates_not_used" in w for w in c1["map_warnings"])
-    full = jz.judge_payload(cs, _brief(), m, repo)
-    assert any("pages_behind_a_setting" in w for w in full["cases"][1]["map_warnings"])
-    assert "other_cases_not_to_judge" not in full
-    from src.qa_gen.agentic.models import JudgeOutput
-
-    reply = JudgeOutput.model_validate({"cases": [{"case_id": "C1", "relevance": 5, "assertions_follow_source": 5,
-                                                   "clarity": 5, "testability": 5, "verdict": "approve"},
-                                                  {"case_id": "C2", "verdict": "approve"}]})
-    checked = jz.check_judge(reply, cs, only=["C1"])
-    assert [v["case_id"] for v in checked["cases"]] == ["C1"] and checked["unknown_case_ids"] == ["C2"]
-
-
-def test_verdicts_are_reused_by_content_and_a_failed_judge_keeps_them(repo):
-    cs = _validate(repo, [_case("C1"), _case("C2", reqs=("R1",), type="functional", assertions=[
-        {"kind": "url_contains", "expected": "keyword=", "source": "kb", "ref": f"{T}:2-2@{C}"}]),
-        _case("C3", assertions=[], needs_clarification="Which message?")])
-    todo, reused = judge_plan(cs, {})
-    assert todo == ["C1", "C2"] and not reused  # a question for a person is not judged
-    cache = {content_hash(cs, "C1"): {"case_id": "C1", "verdict": "approve"}}
-    todo, reused = judge_plan(cs, cache)
-    assert todo == ["C2"] and reused["C1"]["verdict"] == "approve"
-    ok = combine_judgement(cs, {"cases": [{"case_id": "C2", "verdict": "revise"}], "coverage_gaps": []}, reused, todo)
-    assert [v["case_id"] for v in ok["cases"]] == ["C1", "C2"] and ok["reused"] == ["C1"]
-    failed = combine_judgement(cs, {"error": "429", "errors": []}, reused, todo)
-    assert "error" not in failed and failed["not_judged"] == ["C2"] and failed["error_this_round"] == "429"
-    assert combine_judgement(cs, {"error": "429"}, {}, todo)["error"] == "429"
-    last = {"coverage_gaps": [{"requirement_id": "R1", "missing": "x"}]}
-    assert combine_judgement(cs, None, reused, [], last)["coverage_gaps"] == last["coverage_gaps"]
-
-
-# ----------------------------------------------------------------------------------------------------------------------
 # the designer loop: targeted revision, merge, partial writes, deadline
 # ----------------------------------------------------------------------------------------------------------------------
 def test_merge_revision_keeps_frozen_cases_replaces_failing_and_adds_new():
@@ -346,7 +295,7 @@ def _run_dir(tmp_path: Path) -> Path:
     return run
 
 
-def test_targeted_revision_sends_only_failing_cases_and_the_judge_sees_only_changed_ones(repo, tmp_path, monkeypatch):
+def test_targeted_revision_sends_only_failing_cases_and_cases_leave_design_pending_review(repo, tmp_path, monkeypatch):
     from src.qa_gen.agentic import design_stage as st
 
     run = _run_dir(tmp_path)
@@ -365,14 +314,6 @@ def test_targeted_revision_sends_only_failing_cases_and_the_judge_sees_only_chan
     async def fake_run(agent, flow):
         return await flow(turn)
 
-    judged: List[List[str]] = []
-
-    async def fake_judge(cs, brief, m, repo_, prov=None, model=None, only=None):
-        judged.append(list(only))
-        return {"cases": [{"case_id": cid, "verdict": "approve", "relevance": 5, "assertions_follow_source": 5,
-                           "clarity": 5, "testability": 5} for cid in only],
-                "coverage_gaps": [], "not_judged": [], "unknown_case_ids": [], "not_covered": [], "not_covered_rejected": []}
-
     writes: List[Any] = []
     real_write = st.write_outputs
 
@@ -382,7 +323,6 @@ def test_targeted_revision_sends_only_failing_cases_and_the_judge_sees_only_chan
 
     monkeypatch.setattr(dz, "build_designer", lambda *a, **k: object())
     monkeypatch.setattr(dz, "_run", fake_run)
-    monkeypatch.setattr(jz, "judge_async", fake_judge)
     monkeypatch.setattr(st, "write_outputs", spy_write)
     monkeypatch.setattr("src.qa_gen.agentic.design_stage.RepoAtCommit", lambda d, c: repo)
     res = st.run_design(run, repo_dir=repo.repo_dir)
@@ -392,18 +332,17 @@ def test_targeted_revision_sends_only_failing_cases_and_the_judge_sees_only_chan
     assert "FROZEN (approved or clean" in rev and "C1" in rev.split("FAILING CASES")[0]
     failing = rev.split("FAILING CASES", 1)[1]
     assert '"id": "C2"' in failing and '"id": "C1"' not in failing and "nokey" in failing
-    assert judged == [["C1"], ["C2"]]  # round 1: C2 was rejected by the gates; round 2: C1 unchanged, verdict reused
     cs = res["cases"]
-    assert {c.id: c.review["status"] for c in cs.cases} == {"C1": "approved", "C2": "approved"}
+    assert {c.id: c.review["status"] for c in cs.cases} == {"C1": "pending_review", "C2": "pending_review"}
     assert cs.cases[0].title == "case C1"  # the frozen case was not replaced
     assert cs.stage["rounds"][0]["merge"]["ignored_frozen"] == ["C1"] and cs.stage["evidence"]["obligations"] >= 3
     assert cs.facts and cs.obligations and cs.done_when["every_must_obligation_covered_or_explained"]
     assert writes == [True, True, None]  # a partial file after each evaluated round, then the final one
     data = json.loads((run / "cases.json").read_text(encoding="utf-8"))
     assert "partial" not in data["stage"] and data["stage"]["time"]["paused_s"] >= 0
-    assert not (run / "judge.json").exists() and not (run / "cases.csv").exists()  # the judge data is in cases.json
-    rounds = data["judge"]["rounds"]
-    assert rounds[1]["judge"]["reused"] == ["C1"] and rounds[1]["judge"]["judged_now"] == ["C2"]
+    assert not (run / "judge.json").exists() and not (run / "cases.csv").exists()
+    rounds = data["judge"]["rounds"]  # the per-round gate-problem history, kept under the old key name "judge"
+    assert rounds[0]["round"] == 1 and rounds[1]["round"] == 2
 
 
 def test_revision_request_carries_problems_facts_and_code_lines(repo):
@@ -414,18 +353,14 @@ def test_revision_request_carries_problems_facts_and_code_lines(repo):
         ledger=led, facts=ev["facts"], obligations=ev["obligations"])
     cs.facts = [f.model_dump() for f in ev["facts"]]
     cs.obligations = [o.model_dump() for o in ev["obligations"]]
-    judge = {"cases": [{"case_id": "C2", "verdict": "revise", "problems": ["checks only the URL"], "bad_assertions": []}],
-             "coverage_gaps": [{"requirement_id": "R1", "missing": "the list is never checked"}], "not_covered": []}
-    rq = revision_request(cs, judge, repo, led)
+    rq = revision_request(cs, repo, led)
     by_id = {x["id"]: x for x in rq["failing"]}
-    assert set(by_id) == {"C1", "C2"} and not rq["frozen"]
+    assert set(by_id) == {"C1"} and rq["frozen"] == ["C2"]  # C2's gates are clean: it is frozen, not sent back
     assert any("literal_not_in_source" in p or "not written" in p for p in by_id["C1"]["problems"])
     assert any(f["text"] == "Have no brands." for f in by_id["C1"]["facts"])
     assert any("14:" in text for text in by_id["C1"]["code"].values())
-    assert by_id["C2"]["problems"] == ["(judge: revise): checks only the URL"]
-    assert any("coverage gap" in s for s in rq["set_problems"])
     prompt = dz.targeted_revision_prompt(rq)
-    assert "FAILING CASES" in prompt and "SET-LEVEL PROBLEMS" in prompt and '"drop"' in prompt
+    assert "FAILING CASES" in prompt and '"drop"' in prompt and "SET-LEVEL PROBLEMS" not in prompt  # no set-level issue here
 
 
 def _loop(monkeypatch, clock: List[float], turn_seconds: float, eval_seconds: float):
@@ -547,53 +482,6 @@ class _SlowClock:
         return time.monotonic() + 99.7
 
 
-def test_a_round_cut_off_while_judging_keeps_its_gated_set(repo, tmp_path, monkeypatch):
-    from src.qa_gen.agentic import design_stage as st
-
-    run = _run_dir(tmp_path)
-    _fake_designer(monkeypatch, lambda text: _reply(json.dumps({"cases": [_case("C1")]})))
-
-    async def broken_judge(*a, **k):
-        raise RuntimeError("judge process died")
-
-    monkeypatch.setattr(jz, "judge_async", broken_judge)
-    monkeypatch.setattr("src.qa_gen.agentic.design_stage.RepoAtCommit", lambda d, c: repo)
-    res = st.run_design(run, repo_dir=repo.repo_dir)
-    cs = res["cases"]
-    assert [c.id for c in cs.cases] == ["C1"] and "failed" not in cs.stage and cs.stage["kept_round"] == 1
-    assert cs.cases[0].review["status"] == "not_judged" and "judge process died" in cs.stage["stopped_early"]
-
-
-async def _reply(text):
-    return text
-
-
-def test_a_failed_judge_call_keeps_the_judges_set_level_answers(repo):
-    cs = _validate(repo, [_case("C1"), _case("C2", reqs=("R1",), type="functional", assertions=[
-        {"kind": "url_contains", "expected": "keyword=", "source": "kb", "ref": f"{T}:2-2@{C}"}])],
-        not_covered=[{"requirement_id": "R1", "reason": "hard to test"}])
-    last = {"coverage_gaps": [{"requirement_id": "R2", "missing": "the empty list"}],
-            "not_covered": [{"requirement_id": "R1", "accept": False, "reason": "it can be tested",
-                             "designer_reasons": ["hard to test"]}],
-            "not_covered_rejected": ["R1"]}
-    reused = {"C1": {"case_id": "C1", "verdict": "approve"}}
-    got = combine_judgement(cs, {"error": "timeout"}, reused, ["C2"], last)
-    assert "error" not in got and got["not_judged"] == ["C2"] and got["not_covered_rejected"] == ["R1"]
-    assert got["coverage_gaps"] == last["coverage_gaps"]
-    assert any("not accepted" in x for x in issues_for_revision(cs, got))  # the loop does not end on an empty list
-    whole = combine_judgement(cs, {"error": "timeout"}, {}, ["C1", "C2"], last)  # nothing reused: the failure stands ...
-    assert whole["error"] == "timeout" and whole["not_covered_rejected"] == ["R1"]  # ... with the set answers
-    from src.qa_gen.agentic.design_stage import summarize
-
-    assert summarize(cs, whole)["not_covered_reasons_rejected_by_judge"] == ["R1"]
-    # a rewritten reason was not judged: the old rejection is not carried to it
-    cs.not_covered[0].reason = "the e-mail is not on the site"
-    assert combine_judgement(cs, {"error": "timeout"}, reused, ["C2"], last)["not_covered_rejected"] == []
-    # check_judge records what each not_covered verdict was given on
-    checked = jz.check_judge(JudgeOutput.model_validate({"not_covered": [{"requirement_id": "R1", "accept": False}]}), cs)
-    assert checked["not_covered"][0]["designer_reasons"] == ["the e-mail is not on the site"]
-
-
 def test_merge_uses_the_gate_ids_and_reports_renamed_and_ignored_ids():
     from src.qa_gen.agentic.design_checks import unique_case_ids
 
@@ -671,7 +559,7 @@ def test_obligation_level_not_covered_entries_are_keyed_by_obligation_end_to_end
     assert "R1.positive_flow.1" in cs.validation["obligations"]["explained"]
     assert cs.validation["unknown_not_covered_ids"] == [] and cs.validation["requirements_not_covered"] == ["R1"]
     assert whole_requirement_reasons(cs.not_covered) == set()
-    assert "R1" in summarize(cs)["requirements_without_approved_case"]
+    assert "R1" in summarize(cs)["requirements_without_a_case"]
     whole = _validate(repo, [_case("C1")], not_covered=[{"requirement_id": "R1", "reason": "the list is not on the site"}])
     assert whole.validation["requirements_not_covered"] == []
 
@@ -739,25 +627,6 @@ def test_zero_tool_budgets_mean_no_tools_not_unlimited(monkeypatch):
     dz.design("p", _brief(), _map(), {}, evaluate)
     assert any("QA_DESIGNER_TOOL_BUDGET=0" in r for r in forced) and any("QA_DESIGNER_REVISION_CALLS=0" in r for r in forced)
     assert not any(r.startswith("grant") for r in forced)
-
-
-def test_rejudge_drops_partial_marks_and_compares_with_the_designers_model(repo, tmp_path, monkeypatch):
-    from src.qa_gen.agentic import design_stage as st
-
-    run = _run_dir(tmp_path)
-    _fake_designer(monkeypatch, lambda text: _reply(json.dumps({"cases": [_case("C1")]})))
-    monkeypatch.setattr("src.qa_gen.agentic.design_stage.RepoAtCommit", lambda d, c: repo)
-    res = st.run_design(run, repo_dir=repo.repo_dir, use_judge=False)
-    designer = tuple(res["cases"].stage["designer_model"])
-    data = json.loads((run / "cases.json").read_text(encoding="utf-8"))
-    data["stage"].update(partial=True, rounds_evaluated=1, designer_model=["provX", "modelX"])
-    (run / "cases.json").write_text(json.dumps(data), encoding="utf-8")
-    got = []
-    monkeypatch.setattr(jz, "resolve_judge_model", lambda jp, jm, d: got.append(d) or ("provX", "modelX"))
-    out = st.run_judge(run, repo_dir=repo.repo_dir)
-    stage = out["cases"].stage
-    assert got == [("provX", "modelX")] and "partial" not in stage and "rounds_evaluated" not in stage
-    assert stage["judge_same_model_as_designer"] is True and len(designer) == 2
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -839,52 +708,6 @@ def test_a_precondition_about_the_page_is_not_a_statement_about_store_data(repo)
     assert _assumed(cs) == [("C1", "A1"), ("C2", "A1")]
 
 
-def _run_with_judges(repo, tmp_path, monkeypatch, replies, judge):
-    from src.qa_gen.agentic import design_stage as st
-
-    run = _run_dir(tmp_path)
-    it = iter(replies)
-    prompts: List[str] = []
-
-    async def turn(text):
-        prompts.append(text)
-        return next(it)
-
-    _fake_designer(monkeypatch, turn)
-    monkeypatch.setattr(jz, "judge_async", judge)
-    monkeypatch.setattr("src.qa_gen.agentic.design_stage.RepoAtCommit", lambda d, c: repo)
-    return st.run_design(run, repo_dir=repo.repo_dir), prompts, run
-
-
-def test_a_failed_judge_with_nothing_reused_keeps_the_rejected_not_covered_reason_alive(repo, tmp_path, monkeypatch):
-    good = _case("C1", covers=["R2.message_on_no_match.1", "R2.positive_flow.1"])
-    calls: List[Any] = []
-
-    async def judge(cs, brief, m, repo_, prov=None, model=None, only=None):
-        calls.append(list(only))
-        if len(calls) == 1:  # round 1: C1 needs changes and the reason for R1 is rejected
-            return {"cases": [{"case_id": "C1", "verdict": "revise", "problems": ["wording"], "relevance": 4,
-                               "assertions_follow_source": 4, "clarity": 4, "testability": 4}],
-                    "coverage_gaps": [], "not_judged": [], "unknown_case_ids": [],
-                    "not_covered": [{"requirement_id": "R1", "accept": False, "reason": "it can be tested",
-                                     "designer_reasons": ["hard to test"]}], "not_covered_rejected": ["R1"]}
-        return {"error": "rate limited", "errors": []}  # every later call fails: nothing can be reused
-
-    res, prompts, run = _run_with_judges(repo, tmp_path, monkeypatch, [
-        json.dumps({"cases": [good], "not_covered": [{"requirement_id": "R1", "reason": "hard to test"}]}),
-        json.dumps({"cases": [{**good, "title": "better wording"}]}),
-        json.dumps({"cases": [], "drop": []})], judge)
-    # round 2: C1 changed, so nothing is reused and the judge failed; the rejection of the R1 reason still asks for a
-    # third turn (before: no issue, the loop ended with the reason silently accepted)
-    assert len(prompts) == 3 and "R1" in prompts[2] and "not accepted" in prompts[2]
-    cs = res["cases"]
-    assert "R1" in cs.judge["set_level"]["not_covered_rejected"]
-    # the rejected reason explains nothing: the obligation of R1 is a set-level problem again (once, not twice)
-    assert "R1.positive_flow.1" in cs.validation["obligations"]["not_covered_must"]
-    assert cs.done_when["every_must_obligation_covered_or_explained"] is False
-    assert [x for x in prompts[2].split("\n") if "R1.positive_flow.1" in x and "judge" in x] == []
-
-
 def test_an_obligation_entry_takes_its_requirement_from_the_obligation_id():
     planned = {"R1.limit_above.1": "R1", "R2.positive_flow.1": "R2"}
     got = dz.parse_output(json.dumps({"cases": [], "not_covered": [
@@ -934,7 +757,7 @@ def test_obligation_coverage_leaves_out_the_reasons_the_judge_rejected(repo):
     assert not any(p["item"] == "R1.positive_flow.1" for p in cs.validation["problems"])
 
 
-def test_obligations_the_planner_dropped_are_logged_shown_to_the_judge_and_listed_in_cases_md(repo, monkeypatch):
+def test_obligations_the_planner_dropped_are_logged_and_listed_in_cases_md(repo, monkeypatch):
     from src.qa_gen.agentic import obligations as ob
     from src.qa_gen.agentic.design_stage import render_md
 
@@ -955,98 +778,51 @@ def test_obligations_the_planner_dropped_are_logged_shown_to_the_judge_and_liste
                    facts=ev["facts"], obligations=ev["obligations"])
     cs.facts, cs.obligations = [f.model_dump(mode="json") for f in ev["facts"]], [o.model_dump(mode="json") for o in ev["obligations"]]
     cs.obligations_dropped = ev["obligations_dropped"]
-    payload = jz.judge_payload(cs, _brief(), _map(), repo)
-    assert payload["obligations_dropped_by_planner"][0]["id"] == "R1.limit_above.9"
-    cs.obligations_dropped = []
-    assert "obligations_dropped_by_planner" not in jz.judge_payload(cs, _brief(), _map(), repo)
-    cs.obligations_dropped = ev["obligations_dropped"]
     md = render_md(cs)
     assert "NOT planned" in md and "R1.limit_above.9" in md and "past the caps" in md and "## Summary" in md
 
 
-def _approving_judge(calls):
-    async def judge(cs, brief, m, repo_, prov=None, model=None, only=None):
-        calls.append(list(only or []))
-        return {"cases": [{"case_id": cid, "verdict": "approve", "relevance": 5, "assertions_follow_source": 5,
-                           "clarity": 5, "testability": 5} for cid in only or []],
-                "coverage_gaps": [], "not_judged": [], "unknown_case_ids": [], "not_covered": [], "not_covered_rejected": []}
+def test_a_run_writes_two_files_and_cases_json_holds_the_gate_history(repo, tmp_path, monkeypatch):
+    from src.qa_gen.agentic import design_stage as st
 
-    return judge
-
-
-def test_a_run_writes_two_files_and_cases_json_holds_the_judge_data(repo, tmp_path, monkeypatch):
-    calls: List[Any] = []
+    run = _run_dir(tmp_path)
     good = _case("C1", covers=["R2.message_on_no_match.1", "R2.positive_flow.1"])
-    res, _, run = _run_with_judges(repo, tmp_path, monkeypatch, [json.dumps({"cases": [good], "not_covered": [
-        {"requirement_id": "R1", "reason": "an email is sent"}]})], _approving_judge(calls))
+
+    async def turn(text):
+        return json.dumps({"cases": [good], "not_covered": [{"requirement_id": "R1", "reason": "an email is sent"}]})
+
+    _fake_designer(monkeypatch, turn)
+    monkeypatch.setattr("src.qa_gen.agentic.design_stage.RepoAtCommit", lambda d, c: repo)
+    res = st.run_design(run, repo_dir=repo.repo_dir)
     assert sorted(f.name for f in run.iterdir()) == ["cases.json", "cases.md", "requirements.json", "ui_map.json"]
     assert set(res["paths"]) == {"cases_json", "cases_md"}
     data = json.loads((run / "cases.json").read_text(encoding="utf-8"))
-    j = data["judge"]
-    assert data["cases"][0]["review"]["status"] == "approved" and data["cases"][0]["id"] == "C1"  # cases.json as before ...
-    assert j["rounds"][0]["judge"]["cases"][0]["case_id"] == "C1" and j["run_id"] == data["run_id"]  # ... plus judge.json
-    assert j["final"][0]["case"] == "C1" and j["final"][0]["judge"]["verdict"] == "approve" and j["final"][0]["content_hash"]
-    assert j["model"] == data["stage"]["judge_model"] and "set_key" in j and j["set_level"] == {} and j["judged"] is True
+    j = data["judge"]  # the per-round gate-problem history, kept under the old key name "judge"
+    assert data["cases"][0]["review"]["status"] == "pending_review" and data["cases"][0]["id"] == "C1"
+    assert j["rounds"][0]["round"] == 1 and j["run_id"] == data["run_id"]
     md = (run / "cases.md").read_text(encoding="utf-8")
-    for part in ("## Summary", "## Coverage", "## Test obligations (planned by code)", "## Verdicts", "## C1: case C1",
-                 "Judge: approve", "Not covered: R1"):
+    for part in ("## Summary", "## Coverage", "## Test obligations (planned by code)", "## C1: case C1", "Not covered: R1"):
         assert part in md, part
-
-
-def test_a_rejudge_reuses_verdicts_from_cases_json_and_still_reads_an_old_judge_json(repo, tmp_path, monkeypatch):
-    from src.qa_gen.agentic import design_stage as st
-
-    calls: List[Any] = []
-    good = _case("C1", covers=["R2.message_on_no_match.1", "R2.positive_flow.1"])
-    other = _case("C2", reqs=("R1",), type="functional", covers=["R1.positive_flow.1"], assertions=[
-        {"kind": "url_contains", "expected": "keyword=", "source": "kb", "ref": f"{T}:2-2@{C}"}])
-    res, _, run = _run_with_judges(repo, tmp_path, monkeypatch, [json.dumps({"cases": [good, other]})], _approving_judge(calls))
-    assert calls == [["C1", "C2"]]
-
-    def rejudge(**kw):
-        calls.clear()
-        out = st.run_judge(run, repo_dir=repo.repo_dir, **kw)
-        return [c.review["status"] for c in out["cases"].cases], list(calls)
-
-    # unchanged cases keep their verdict: no judge call
-    assert rejudge() == (["approved", "approved"], [])
-    assert sorted(f.name for f in run.iterdir()) == ["cases.json", "cases.md", "requirements.json", "ui_map.json"]
-    # --fresh judges everything again
-    assert rejudge(fresh=True)[1] == [["C1", "C2"]]
-    # a person edits one case: only that one is judged
-    data = json.loads((run / "cases.json").read_text(encoding="utf-8"))
-    data["cases"][1]["title"] = "edited by a person"
-    (run / "cases.json").write_text(json.dumps(data), encoding="utf-8")
-    assert rejudge() == (["approved", "approved"], [["C2"]])
-    # another judge model is asked precisely because its opinion is wanted: nothing is reused
-    monkeypatch.setattr(jz, "resolve_judge_model", lambda jp, jm, d: ("provZ", "modelZ"))
-    assert rejudge()[1] == [["C1", "C2"]]
-    # an old run folder keeps the judge data in judge.json; cases.json has none
-    data = json.loads((run / "cases.json").read_text(encoding="utf-8"))
-    judge = data.pop("judge")
-    (run / "cases.json").write_text(json.dumps(data), encoding="utf-8")
-    (run / "judge.json").write_text(json.dumps(judge), encoding="utf-8")
-    assert st.load_cases(run).judge["final"][0]["case"] == "C1"
-    monkeypatch.setattr(jz, "resolve_judge_model", lambda jp, jm, d: ("provQ", "modelQ"))
-    assert rejudge()[1] == [["C1", "C2"]]  # another model than the one judge.json names: asked again
-    # (that run wrote cases.json with its own judge data; put the old judge.json back)
-    data = json.loads((run / "cases.json").read_text(encoding="utf-8"))
-    data.pop("judge")
-    (run / "cases.json").write_text(json.dumps(data), encoding="utf-8")
-    monkeypatch.setattr(jz, "resolve_judge_model", lambda jp, jm, d: tuple(judge["model"].split(": ", 1)))
-    assert rejudge()[1] == []  # the model judge.json names: its verdicts are reused
 
 
 def test_export_makes_a_csv_or_markdown_on_request_and_writes_nothing_by_default(repo, tmp_path, monkeypatch):
     from typer.testing import CliRunner
 
     from src.cli import app
+    from src.qa_gen.agentic import design_stage as st
 
+    run = _run_dir(tmp_path)
     good = _case("C1", covers=["R2.message_on_no_match.1", "R2.positive_flow.1"])
-    _, _, run = _run_with_judges(repo, tmp_path, monkeypatch, [json.dumps({"cases": [good]})], _approving_judge([]))
+
+    async def turn(text):
+        return json.dumps({"cases": [good]})
+
+    _fake_designer(monkeypatch, turn)
+    monkeypatch.setattr("src.qa_gen.agentic.design_stage.RepoAtCommit", lambda d, c: repo)
+    st.run_design(run, repo_dir=repo.repo_dir)
     before = sorted(f.name for f in run.iterdir())
     res = CliRunner().invoke(app, ["testgen-export", "--run", str(run), "--format", "csv"])
-    assert res.exit_code == 0 and res.output.startswith("id,status,title,type") and "C1,approved" in res.output
+    assert res.exit_code == 0 and res.output.startswith("id,status,title,type") and "C1,pending_review" in res.output
     md = CliRunner().invoke(app, ["testgen-export", "--run", str(run), "--format", "md"])
     assert md.exit_code == 0 and md.output.startswith("# Test cases: p")
     assert sorted(f.name for f in run.iterdir()) == before  # nothing written by default

@@ -122,6 +122,8 @@ def run_task_context(project_id: str, task: str, url: Optional[str] = None, run_
     stage.update(rounds=info.get("rounds"), seconds=info.get("seconds"), tool_calls=len(info.get("kb_calls") or []),
                  repeat_reads_skipped=info.get("repeat_reads_skipped", 0),
                  parse_errors=info.get("errors") or [])
+    if info.get("revision_dropped"):
+        stage["revision_dropped"] = info["revision_dropped"]
     brief.stage = stage
     brief.kb_calls = info.get("kb_calls") or []
     d = run_dir(project_id, run_id, out_base)

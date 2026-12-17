@@ -6,7 +6,7 @@ import pytest
 from typer.testing import CliRunner
 
 from src.qa_gen.agentic import pipeline as pl
-from src.qa_gen.agentic.themes import project_for_url
+from src.qa_gen.agentic.themes import config_issues, project_for_url
 
 
 def test_task_and_expected_behaviour_become_one_task_text():
@@ -37,6 +37,17 @@ def test_project_is_picked_from_the_site_host(tmp_path, monkeypatch):
     assert project_for_url("https://shared.example.com/") is None  # two projects list it: ask
     assert project_for_url("https://unknown.example.com/") is None
     assert project_for_url("") is None
+    # Seen live: a duplicate site host broke project_for_url with no sign of why. Flagged loudly instead of silently.
+    issues = config_issues(cfg)
+    assert len(issues) == 1 and "shared.example.com" in issues[0] and "wpro" in issues[0] and "other" in issues[0]
+
+
+def test_config_issues_is_empty_for_a_clean_config(tmp_path):
+    cfg = tmp_path / "testgen.yaml"
+    cfg.write_text("projects:\n  car:\n    sites: [https://mycarspares.co.uk]\n  wpro:\n    sites: [wpro.example.com]\n",
+                   encoding="utf-8")
+    assert config_issues(cfg) == []
+    assert config_issues(tmp_path / "missing.yaml") == []
 
 
 def test_pipeline_runs_the_stages_in_order_in_one_run_folder(tmp_path, monkeypatch):
@@ -54,14 +65,13 @@ def test_pipeline_runs_the_stages_in_order_in_one_run_folder(tmp_path, monkeypat
 
     monkeypatch.setattr(cs, "run_task_context", ctx)
     monkeypatch.setattr(es, "run_explore", lambda d, p, m: calls.append(("explore", str(d))) or {"run_dir": str(d)})
-    monkeypatch.setattr(ds, "run_design", lambda d, td, p, m, jp, jm, use_judge: calls.append(("design", str(d), use_judge))
-                        or {"run_dir": str(d)})
+    monkeypatch.setattr(ds, "run_design", lambda d, td, p, m: calls.append(("design", str(d))) or {"run_dir": str(d)})
     seen = []
-    res = pl.run_task_pipeline("car", "mycarspares.co.uk", "Check search", "Shows results", use_judge=False,
+    res = pl.run_task_pipeline("car", "mycarspares.co.uk", "Check search", "Shows results",
                                report=lambda stage, r: seen.append(stage))
     assert [c[0] for c in calls] == ["context", "explore", "probe", "design"] and seen == ["context", "explore", "probe", "design"]
     assert calls[0][3] == "https://mycarspares.co.uk" and pl.EXPECTED_HEADER in calls[0][2]
-    assert calls[1][1] == calls[2][1] == calls[3][1] == str(tmp_path) and calls[3][2] is False
+    assert calls[1][1] == calls[2][1] == calls[3][1] == str(tmp_path)
     assert res["run_dir"] == str(tmp_path)
 
 
@@ -87,15 +97,15 @@ def test_stage_numbering_in_the_log_counts_every_stage_that_actually_runs(tmp_pa
     monkeypatch.setattr(cs, "run_task_context", lambda *a, **k: {"run_dir": str(tmp_path),
                                                                   "path": str(tmp_path / "requirements.json")})
     monkeypatch.setattr(es, "run_explore", lambda d, p, m: {"run_dir": str(d)})
-    monkeypatch.setattr(ds, "run_design", lambda d, td, p, m, jp, jm, use_judge: {"run_dir": str(d)})
+    monkeypatch.setattr(ds, "run_design", lambda d, td, p, m: {"run_dir": str(d)})
 
     # probe on, no execute: 4 stages total (context, explore, probe, design) - matches the UI's catalogue strip
-    pl.run_task_pipeline("car", "mycarspares.co.uk", "Check search", "Shows results", use_judge=False)
+    pl.run_task_pipeline("car", "mycarspares.co.uk", "Check search", "Shows results")
     assert seen == [("context", 1, 4), ("explore", 2, 4), ("probe", 3, 4), ("design", 4, 4)]
 
     # probe off: 3 stages, design keeps the last slot (no gap left where probe would have been)
     seen.clear()
-    pl.run_task_pipeline("car", "mycarspares.co.uk", "Check search", "Shows results", use_judge=False, probe=False)
+    pl.run_task_pipeline("car", "mycarspares.co.uk", "Check search", "Shows results", probe=False)
     assert seen == [("context", 1, 3), ("explore", 2, 3), ("design", 3, 3)]
 
 
@@ -106,7 +116,7 @@ def test_cli_asks_for_url_task_and_expected_behaviour(monkeypatch):
     got = {}
 
     def fake_pipeline(project, url, task, expected, **kw):
-        got.update(project=project, url=url, task=task, expected=expected, use_judge=kw["use_judge"])
+        got.update(project=project, url=url, task=task, expected=expected)
         return {"run_dir": "/tmp/run"}
 
     monkeypatch.setattr(pl, "run_task_pipeline", fake_pipeline)
@@ -115,19 +125,19 @@ def test_cli_asks_for_url_task_and_expected_behaviour(monkeypatch):
     typed = "\n".join(["not a url://", "mycarspares.co.uk", "nope", "car",
                        "Check the header search:", "too short term shows a message", "",
                        "A 2-letter term shows 'Minimum Search query length is 3'", "", ""])
-    res = CliRunner().invoke(app, ["testgen", "--no-judge"], input=typed)
+    res = CliRunner().invoke(app, ["testgen"], input=typed)
     assert res.exit_code == 0, res.output
     assert "not a web address" in res.output and "Unknown project 'nope'" in res.output
     assert "cases.md" in res.output and "cases.json" in res.output and "cases.csv" not in res.output  # the two files of a run
     assert got == {"project": "car", "url": "https://mycarspares.co.uk",
                    "task": "Check the header search:\ntoo short term shows a message",
-                   "expected": "A 2-letter term shows 'Minimum Search query length is 3'", "use_judge": False}
+                   "expected": "A 2-letter term shows 'Minimum Search query length is 3'"}
 
     # expected behaviour skipped with an empty line; project from the site
     monkeypatch.setattr("src.qa_gen.agentic.themes.project_for_url", lambda url: "car")
     res = CliRunner().invoke(app, ["testgen", "--url", "https://mycarspares.co.uk"], input="Check brands\n\n\n")
     assert res.exit_code == 0, res.output
-    assert got["project"] == "car" and got["task"] == "Check brands" and got["expected"] == "" and got["use_judge"] is True
+    assert got["project"] == "car" and got["task"] == "Check brands" and got["expected"] == ""
 
 
 def test_pipeline_stops_after_a_stage_that_failed_or_found_nothing(tmp_path, monkeypatch):
