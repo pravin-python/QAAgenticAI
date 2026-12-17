@@ -395,6 +395,15 @@ def view_projects(ctx: Dict[str, Any]) -> None:
         expected = st.text_area("Expected behaviour", value="", height=90, key=f"expected_{project}",
                                 placeholder="A query with no match shows 'Your search returned no results.'",
                                 help="What should happen? Optional, but test cases may quote it as their expected result.")
+        mode_choice = st.radio(
+            "Test scope",
+            ["Main mode (core flows only)", "Thorough mode (--thorough: full suite + accessibility & minor UI)"],
+            index=0,
+            horizontal=True,
+            key=f"scope_{project}",
+            help="Main mode focuses only on the main functional and negative user flows. Thorough mode adds accessibility, keyboard, boundary and minor UI checks.",
+        )
+        thorough = mode_choice.startswith("Thorough")
         with st.expander("Options"):
             probe = st.checkbox(f"{CHECK_SITE} first (read-only page visits)", value=True)
             allow_host = st.checkbox("Allow this site's host for the browser run", value=False,
@@ -836,12 +845,14 @@ def view_report(ctx: Dict[str, Any]) -> None:
     st.dataframe(pd.DataFrame([{"Case": c["id"], "Result": VERDICTS.get(c["verdict"], (c["verdict"],))[0], "Title": c["title"],
                                 "Why": c.get("reason") or ""} for c in results]), hide_index=True, width="stretch")
 
-    with_evidence = [c for c in results if c["verdict"] not in ("pass", "skipped")]
+    with_evidence = [c for c in results if c["verdict"] != "skipped" and (
+        c["verdict"] != "pass" or (c.get("evidence") or {}).get("screenshot") or (c.get("evidence") or {}).get("step_screenshots")
+    )]
     if with_evidence:
-        st.markdown("**Details of cases that did not pass**")
+        st.markdown("**Case details & screenshots**")
     for c in with_evidence:
         label, colour = VERDICTS.get(c["verdict"], (c["verdict"], "gray"))
-        with st.expander(f"{c['id']} · {c['title']}"):
+        with st.expander(f"{c['id']} · {c['title']} ({label})"):
             st.markdown(f":{colour}[{label}] — {c.get('reason') or ''}")
             if c.get("failed_step"):
                 st.markdown("**Failed step**")
@@ -850,9 +861,7 @@ def view_report(ctx: Dict[str, Any]) -> None:
                 st.markdown(f"- :red[{fa if isinstance(fa, str) else json.dumps(fa, ensure_ascii=False)}]")
             for h in c.get("hints") or []:
                 st.markdown(f"- {h}")
-            shot = (c.get("evidence") or {}).get("screenshot")
-            if shot and (d / shot).resolve().is_relative_to(d.resolve()) and (d / shot).is_file():
-                st.image(str(d / shot), caption=f"{c['id']} at the end of the run")
+            _render_screenshots(d, c, str(c.get("id") or ""))
 
     st.divider()
     report = d / "report.md"

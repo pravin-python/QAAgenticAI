@@ -542,6 +542,11 @@ def render_report(case_set: Any, execution: Dict[str, Any]) -> str:
                              _link(ev.get("asserts"), "assertions"), _link(ev.get("network"), "network"),
                              _link(ev.get("console"), "console"),
                              _link(ev.get("executor"), "executor claims and calls")) if x]
+        step_shots = ev.get("step_screenshots") or {}
+        for sk in sorted(step_shots, key=lambda x: int(x) if str(x).isdigit() else 9999):
+            lk = _link(step_shots[sk], f"step {sk}")
+            if lk:
+                links.append(lk)
         if links:
             L.append("- Evidence: " + ", ".join(links))
         obs = list(c.get("observations") or [])

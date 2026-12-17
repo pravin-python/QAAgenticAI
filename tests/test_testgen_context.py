@@ -667,3 +667,42 @@ def test_requirement_must_cite_or_name_the_module_that_changes_its_block(repo: R
     assert cites_it.validation["other_code_on_cited_block"] == [] and cites_it.validation["ok"]
     names_it = brief([form], text="Core suggestions in #search_autocomplete; Acme_Suggest only adds a promo box")
     assert names_it.validation["other_code_on_cited_block"] == []
+
+
+def test_ifconfig_off_layout_hook_is_not_forced_onto_core_requirements(repo: RepoAtCommit):
+    _search_repo(repo, swap_enabled=1)
+    form = f"app/design/frontend/V/child/Magento_Search/templates/form.mini.phtml:3-3@{C}"
+    b = ContextBrief(run_id="r", project="p", mode="task", task="check search", kb={"theme": "V/child"},
+                     stage={}, requirements=[Requirement(id="R1", text="Core search works", task_quote="check search",
+                                                         pages=["/"], code=[form], page_should={"contain": ["#search_autocomplete"]})])
+    res = validate_brief(b, repo, None, require_ledger=False)
+    mods = {h["module"] for h in res.validation["other_code_on_cited_block"]}
+    assert "Off_Swap" not in mods and "Acme_Suggest" in mods
+
+
+def test_prescan_deduplicates_repeating_forms_and_resolves_routes(repo: RepoAtCommit):
+    from src.qa_gen.agentic.context_checks import _module_dirs, route_table
+    from src.qa_gen.agentic.context_stage import _attach_resolved_routes
+    from src.qa_gen.agentic.live_probe import _parse_live_html
+
+    cards = "".join(
+        f'<form action="https://shop.test/checkout/cart/add/uenc/abc{i}/product/{100 + i}/" method="post">'
+        f'<input type="hidden" name="product" value="{100 + i}"><button type="submit">Add</button></form>'
+        for i in range(15)
+    )
+    html = cards + '<form id="search_mini_form" action="https://shop.test/catalogsearch/result/" method="get"><input id="search" name="q"></form>'
+    clues = _parse_live_html(html, "https://shop.test/")
+    ids = [f.get("id") for f in clues["forms"]]
+    assert "search_mini_form" in ids and len(clues["forms"]) == 2  # 15 repeating cart forms collapsed to 1
+
+    _w(repo.repo_dir, "vendor/magento/module-catalog-search/registration.php",
+       "<?php\nComponentRegistrar::register(ComponentRegistrar::MODULE, 'Magento_CatalogSearch', __DIR__);\n")
+    _w(repo.repo_dir, "vendor/magento/module-catalog-search/etc/frontend/routes.xml",
+       '<config><router id="standard"><route id="catalogsearch" frontName="catalogsearch"><module name="Magento_CatalogSearch"/></route></router></config>\n')
+    _w(repo.repo_dir, "vendor/magento/module-catalog-search/Controller/Result/Index.php", "<?php\nclass Index {}\n")
+    _module_dirs.cache_clear()
+    route_table.cache_clear()
+    kb = {"live_clues": clues}
+    _attach_resolved_routes(kb, "https://shop.test/", repo)
+    assert any(r["controller"] == "vendor/magento/module-catalog-search/Controller/Result/Index.php"
+               for r in clues.get("resolved_form_routes") or [])

@@ -30,6 +30,24 @@ def test_inactive_paths_cover_dot_old_backup_and_renamed_vendor_copies():
     assert not ps.is_inactive_path("vendor/magento/module-x/.github/workflow.yml")  # vendor dot dirs are tooling
     assert not ps.is_inactive_path("app/code/Dolphin/ProductInquiry/Controller/Save.php")
     assert not ps.is_inactive_path("lib/web/old/x.js")  # only application code / vendor copies
+    assert ps.is_inactive_path("var/view_preprocessed/pub/static/frontend/Mgs/mgsblank/en_GB/MGS_Brand/css/mgs_brand.less")
+    assert ps.is_inactive_path("pub/static/frontend/Magento/luma/en_US/styles.css")
+    assert ps.is_inactive_path("generated/code/Magento/Catalog/Model/ProductFactory.php")
+
+
+def test_generic_demote_reason_pushes_tests_admin_and_inactive_themes_down_unless_asked():
+    hs = importlib.import_module("src.retrieval.hybrid_search")
+    roots = {"app/code/Acme/Off": {"module": "Acme_Off", "enabled": False}}
+    active = {"vendor/child", "vendor/parent", "magento/blank"}
+    assert hs._demote_reason("dev/tests/integration/SearchTest.php", "homepage search", roots, active) == "test_code"
+    assert hs._demote_reason("app/code/Acme/Mod/view/adminhtml/templates/x.phtml", "homepage search", roots, active) == "admin_code"
+    assert hs._demote_reason("app/design/frontend/Other/theme/templates/x.phtml", "homepage search", roots, active) == "inactive_theme:Other/theme"
+    assert hs._demote_reason("app/code/Acme/Off/Model/X.php", "homepage search", roots, active) == "disabled_module:Acme_Off"
+    assert hs._demote_reason("app/design/frontend/Vendor/parent/templates/x.phtml", "homepage search", roots, active) is None
+    assert hs._demote_reason("app/code/Acme/Mod/view/frontend/templates/x.phtml", "homepage search", roots, active) is None
+    # Explicit query intent keeps matching test / admin / disabled code un-demoted.
+    assert hs._demote_reason("dev/tests/integration/SearchTest.php", "integration test for search", roots, active) is None
+    assert hs._demote_reason("app/code/Acme/Mod/view/adminhtml/templates/x.phtml", "admin system config", roots, active) is None
 
 
 class _Cur:

@@ -242,12 +242,19 @@ def design_prompt(brief: ContextBrief, m: UiMap, test_data: Dict[str, Any], fact
         + json.dumps(data, indent=1, ensure_ascii=False),
     ]
     if obligations:
-        parts.append(
+        thorough = bool((brief.kb or {}).get("thorough"))
+        instr = (
             "OBLIGATIONS (the tests code planned for each requirement from the brief, the map and the facts). Every `must` "
             "one needs a case that names it in `covers`, or a `not_covered` entry naming its id with the reason; write the "
             "`should` ones when you can. One case may cover several obligations when one run checks them all. `hints` say what the "
             "case needs (navigation, state, admin settings, store data); `data` holds a boundary input:\n"
-            + json.dumps(obligations_for_prompt(obligations), indent=1, ensure_ascii=False))
+            if thorough
+            else "OBLIGATIONS (MAIN MODE — focus on the feature's main user flows). Every `must` obligation needs a case "
+                 "that names it in `covers` (or a `not_covered` entry). Do NOT write extra cases for minor UI details or "
+                 "unplanned checks; merge basic UI checks (element visible, placeholder, button label) into the relevant "
+                 "main `functional` case assertions. `hints` say what the case needs; `data` holds a boundary input:\n"
+        )
+        parts.append(instr + json.dumps(obligations_for_prompt(obligations), indent=1, ensure_ascii=False))
     if facts:
         parts.append(
             "FACTS (expected results code found in the cited code, each with the citation of the line that holds it). To "

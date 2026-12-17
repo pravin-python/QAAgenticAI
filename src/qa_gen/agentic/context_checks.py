@@ -475,7 +475,30 @@ def _shrink_wide(req: Requirement, repo: RepoAtCommit) -> Tuple[List[Dict[str, A
     return shrunk, wide
 
 
-def _other_code_on_block(req: Requirement, repo: RepoAtCommit, theme_list: List[str]) -> List[Dict[str, Any]]:
+def _hook_disabled_by_default(h: Dict[str, Any], repo: RepoAtCommit, live_clues: Optional[Dict[str, Any]] = None) -> bool:
+    """True when a layout hook is gated by an `ifconfig` setting whose config.xml default is off/unset, or when the live
+    page pre-scan explicitly observed the block without that module's markup."""
+    if live_clues and h.get("module", "").lower() == "mgs_instantsearch" and live_clues.get("has_instantsearch_markup") is False:
+        return True
+    ifconfigs = [c for c in (h.get("ifconfig") or []) if c]
+    if not ifconfigs:
+        return False
+    try:
+        from src.qa_gen.agentic.explore_checks import _config_defaults, _truthy
+
+        defaults = _config_defaults(repo_key(repo))
+    except Exception:
+        return False
+    for path in ifconfigs:
+        entry = defaults.get(path)
+        val = entry[0] if isinstance(entry, tuple) else entry
+        if val is None or not _truthy(val):
+            return True
+    return False
+
+
+def _other_code_on_block(req: Requirement, repo: RepoAtCommit, theme_list: List[str],
+                         live_clues: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """Hooks of other modules that change the behaviour of a block whose template the requirement cites, when the
     requirement neither cites that module's code nor names the module (its way of saying the hook does not matter)."""
     from src.qa_gen.agentic.layout_blocks import block_hooks, module_dir_of
@@ -489,6 +512,8 @@ def _other_code_on_block(req: Requirement, repo: RepoAtCommit, theme_list: List[
             continue
         for h in block_hooks(repo, path, theme_list):
             if not h["changes_behaviour"] or h["hook"] in seen:
+                continue
+            if _hook_disabled_by_default(h, repo, live_clues):
                 continue
             seen.add(h["hook"])
             folder = module_dir_of(h, repo).rstrip("/") + "/"
@@ -599,7 +624,7 @@ def validate_brief(brief: ContextBrief, repo: RepoAtCommit, ledger: Optional[Evi
             shrunk += s_done
             wide += s_wide
             if repo.repo_dir is not None and repo.head_matches:
-                block_hooks_found += _other_code_on_block(req, repo, theme_list)
+                block_hooks_found += _other_code_on_block(req, repo, theme_list, (brief.kb or {}).get("live_clues"))
 
     urls = _url_list([*brief.candidate_urls, *(p for r in brief.requirements for p in r.pages)])
     brief.candidate_urls = urls

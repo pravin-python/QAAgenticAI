@@ -61,9 +61,13 @@ def write_brief(brief: ContextBrief, out_dir: Path) -> Path:
 
 def _brief_from_output(out: ResearcherOutput, *, run_id: str, project_id: str, task: str, url: Optional[str],
                        kb: Dict[str, Any], stage: Dict[str, Any]) -> ContextBrief:
+    kb_meta = {"snapshot": kb["snapshot"], "commit": kb["commit"], "theme": kb.get("theme"),
+               "thorough": bool(kb.get("thorough", False))}
+    if kb.get("live_clues"):
+        kb_meta["live_clues"] = kb["live_clues"]
     return ContextBrief(
         run_id=run_id, project=project_id, mode="task", task=task, url=url,
-        kb={"snapshot": kb["snapshot"], "commit": kb["commit"], "theme": kb.get("theme")}, stage=stage,
+        kb=kb_meta, stage=stage,
         requirements=[r.model_copy(deep=True, update={"live": None}) for r in out.requirements],  # `live` is set by code only
         candidate_urls=list(out.candidate_urls),
         not_ui_testable=[n.model_copy(deep=True) for n in out.not_ui_testable],
@@ -73,11 +77,43 @@ def _brief_from_output(out: ResearcherOutput, *, run_id: str, project_id: str, t
 # ----------------------------------------------------------------------------------------------------------------------
 # task mode
 # ----------------------------------------------------------------------------------------------------------------------
+def _attach_resolved_routes(kb: Dict[str, Any], url: Optional[str], repo: RepoAtCommit) -> None:
+    """Resolve live `<form action>` paths via this project's own routes.xml (including core vendor/ modules)."""
+    clues = kb.get("live_clues")
+    if not clues or repo.repo_dir is None:
+        return
+    from urllib.parse import urlsplit
+    from src.qa_gen.agentic.context_checks import classify_url
+
+    resolved_routes: List[Dict[str, str]] = []
+    seen_paths: set = set()
+    for f in clues.get("forms") or []:
+        act = str(f.get("action") or "").strip()
+        if not act:
+            continue
+        p = urlsplit(act).path or "/"
+        p = "/" + "/".join([s for s in p.split("/") if s][:3]) + ("/" if p.endswith("/") else "")
+        if p in seen_paths or p == "/":
+            continue
+        seen_paths.add(p)
+        info_u = classify_url(p, url, repo)
+        if info_u.get("controller_file"):
+            resolved_routes.append({
+                "path": p,
+                "controller": info_u["controller_file"],
+                **({"routes_xml": info_u["routes_xml"]} if info_u.get("routes_xml") else {}),
+            })
+    if resolved_routes:
+        clues["resolved_form_routes"] = resolved_routes
+
+
 def run_task_context(project_id: str, task: str, url: Optional[str] = None, run_id: Optional[str] = None,
                      out_base: Optional[Path] = None, provider_name: Optional[str] = None,
-                     model_name: Optional[str] = None, theme: Optional[str] = None) -> Dict[str, Any]:
+                     model_name: Optional[str] = None, theme: Optional[str] = None,
+                     *, probe: bool = True, allow_hosts: Any = (), thorough: bool = False) -> Dict[str, Any]:
     from src.providers.model_fallback import stage_model, stage_provider
     from src.providers.registry import get_provider_registry
+    from src.qa_gen.agentic.live_probe import prescan_live_page
     from src.qa_gen.agentic.researcher import (AGENT_NAME, call_timeout, research_task, researcher_budget,
                                                revision_allowance, run_seconds)
     from src.retrieval.evidence import clear_ledger, start_ledger
@@ -85,14 +121,21 @@ def run_task_context(project_id: str, task: str, url: Optional[str] = None, run_
     provider_name, model_name = stage_provider("context", provider_name), stage_model("context", model_name)
 
     kb = kb_state(project_id, theme)
+    kb["thorough"] = bool(thorough)
+    if probe and url:
+        clues = prescan_live_page(url, project_id, tuple(allow_hosts or ()))
+        if clues:
+            kb["live_clues"] = clues
     run_id = run_id or new_run_id(task[:40])
     repo = RepoAtCommit(kb["repo_dir"], kb["commit"])
+    _attach_resolved_routes(kb, url, repo)
     try:
         prov, model = get_provider_registry().resolve_llm_model(provider_name=provider_name, model_name=model_name, fast=False)
     except Exception:
         prov, model = provider_name or "default", model_name or "default"
     stage = {"n": 1, "name": "Context", "goal": STAGE_GOAL,
              "done_by": f"AI researcher `{AGENT_NAME}` ({prov}: {model}), KB tools only; then code checks",
+             "mode_scope": "thorough" if thorough else "main",
              "tool_budget": researcher_budget(), "revision_extra_calls": revision_allowance(),
              "time_limit_seconds": run_seconds(), "request_timeout_seconds": call_timeout()}
     ledger = start_ledger()
@@ -154,6 +197,7 @@ def run_change_context(project_id: str, from_sha: Optional[str] = None, to_sha: 
     t0 = time.perf_counter()
     kb = kb_state(project_id, theme)
     repo = RepoAtCommit(kb["repo_dir"], kb["commit"])
+    _attach_resolved_routes(kb, url, repo)
     if patch_text is None:
         if not (from_sha and to_sha) or kb["repo_dir"] is None:
             raise ValueError("change mode needs --from and --to commits (and the project's git mirror) or a patch file")

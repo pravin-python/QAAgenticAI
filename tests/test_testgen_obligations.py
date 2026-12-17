@@ -483,3 +483,21 @@ def test_an_unclear_requirement_whose_quoted_text_the_live_probe_found_is_planne
     assert "needs_clarification" not in kinds and "positive_flow" in kinds
     plain = [o.kind for o in plan(brief, UiMap(run_id="r", project="p", kb={}, stage={}, targets=[]), [])]
     assert plain == ["needs_clarification"]
+
+
+def test_main_mode_plans_only_core_flows_and_skips_noise_obligations():
+    core_reqs = [
+        {"id": "R1", "text": "Search finds matching products.", "code": [f"Block.php:5-12@{C}"]},
+        REQS[1],
+        REQS[2],
+    ]
+    brief = {"mode": "task", "kb": {"thorough": False}, "requirements": core_reqs}
+    obls = ob.plan(brief, MAP, FACTS, {"data": {}})
+    kinds = {o.kind for o in obls}
+    assert "positive_flow" in kinds and "message_on_no_match" in kinds
+    assert not (kinds & {"accessible_name", "label_present", "keyboard_submit", "toggle_reveals",
+                         "state_hidden_without", "state_shown_with", "limit_below", "limit_above"})
+    # When a requirement explicitly mentions a length limit, main mode keeps its boundary pair.
+    lim_req = [{"id": "R1", "text": "Minimum length is 3 chars.", "code": [f"Block.php:5-12@{C}"]}]
+    lim_obls = ob.plan({"mode": "task", "kb": {"thorough": False}, "requirements": lim_req}, MAP, FACTS, {"data": {}})
+    assert any(o.kind == "limit_below" for o in lim_obls)

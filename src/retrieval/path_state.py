@@ -21,15 +21,20 @@ _TOOLING_DOT_DIRS = {".github", ".githooks", ".circleci", ".vscode", ".idea", ".
 _INACTIVE_SEGMENT = re.compile(r"^(old|backups?|_old|old[_-].*|.*[_-]backup.*|.*backup[_-]?\d.*|.*[_-]bak|.*---.*|\.{1,}.+)$", re.IGNORECASE)
 # only application code can be a "disabled leftover": framework test fixtures and libraries legitimately have folders named Backup / Copy
 _APP_ROOTS = ("app/code/", "app/design/")
+# Magento runtime-generated / preprocessed static copies: never the authored source the site loads from app/
+_GENERATED_ROOTS = ("var/view_preprocessed/", "pub/static/", "generated/")
 
 _CACHE: Dict[Tuple[str, int], Dict[str, Dict[str, Any]]] = {}
 
 
 def is_inactive_path(path: Optional[str]) -> bool:
-    """True when the file sits in a folder Magento never loads: dot-prefixed, `old`, `backup`, `view---` (application code only)."""
+    """True when the file sits in a folder Magento never loads as source: generated/preprocessed copies (`var/view_preprocessed/`,
+    `pub/static/`, `generated/`), or dot-prefixed, `old`, `backup`, `view---` folders in application code."""
     p = (path or "").replace("\\", "/")
     while p.startswith("./"):
         p = p[2:]
+    if p.startswith(_GENERATED_ROOTS):
+        return True
     segments = p.split("/")[:-1]  # folders only: `.htaccess` as a file name is fine
     if p.startswith("vendor/"):  # vendor: only renamed copies (`vendor/tric---/`); dot folders there are package tooling
         return any("---" in seg for seg in segments)

@@ -461,6 +461,7 @@ class CaseRecorder:
         self.progress = progress
         self.calls: List[CallRecord] = []
         self.step_claims: Dict[int, Dict[str, Any]] = {}
+        self.step_screenshots: Dict[int, str] = {}
         self.check_claims: Dict[str, Dict[str, Any]] = {}
         self.observations: List[Dict[str, Any]] = []
         self.refused: List[Dict[str, Any]] = []
@@ -553,6 +554,40 @@ class CaseRecorder:
             return {"ok": False, "error": f"status must be one of {', '.join(me.STEP_STATUSES)}"}
         self.step_claims[i] = {"status": s, "call": self._call_no(call), "note": self.redact(str(note or ""))[:500]}
         return {"ok": True, "recorded": f"step {i} {s}", "steps_left": [k for k in range(1, self.n_steps + 1) if k not in self.step_claims]}
+
+    async def capture_step_screenshot(self, step: int) -> Optional[str]:
+        """Capture a best-effort screenshot right after `step` is recorded, saved as `step_XX.png` in `case_dir`."""
+        raw = self.raw.get("browser_take_screenshot")
+        if raw is None:
+            return None
+        dest = self.case_dir / f"step_{step:02d}.png"
+        self.in_harness = True
+        try:
+            try:
+                out = await raw(args={"type": "png"}, tool_context=None)
+            except Exception:  # noqa: BLE001
+                out = None
+            if out is not None and not me.result_is_error(out):
+                m = re.search(r"\]\((?P<p>[^)]+\.(?:png|jpe?g))\)", me.result_text(out) or "")
+                if m:
+                    p = (self.workspace / m.group("p")).resolve()
+                    if str(p).startswith(str(self.workspace.resolve())) and p.is_file():
+                        shutil.copyfile(p, dest)
+                        self.step_screenshots[step] = dest.name
+                        return dest.name
+            run_code = self.raw.get("browser_run_code")
+            if run_code is not None:
+                code = f"async (page) => {{ await page.screenshot({{ path: {json.dumps(str(dest))}, timeout: 5000 }}); }}"
+                try:
+                    res = await run_code(args={"code": code}, tool_context=None)
+                    if not me.result_is_error(res) and dest.is_file():
+                        self.step_screenshots[step] = dest.name
+                        return dest.name
+                except Exception:  # noqa: BLE001
+                    pass
+            return None
+        finally:
+            self.in_harness = False
 
     def record_check(self, assertion: str, status: str, call: int = 0, quote: str = "", observed: str = "", ref: str = "") -> Dict[str, Any]:
         """Report the result of ONE check (assertion) of the case, as soon as you looked at the page for it. `assertion`: its id
@@ -1004,8 +1039,11 @@ class CaseRecorder:
         """The four local tools as plain functions bound to this recorder (ADK builds their schemas from the signatures)."""
         rec = self
 
-        def record_step(step: int, status: str, call: int = 0, note: str = "") -> dict:
-            return rec.record_step(step, status, call, note)
+        async def record_step(step: int, status: str, call: int = 0, note: str = "") -> dict:
+            out = rec.record_step(step, status, call, note)
+            if out.get("ok"):
+                await rec.capture_step_screenshot(int(step))
+            return out
 
         async def record_check(assertion: str, status: str, call: int = 0, quote: str = "", observed: str = "", ref: str = "") -> dict:
             out = rec.record_check(assertion, status, call, quote, observed, ref)
@@ -2055,15 +2093,24 @@ def _run_one(case: Any, run_dir: Path, *, base: str, hosts: List[str], allow_wri
 
 
 def _write_case_files(case_dir: Path, case: Any, recorder: CaseRecorder, judged: Dict[str, Any], info: Dict[str, Any],
-                      guard_blocks: Sequence[Dict[str, Any]], redact: Callable[[str], str]) -> Dict[str, str]:
-    """`steps.json` ... `executor.json` and the screenshot under `artifacts/<case>/`; returns the evidence paths (relative to the run)."""
+                      guard_blocks: Sequence[Dict[str, Any]], redact: Callable[[str], str]) -> Dict[str, Any]:
+    """`steps.json` ... `executor.json` and the screenshots under `artifacts/<case>/`; returns the evidence paths (relative to the run)."""
     rel = f"artifacts/{case_dir.name}"
     last = next((c for c in reversed(recorder.calls) if c.url and not c.url.startswith('chrome-error:')), None)
     page = {"final_url": last.url if last else None, "title": last.title if last else None, "engine": "mcp",
             "blocked_requests": len(guard_blocks), "stop_reason": info.get("stop_reason")}
-    files = {"steps": judged["steps"], "asserts": judged["asserts"], "console": console_rows(recorder.calls),
+    step_shots = {str(k): f"{rel}/{fname}" for k, fname in sorted(recorder.step_screenshots.items())}
+    steps_data = []
+    for idx, s in enumerate(judged["steps"], 1):
+        row = dict(s) if isinstance(s, dict) else s
+        if isinstance(row, dict):
+            step_key = str(row.get("i") or idx)
+            if step_key in step_shots:
+                row["screenshot"] = step_shots[step_key]
+        steps_data.append(row)
+    files = {"steps": steps_data, "asserts": judged["asserts"], "console": console_rows(recorder.calls),
              "network": network_rows(recorder.calls, guard_blocks), "page": page}
-    paths: Dict[str, str] = {}
+    paths: Dict[str, Any] = {}
     for key, data in files.items():
         _write_json(case_dir / f"{key}.json", data)
         paths[key] = f"{rel}/{key}.json"
@@ -2072,12 +2119,21 @@ def _write_case_files(case_dir: Path, case: Any, recorder: CaseRecorder, judged:
         "observations": recorder.observations, "summary": recorder.summary, "finished": recorder.finished,
         "refused": recorder.refused, "stop_reason": info.get("stop_reason"), "agent": info.get("agent"), "model": info.get("model"),
         "model_fallback": info.get("model_fallback"),
+        "step_screenshots": step_shots,
         "calls": [{"n": c.n, "tool": c.tool, "args": c.args, "ok": c.ok, "url": c.url, "file": c.file, "error": c.error} for c in recorder.calls],
     }
     _write_json(case_dir / "executor.json", executor)
     paths["executor"] = f"{rel}/executor.json"
+    if step_shots:
+        paths["step_screenshots"] = step_shots
     shot = screenshot_of(recorder)
     if shot is not None:
         shutil.copyfile(shot, case_dir / "screenshot.png")
         paths["screenshot"] = f"{rel}/screenshot.png"
+    elif recorder.step_screenshots:
+        last_fname = recorder.step_screenshots[max(recorder.step_screenshots)]
+        last_path = case_dir / last_fname
+        if last_path.is_file():
+            shutil.copyfile(last_path, case_dir / "screenshot.png")
+            paths["screenshot"] = f"{rel}/screenshot.png"
     return paths
