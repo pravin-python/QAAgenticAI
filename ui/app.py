@@ -852,7 +852,77 @@ def task_review_section(project: str, d: Path, cs: Dict[str, Any], verdicts: Dic
     cases = cs.get("cases") or []
     if not cases:
         return
+    # Older manually added cases could reuse C1 because their numeric ID parser was over-escaped.
+    # Repair collisions before building the review table, whose decisions are keyed by case ID.
+    seen_ids = set()
+    next_case_num = max((int(m.group(1)) for c in cases
+                         if (m := re.fullmatch(r"C(\d+)", str(c.get("id") or "")))), default=0) + 1
+    repaired_ids = False
+    for case in cases:
+        if case.get("id") in seen_ids:
+            while f"C{next_case_num}" in seen_ids:
+                next_case_num += 1
+            case["id"] = f"C{next_case_num}"
+            next_case_num += 1
+            repaired_ids = True
+        seen_ids.add(case.get("id"))
+    if repaired_ids:
+        from src.qa_gen.agentic.design_stage import load_cases, render_md
+
+        repaired = load_cases(d)
+        # Keep the UI's repaired IDs in sync with the validated model and its markdown export.
+        for model_case, case in zip(repaired.cases, cases):
+            model_case.id = case["id"]
+        (d / "cases.json").write_text(json.dumps(repaired.model_dump(mode="json"), indent=1, ensure_ascii=False), encoding="utf-8")
+        (d / "cases.md").write_text(render_md(repaired), encoding="utf-8")
+        cs["cases"] = cases
     busy = _job_running(project)
+    with st.expander("Add new testcase"):
+        with st.form(f"add_task_case_{d.name}"):
+            title = st.text_input("Title", key=f"new_case_title_{d.name}")
+            case_type = st.selectbox("Type", ["functional", "negative", "boundary", "regression", "ui"],
+                                     key=f"new_case_type_{d.name}")
+            priority = st.selectbox("Priority", ["high", "medium", "low"], index=1,
+                                    key=f"new_case_priority_{d.name}")
+            steps_text = st.text_area("Steps (one action per line; e.g. click: Mini Cart)",
+                                      key=f"new_case_steps_{d.name}")
+            expected_text = st.text_area("Expected behavior (one check per line)",
+                                         key=f"new_case_expected_{d.name}")
+            add_case = st.form_submit_button("Add testcase", type="primary", width="stretch")
+        if add_case:
+            if not title.strip() or not steps_text.strip() or not expected_text.strip():
+                st.error("Enter a title, at least one step, and expected behavior.")
+            else:
+                try:
+                    from src.qa_gen.agentic.design_stage import load_cases, render_md
+                    from src.qa_gen.agentic.models import Assertion, Step
+
+                    case_set = load_cases(d)
+                    next_num = max((int(m.group(1)) for c in case_set.cases
+                                    if (m := re.fullmatch(r"C(\d+)", c.id))), default=0) + 1
+                    steps = []
+                    for line in steps_text.splitlines():
+                        action, sep, target = line.partition(":")
+                        steps.append(Step(action=(action.strip().lower() if sep else "click"),
+                                          target=(target.strip() if sep else line.strip())))
+                    assertions = [Assertion(id=f"A{i}", kind="text_contains", expected=line.strip(),
+                                            source="task", ref=f"Manually added in run {d.name}", says=line.strip())
+                                  for i, line in enumerate(expected_text.splitlines(), 1) if line.strip()]
+                    from src.qa_gen.agentic.models import TestCase
+                    new_case = TestCase(id=f"C{next_num}", title=title.strip(), type=case_type, priority=priority,
+                                        steps=steps, assertions=assertions,
+                                        review={"status": "pending_review", "auto_status": "pending_review",
+                                                "gate_problems": [], "gate_warnings": [],
+                                                "user_decision": {"decision": "added_manually", "note": "Requires code checks before approval."}})
+                    case_set.cases.append(new_case)
+                    case_set.coverage = {r: list(ids) for r, ids in (case_set.coverage or {}).items()}
+                    data = case_set.model_dump(mode="json")
+                    (d / "cases.json").write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+                    (d / "cases.md").write_text(render_md(case_set), encoding="utf-8")
+                    st.success(f"Added {new_case.id}. It is pending review.")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Could not add testcase: {exc}")
     rows = [{"Approve": (c.get("review") or {}).get("status") == "approved", "ID": c["id"], "Title": c["title"],
              "Checks": CHECK_LABELS.get((c.get("review") or {}).get("auto_status", (c.get("review") or {}).get("status")),
                                         (c.get("review") or {}).get("status")),
@@ -863,9 +933,13 @@ def task_review_section(project: str, d: Path, cs: Dict[str, Any], verdicts: Dic
     editor_key = f"taskrev_{d.name}_{d.stat().st_mtime_ns}"
     ta, tb = st.columns(2)
     if ta.button("Approve all", key=f"task_approve_all_{d.name}", width="stretch"):
-        _set_all_approve(editor_key, len(rows), True)
+        out = apply_decisions(d, {c["id"]: "approve" for c in cases}, note="ui")
+        for cid, why in out["refused"].items():
+            st.warning(f"{cid} not approved: {why}")
+        st.rerun()
     if tb.button("Clear all", key=f"task_clear_all_{d.name}", width="stretch"):
-        _set_all_approve(editor_key, len(rows), False)
+        apply_decisions(d, {c["id"]: "reject" for c in cases}, note="ui")
+        st.rerun()
     edited = st.data_editor(pd.DataFrame(rows), hide_index=True, width="stretch", key=editor_key,
                             disabled=["ID", "Title", "Checks", "Your decision", "Result"],
                             column_config={"Approve": st.column_config.CheckboxColumn(width="small")})
@@ -1305,15 +1379,6 @@ def view_catalogue(ctx: Dict[str, Any]) -> None:
         live_job_panel(Path(job["stem"]).name, "catalogue", show_stages=False)
 
 
-def _set_all_approve(editor_key: str, n_rows: int, value: bool) -> None:
-    """Pre-seed a data_editor's "Approve" checkbox column before it is created, so one click ticks or clears every
-    row -- st.data_editor only toggles one cell per click otherwise. Must run before the widget with this key is
-    instantiated in the same script run; st.rerun() after a button click guarantees that."""
-    st.session_state[editor_key] = {"edited_rows": {i: {"Approve": value} for i in range(n_rows)},
-                                     "added_rows": [], "deleted_rows": []}
-    st.rerun()
-
-
 def review_run(project: str, d: Path, busy: bool) -> None:
     from src.qa_gen.agentic.user_review import apply_decisions, requirement_stages, case_stage, STAGE_LABELS
 
@@ -1395,9 +1460,13 @@ def review_run(project: str, d: Path, busy: bool) -> None:
     editor_key = f"rev_{d.name}_{d.stat().st_mtime_ns}"
     ta, tb = st.columns(2)
     if ta.button("Approve all", key=f"approve_all_{d.name}", width="stretch"):
-        _set_all_approve(editor_key, len(rows), True)
+        out = apply_decisions(d, {c["id"]: "approve" for c in cases}, note="ui")
+        for cid, why in out["refused"].items():
+            st.warning(f"{cid} not approved: {why}")
+        st.rerun()
     if tb.button("Clear all", key=f"clear_all_{d.name}", width="stretch"):
-        _set_all_approve(editor_key, len(rows), False)
+        apply_decisions(d, {c["id"]: "reject" for c in cases}, note="ui")
+        st.rerun()
     edited = st.data_editor(pd.DataFrame(rows), hide_index=True, width="stretch", key=editor_key,
                             disabled=["ID", "Title", "Found by", "Checks", "Your decision", "Result"],
                             column_config={"Approve": st.column_config.CheckboxColumn(width="small")})
