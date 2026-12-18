@@ -74,3 +74,6 @@ node_modules/
 
 # Generated test run output (stages 1-5)
 testgen_output/
+
+# Per-project login/signup credentials edited in the UI sidebar (test values, kept local)
+credentials/

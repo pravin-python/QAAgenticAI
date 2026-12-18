@@ -973,5 +973,5 @@ def test_fallback_model_varies_a_real_generate_config():
     assert req.config.temperature == 0.0 and req.config.seed is not None
     first_seed = req.config.seed
     msg = llm._qa_vary(req, 1)
-    assert req.config.temperature == 0.3 and req.config.seed != first_seed and "temperature" in msg
+    assert req.config.temperature == 0.2 and req.config.seed != first_seed and "temperature" in msg
     assert llm._qa_vary(SimpleNamespace(config=None), 1) is None

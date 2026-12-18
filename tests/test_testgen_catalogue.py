@@ -330,6 +330,30 @@ def test_statuses_rows_show_the_ai_status_and_why_a_case_cannot_be_approved(tmp_
     assert not rows["C3"]["approvable"] and "code checks" in rows["C3"]["not_approvable_reason"]
     assert rows["C3"]["gate_problems"] == "A1: bad"
     assert ur.parse_ids("C1, C2 C3,,") == ["C1", "C2", "C3"]
+    assert rows["C1"]["stage"] is None and rows["C1"]["found_by"] is None  # no requirements.json: not a catalogue run
+
+
+def test_statuses_tell_a_live_explorer_case_apart_from_a_context_one(tmp_path):
+    """requirements.json carries, per requirement, whether the live explorer saw it (`live`) or it came from the task /
+    catalogue text (context, no `live`). statuses() reads it and tags each case by what its own requirements cite."""
+    from src.qa_gen.agentic.design_stage import load_cases
+
+    d = _run(tmp_path, [_case("C1", "approved", requirement_ids=["[OBS-1]"]),
+                        _case("C2", "approved", requirement_ids=["[MAG-CART-003]"]),
+                        _case("C3", "approved", requirement_ids=["[OBS-1]", "[MAG-CART-003]"]),
+                        _case("C4", "approved", requirement_ids=["[UNKNOWN-1]"])])
+    (d / "requirements.json").write_text(json.dumps({"requirements": [
+        {"id": "[OBS-1]", "live": {"by": "browse", "behaviour": "OBS-1"}},
+        {"id": "[MAG-CART-003]", "live": None},
+    ]}))
+    rows = {r["id"]: r for r in ur.statuses(load_cases(d), run_dir=d)}
+    assert rows["C1"]["stage"] == "live" and rows["C1"]["found_by"] == "live (browse)"
+    assert rows["C2"]["stage"] == "context" and rows["C2"]["found_by"].startswith("context")
+    assert rows["C3"]["stage"] == "mixed" and rows["C3"]["found_by"] == "live + context"
+    assert rows["C4"]["stage"] is None  # cites no requirement id this run's requirements.json knows
+
+    assert ur.requirement_stages(d / "no_such_file_here") == {}
+    assert ur.case_stage(["[OBS-1]"], {}) is None
 
 
 def test_a_name_exists_check_on_an_element_found_by_its_name_is_tautological():

@@ -550,6 +550,6 @@ def run_catalogue(project_id: str, site: str, area_id: str, *, page: str = "", c
     res = (pipeline or run_task_pipeline)(project_id, url, task, expected, run_id=run_id, out_base=base,
                                           test_data=test_data, provider_name=provider_name, model_name=model_name,
                                           report=report, execute=False, allow_hosts=tuple(allow_hosts),
-                                          probe=probe, after_context=after_context)
+                                          probe=probe, fold_explore_stage=True, after_context=after_context)
     res["catalogue"] = _read(d / "catalogue.json")
     return res

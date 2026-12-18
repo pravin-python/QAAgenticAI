@@ -771,6 +771,31 @@ def _templates_on_page(t: UiTarget, brief: ContextBrief, repo: RepoAtCommit, v: 
                                            "placed_by": sorted(handles)[:6]})
 
 
+def _recover_locator_from_citation(t: UiTarget, scans: _Scans) -> Optional[Dict[str, Any]]:
+    """Last resort for a target the model left with no locator and no eid that resolved to an element (seen live: a
+    details-accordion toggle whose template line was cited correctly but never got a locator; the live page renders
+    it as plain clickable text, so it was never even live-probed, and a requirement the task/expected behaviour named
+    silently ended up with no case for it). Scans the target's own cited template lines (the same file the explorer
+    already named) for the nearest element, and returns the best `locators_for` option for it -- which already prefers
+    a stronger selector but falls back to visible text, exactly like a model-supplied locator would. None if no
+    element is found nearby, or it has nothing `locators_for` can build a locator from (unchanged in that case: the
+    target still ends up `locator_basis: "unknown"`, as before)."""
+    best: Optional[Dict[str, Any]] = None
+    best_dist: Optional[int] = None
+    for _, path, a, b, _commit in _cites(t):
+        if not is_template(path):
+            continue
+        for el in scans.get(path) or []:
+            if a - WIDEN_LINES <= el["line"] <= b + WIDEN_LINES:
+                dist = min(abs(el["line"] - a), abs(el["line"] - b))
+                if best_dist is None or dist < best_dist:
+                    best, best_dist = el, dist
+    if best is None:
+        return None
+    options = locators_for(best)
+    return options[0] if options else None
+
+
 def check_target(t: UiTarget, repo: RepoAtCommit, ledger: Optional[EvidenceLedger], scans: _Scans,
                  theme_list: List[str], configured: Optional[str], v: Dict[str, List[Any]],
                  page_handle_: Optional[str] = None) -> bool:
@@ -787,6 +812,14 @@ def check_target(t: UiTarget, repo: RepoAtCommit, ledger: Optional[EvidenceLedge
     if not t.code:
         v["targets_rejected"].append({"target": t.id, "reason": "no valid KB citation"})
         return False
+    if not t.locator and t.kind not in {"page", "widget"}:
+        recovered = _recover_locator_from_citation(t, scans)
+        if recovered:
+            t.locator = recovered["playwright"]
+            v["locators_recovered"].append({"target": t.id, "locator": t.locator, "basis": recovered["basis"]})
+            # falls through to the normal checks below, exactly as if the model had written this locator itself --
+            # including the "must reach an element of the cited lines" re-check, which it trivially passes since the
+            # locator came from an element found in those very lines
     if t.kind == "page" and not t.locator:
         t.locator_basis = "unknown"
         return True
@@ -1135,7 +1168,7 @@ def validate_ui_map(m: UiMap, brief: ContextBrief, repo: RepoAtCommit, ledger: O
     autofixed = autofix_map(m, brief, pack, repo, themes_checked)
     v: Dict[str, List[Any]] = {k: [] for k in (
         "citations_dropped", "targets_rejected", "citations_moved_to_live_theme", "not_in_live_theme", "no_locator",
-        "locators_unparsed", "no_template_cited", "citations_moved_to_element", "locators_not_in_code", "locators_promoted",
+        "locators_recovered", "locators_unparsed", "no_template_cited", "citations_moved_to_element", "locators_not_in_code", "locators_promoted",
         "locators_scoped", "locators_shared_with_other_templates", "locators_ambiguous_in_file", "pages_behind_a_setting",
         "widget_templates_not_used", "templates_not_on_page", "config_dependent", "unknown_requirement_ids",
         "requirements_not_mapped", "pages_not_in_brief", "pages_unverified", "targets_merged", "targets_share_locator",

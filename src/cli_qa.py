@@ -715,7 +715,9 @@ def cmd_testgen_catalogue(
     allow_host: Optional[list[str]] = typer.Option(None, "--allow-host", help="A host other than localhost the run may visit (repeatable)"),
     allow_writes: bool = typer.Option(False, "--allow-writes", help="Also pick rows that write data (cart, compare ...): test environments only. The exploration stays read-only."),
     auth: bool = typer.Option(False, "--with-login", help="Also pick rows that need a logged-in customer (run them with testgen-execute --auth)"),
-    explore_seconds: int = typer.Option(300, "--explore-seconds", help="Time limit of the live exploration (always done, read-only)"),
+    explore_seconds: Optional[int] = typer.Option(None, "--explore-seconds", help="Time limit of the live exploration (always done, "
+                                                  "read-only); default page_explore.DEFAULT_SECONDS (600s - seen live: 300s left the "
+                                                  "agent short of some pages, e.g. a search page whose results reload on every query)"),
     fresh: bool = typer.Option(False, "--fresh", help="Ignore the page's saved cases: no retest, generate for everything picked"),
     test_data: Optional[Path] = typer.Option(None, "--test-data", help="YAML with `data:` / `secrets:` (only the names are used)"),
     list_only: bool = typer.Option(False, "--list", help="Only show the areas, or the rows of --area (picked / usable / not possible), and exit"),
@@ -816,16 +818,24 @@ def cmd_testgen_review(
     reject: str = typer.Option("", "--reject", help="Comma-separated case ids to reject"),
     reset: str = typer.Option("", "--reset", help="Comma-separated case ids: back to the automatic status"),
     note: str = typer.Option("", "--note", help="Why (kept with the decision)"),
+    stage: str = typer.Option("", "--stage", help="Catalogue mode only: list (and 'all' matches) only this stage - "
+                              "live (seen by the live explorer), context (the QA catalogue / KB) or mixed (both)"),
 ) -> None:
     """Your decision on the generated cases: approve or reject each one. Only approved cases are executed (testgen-execute).
-    Without options it lists the cases with their status."""
+    Without options it lists the cases with their status. In catalogue mode each row also says whether it was found by the
+    live explorer (browsing the page) or from context (the QA catalogue checked against the code); --stage filters by that."""
     from src.qa_gen.agentic.design_stage import load_cases
     from src.qa_gen.agentic.user_review import apply_decisions, parse_ids, statuses
 
     d = _run_dir_arg(run)
+    want_stage = stage.strip().lower() or None
+    if want_stage and want_stage not in ("live", "context", "mixed"):
+        raise typer.BadParameter("--stage must be live, context or mixed")
+    rows0 = statuses(load_cases(d), run_dir=d)
+    in_stage = {r["id"] for r in rows0 if not want_stage or r["stage"] == want_stage}
     decisions: dict = {}
     if approve.strip().lower() == "all":
-        decisions.update({r["id"]: "approve" for r in statuses(load_cases(d)) if r["approvable"]})
+        decisions.update({r["id"]: "approve" for r in rows0 if r["approvable"] and r["id"] in in_stage})
     else:
         decisions.update({i: "approve" for i in parse_ids(approve)})
     decisions.update({i: "reject" for i in parse_ids(reject)})
@@ -841,11 +851,14 @@ def cmd_testgen_review(
             console.print(f"Saved for this page: {out['suite']['approved']} approved case(s) (run again on every retest), "
                           f"{out['suite']['rejected']} rejected (never run).")
     else:
-        rows = statuses(load_cases(d))
+        rows = rows0
+    if want_stage:
+        rows = [r for r in rows if r["stage"] == want_stage]
     for r in rows:
         mark = {"approved": "[green]approved[/green]", "rejected_by_user": "[red]rejected by you[/red]"}.get(r["status"], r["status"])
         who = " (you)" if r["user_decision"] else ""
-        console.print(f"  {r['id']:<5} {mark}{who:<7} [dim]auto: {r['auto_status']}[/dim]  {r['title']}")
+        found = f" [dim]({r['found_by']})[/dim]" if r.get("found_by") else ""
+        console.print(f"  {r['id']:<5} {mark}{who:<7} [dim]auto: {r['auto_status']}[/dim]  {r['title']}{found}")
     n = sum(1 for r in rows if r["status"] == "approved")
     console.print(f"{n} approved case(s) will run with: qa_kb.py testgen-execute --run {d}")
 

@@ -175,6 +175,20 @@ def test_module_citation_moves_to_the_live_theme_copy_and_locator_is_promoted(re
     assert t.locator_basis == "kb_selector" and m.validation["ok"]
 
 
+def test_a_target_left_with_no_locator_recovers_one_from_its_cited_element(repo):
+    """Seen live: a details-accordion target was cited correctly but given no locator and no eid resolved one, so it
+    ended up `locator_basis: "unknown"` and was never live-probed -- a requirement the task/expected behaviour named
+    silently ended up with no case for it, even though the element (plain clickable text) is really on the page. The
+    code must try the cited line itself (same machinery a model-given locator is checked against) before giving up."""
+    m = _check(repo, [{"id": "T1", "requirement_ids": ["R2"], "page": "/brands", "kind": "button", "code": [f"{LIVE}:11-11@{C}"]}])
+    t = m.targets[0]
+    # recovered as a role+name locator, then scoped to its form like a model-given locator would be (step 6)
+    assert t.locator == "page.locator('#brand_form').getByRole('button', { name: 'Reset' })" and t.locator_basis == "semantic"
+    rec = m.validation["locators_recovered"]
+    assert rec and rec[0]["target"] == "T1" and rec[0]["basis"] == "semantic"
+    assert rec[0]["locator"] == "page.getByRole('button', { name: 'Reset' })"  # before scoping
+
+
 def test_buttons_in_a_form_are_scoped_and_conditions_and_settings_are_recorded(repo):
     brief = _brief([Requirement(id="R1", text="list", task_quote="list", pages=["/brands"], code=[f"{LIST}:10@{C}"]),
                     Requirement(id="R2", text="Reset", task_quote="Reset", pages=["/brands"], code=[f"{LIVE}:11@{C}"])])

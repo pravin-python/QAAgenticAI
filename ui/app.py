@@ -41,6 +41,10 @@ _LOG_HEADER_RE = re.compile(r"^=== (?P<key>\S+) started .*? ===\s*$", re.M)
 
 
 def _log_header(key: str, label: str) -> bytes:
+    # `label` is free text (a task, which may hold newlines the user typed in the textarea): collapsed to one line, so
+    # it can never split this header across lines and make `_LOG_HEADER_RE` miss it (seen live: a multi-line task hid
+    # a running job's whole log behind "no output yet", though the job itself was working fine).
+    label = re.sub(r"\s+", " ", label).strip()
     return f"\n=== {key} started {datetime.now().isoformat(timespec='seconds')} :: {label} ===\n".encode("utf-8")
 
 
@@ -149,6 +153,121 @@ def project_sites() -> Dict[str, List[str]]:
     return {pid: list((cfg or {}).get("sites") or []) for pid, cfg in (data.get("projects") or {}).items()}
 
 
+# ----------------------------------------------------------------------------------------------------------------------
+# login / signup credentials (sidebar): per-project key/value pairs, edited in the UI, fed to every run as --test-data
+# ----------------------------------------------------------------------------------------------------------------------
+CREDS_DIR = ROOT / "credentials"  # one <project>.yaml (what the user edits) + <project>.testdata.yaml (generated, exec_data schema)
+_PASSWORD_KEY = re.compile(r"pass|pwd|token|otp|secret", re.I)
+DEFAULT_CREDENTIALS: Dict[str, Dict[str, str]] = {
+    "sign_in": {"login_url": "/customer/account/login", "username": "testuser@example.com", "password": "Test@1234"},
+    "sign_up": {"first_name": "Test", "last_name": "User", "email": "newuser@example.com",
+                "password": "Test@1234", "confirm_password": "Test@1234", "phone": "9999999999"},
+}
+LOGIN_URL_KEY = "login_url"  # a sign-in key read as a literal path/URL (an auth profile field), never put under data/secrets
+
+
+def credentials_path(project: str) -> Path:
+    return CREDS_DIR / f"{project}.yaml"
+
+
+def load_credentials(project: str) -> Dict[str, Dict[str, str]]:
+    """The sign-in / sign-up key-value pairs of this project: what was saved, else the default sample values."""
+    import yaml
+
+    path = credentials_path(project)
+    if path.is_file():
+        try:
+            doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except Exception:
+            doc = {}
+        if isinstance(doc, dict) and (doc.get("sign_in") or doc.get("sign_up")):
+            return {"sign_in": {str(k): str(v) for k, v in (doc.get("sign_in") or {}).items()},
+                    "sign_up": {str(k): str(v) for k, v in (doc.get("sign_up") or {}).items()}}
+    return {g: dict(v) for g, v in DEFAULT_CREDENTIALS.items()}
+
+
+def save_credentials(project: str, creds: Dict[str, Dict[str, str]]) -> None:
+    import yaml
+
+    CREDS_DIR.mkdir(parents=True, exist_ok=True)
+    credentials_path(project).write_text(
+        yaml.safe_dump({"sign_in": creds.get("sign_in") or {}, "sign_up": creds.get("sign_up") or {}},
+                       sort_keys=False, allow_unicode=True), encoding="utf-8")
+
+
+def has_login_profile(project: str) -> bool:
+    """Whether the saved sign-in credentials are enough to actually log in (`login_url` + a username-like key + a
+    password-like key, all non-empty) -- what the "Sign in with saved credentials" checkbox needs to be usable."""
+    sign_in = load_credentials(project).get("sign_in") or {}
+    login_url = (sign_in.get(LOGIN_URL_KEY) or "").strip()
+    user_key = next((k for k in sign_in if k.strip().lower() != LOGIN_URL_KEY and not _PASSWORD_KEY.search(k) and (sign_in.get(k) or "").strip()), None)
+    pass_key = next((k for k in sign_in if _PASSWORD_KEY.search(k) and (sign_in.get(k) or "").strip()), None)
+    return bool(login_url and user_key and pass_key)
+
+
+AUTH_PROFILE_NAME = "default"  # the one auth profile generated from the Settings page's "Sign in" credentials
+
+
+def test_data_path(project: str) -> Optional[Path]:
+    """`--test-data` file (exec_data schema: `data:` / `secrets:` / `auth_profiles:`) generated from the saved
+    credentials, or None if the user never saved any for this project. A key whose name looks like a password/token
+    is kept as a secret. When the sign-in group has enough to log in (see `has_login_profile`), an auth profile named
+    `AUTH_PROFILE_NAME` is added too, for the "Sign in with saved credentials" checkbox (Tasks / Catalogue)."""
+    import yaml
+
+    creds = load_credentials(project)
+    data: Dict[str, str] = {}
+    secrets: Dict[str, str] = {}
+    for group in ("sign_in", "sign_up"):
+        for key, value in (creds.get(group) or {}).items():
+            key = key.strip()
+            if not key or (group == "sign_in" and key.lower() == LOGIN_URL_KEY):
+                continue
+            name = f"{group}_{key}"
+            (secrets if _PASSWORD_KEY.search(key) else data)[name] = str(value)
+    if not data and not secrets:
+        return None
+    doc: Dict[str, Any] = {"data": data, "secrets": secrets}
+    if has_login_profile(project):
+        sign_in = creds.get("sign_in") or {}
+        user_key = next(k for k in sign_in if k.strip().lower() != LOGIN_URL_KEY and not _PASSWORD_KEY.search(k) and (sign_in.get(k) or "").strip())
+        pass_key = next(k for k in sign_in if _PASSWORD_KEY.search(k) and (sign_in.get(k) or "").strip())
+        user_name, pass_name = f"sign_in_{user_key}", f"sign_in_{pass_key}"
+        doc["auth_profiles"] = {AUTH_PROFILE_NAME: {
+            "login_url": sign_in[LOGIN_URL_KEY].strip(),
+            "user": f"{{{{data.{user_name}}}}}" if user_name in data else f"{{{{secret.{user_name}}}}}",
+            "password": f"{{{{secret.{pass_name}}}}}" if pass_name in secrets else f"{{{{data.{pass_name}}}}}",
+        }}
+    out_path = CREDS_DIR / f"{project}.testdata.yaml"
+    out_path.write_text(yaml.safe_dump(doc, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    return out_path
+
+
+def view_settings(ctx: Dict[str, Any]) -> None:
+    """Its own page (reached from the top nav, not a sidebar pop-up): edit the sign-in / sign-up credentials of the
+    project picked in the sidebar (prefilled with sample values), add new key/value rows, or remove ones you don't
+    need. Saved values are used as this project's `--test-data` on every run (Tasks and Catalogue)."""
+    project = ctx["project"]
+    if not project:
+        st.info("No project yet. Add one on the Projects page.")
+        return
+    st.subheader(f"Login / signup credentials · {project}")
+    st.caption("Sample values are prefilled below. Change a value, or add a new row (type a Key in the blank last row), "
+               "for the sign-in or sign-up fields this project's test cases should use.")
+    creds = load_credentials(project)
+    edited: Dict[str, Dict[str, str]] = {}
+    c1, c2 = st.columns(2)
+    for col, (group, label) in zip((c1, c2), (("sign_in", "Sign in"), ("sign_up", "Sign up"))):
+        col.markdown(f"**{label}**")
+        rows = [{"Key": k, "Value": v} for k, v in creds.get(group, {}).items()]
+        table = col.data_editor(pd.DataFrame(rows, columns=["Key", "Value"]), hide_index=True, width="stretch",
+                               num_rows="dynamic", key=f"creds_{group}_{project}")
+        edited[group] = {str(r["Key"]).strip(): str(r["Value"] or "") for r in table.to_dict("records") if str(r.get("Key") or "").strip()}
+    if st.button("Save credentials", type="primary", key=f"save_creds_{project}"):
+        save_credentials(project, edited)
+        st.success("Saved. New and changed runs for this project will use these values.")
+
+
 def run_dirs(project: str) -> List[Path]:
     base = OUT / project
     if not base.is_dir():
@@ -197,7 +316,8 @@ def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40] or "run"
 
 
-def start_job(project: str, url: str, task: str, expected: str, *, probe: bool, allow_host: bool) -> Dict[str, Any]:
+def start_job(project: str, url: str, task: str, expected: str, *, probe: bool, allow_host: bool,
+             test_data: Optional[Path] = None) -> Dict[str, Any]:
     from src.qa_gen.agentic.pipeline import check_url  # the CLI's own URL check
 
     url = check_url(url)
@@ -213,6 +333,8 @@ def start_job(project: str, url: str, task: str, expected: str, *, probe: bool, 
            f"--project={project}", f"--run-id={run_id}", "--probe" if probe else "--no-probe"]
     if allow_host:
         cmd.append(f"--allow-host={urlsplit(url).hostname}")
+    if test_data:
+        cmd.append(f"--test-data={test_data}")
     proc = _popen_logged(cmd, GENERAL_LOG, stem.with_suffix(".exit"), stem.name, f"{project}: {task[:80]}")
     meta = {"project": project, "run_id": run_id, "url": url, "task": task, "expected": expected.strip(), "pid": proc.pid,
             "started": time.time(), "probe": probe, "stem": str(stem), "kind": "task", "log": str(GENERAL_LOG)}
@@ -317,8 +439,7 @@ def render_job(meta: Dict[str, Any], where: str = "", show_stages: bool = True) 
             "failed": "🔴 Failed (see the log)", "stopped": "⚪ Stopped"}[status]
     st.caption(f"{icon}" + (f" · {int(elapsed // 60)} min {int(elapsed % 60)} s" if elapsed is not None else "") + f" · run `{meta['run_id']}`")
     if probe_failed:
-        hint = (" Tick \"Allow this site's host for the browser run\" under Options, or list the host in testgen.yaml "
-                "(`execute.allowed_hosts`).") if "allowlist" in probe_failed else ""
+        hint = (" List the host in testgen.yaml (`execute.allowed_hosts`).") if "allowlist" in probe_failed else ""
         st.warning(f"\"{CHECK_SITE}\" could not reach the site, so the cases are designed from the code only: elements that are "
                    f"hidden on load or shown by script may be missing. Reason: {probe_failed}.{hint}")
     if status == "incomplete":
@@ -395,29 +516,28 @@ def view_projects(ctx: Dict[str, Any]) -> None:
         expected = st.text_area("Expected behaviour", value="", height=90, key=f"expected_{project}",
                                 placeholder="A query with no match shows 'Your search returned no results.'",
                                 help="What should happen? Optional, but test cases may quote it as their expected result.")
-        mode_choice = st.radio(
-            "Test scope",
-            ["Main mode (core flows only)", "Thorough mode (--thorough: full suite + accessibility & minor UI)"],
-            index=0,
-            horizontal=True,
-            key=f"scope_{project}",
-            help="Main mode focuses only on the main functional and negative user flows. Thorough mode adds accessibility, keyboard, boundary and minor UI checks.",
-        )
-        thorough = mode_choice.startswith("Thorough")
-        with st.expander("Options"):
-            probe = st.checkbox(f"{CHECK_SITE} first (read-only page visits)", value=True)
-            allow_host = st.checkbox("Allow this site's host for the browser run", value=False,
-                                     help="Hosts other than localhost are refused unless allowed here or in testgen.yaml. "
-                                          "Clicks such as 'place order' and data writes stay blocked. Needed once you "
-                                          "approve cases below and run them.")
+        probe = True
+        allow_host = True
+        has_login = has_login_profile(project)
+        with_login = st.checkbox("Test with login credentials", value=False, key=f"start_withlogin_{project}",
+                                 disabled=not has_login,
+                                 help="Writes the cases as a signed-in customer, using the \"Sign in\" credentials saved "
+                                 "on the Settings page (you still pick whether to actually sign in when you run the "
+                                 "approved cases)." if has_login else "Save a login URL, a username and a password "
+                                 "under \"Sign in\" on the Settings page to use this.")
         go = st.form_submit_button("Start testing", type="primary", disabled=bool(running))
     if running:
         st.info("A run for this project is in progress; wait for it or stop it below.")
     st.caption("No AI judge: once the cases are written, approve or reject them on the Cases tab, then run the "
                "approved ones there.")
     if go:
+        st.session_state[f"want_login_{project}"] = with_login
+        task_for_run = task.strip()
+        if with_login and task_for_run:
+            task_for_run += ("\n\n(Test as a signed-in customer: sign in first with the saved credentials "
+                             "- data.sign_in_username / secret.sign_in_password.)")
         try:
-            meta = start_job(project, url, task, expected, probe=probe, allow_host=allow_host)
+            meta = start_job(project, url, task_for_run, expected, probe=probe, allow_host=allow_host, test_data=test_data_path(project))
         except ValueError as exc:
             st.error(str(exc))
         else:
@@ -441,10 +561,13 @@ def view_projects(ctx: Dict[str, Any]) -> None:
             d_url, d_task, d_expected = (sel.get("url") or "", sel.get("task") or "", sel.get("expected") or "") if sel else ("", "", "")
         with st.container(height=220, border=True):
             st.markdown(f"**URL:** {d_url or '—'}\n\n---\n\n**Task:** {d_task or '—'}\n\n---\n\n**Expected behaviour:** {d_expected or '—'}")
-        if d.is_dir():
-            # the job's own strip below only lists the stages *that job* runs (e.g. an execute-only job knows just
-            # Execute/Report); show the full six-stage picture first so the page is never missing earlier stages.
-            render_task_flow(d, any(m.get("run_id") == d.name and job_status(m) == "running" for m in jobs))
+        # the job's own strip below only lists the stages *that job* runs (e.g. an execute-only job knows just
+        # Execute/Report); show the full six-stage picture first so the page is never missing earlier stages. Not
+        # gated on d.is_dir(): the run folder is only created once Context finishes (run_dir() is called at the end
+        # of run_task_context), so a run freshly started has no folder yet for the first few minutes -- task_flow's
+        # file checks are safe against a missing folder (each just reads as "not done yet"), so the strip still shows
+        # Context as the current stage instead of showing nothing at all.
+        render_task_flow(d, any(m.get("run_id") == d.name and job_status(m) == "running" for m in jobs))
         if shown:
             live_job_panel(Path(shown["stem"]).name, "projects", show_stages=False)
         elif d.is_dir():
@@ -758,10 +881,17 @@ def task_review_section(project: str, d: Path, cs: Dict[str, Any], verdicts: Dic
                  help="Forget your decisions: every case goes back to the status the code checks gave it."):
         apply_decisions(d, {c["id"]: "reset" for c in cases})
         st.rerun()
+    has_login = has_login_profile(project)
+    with_login = st.checkbox("Sign in with saved credentials first", value=st.session_state.get(f"want_login_{project}", False),
+                             key=f"task_withlogin_{d.name}", disabled=not has_login,
+                             help="Logs in once with the \"Sign in\" credentials saved on the Settings page, then runs the "
+                             "cases signed in." if has_login else "Save a login URL, a username and a password under "
+                             "\"Sign in\" on the Settings page to use this.")
     n_ok = sum(1 for c in (read_json(d / "cases.json") or {}).get("cases") or [] if (c.get("review") or {}).get("status") == "approved")
     if b3.button(f"Run the {n_ok} approved case(s)", key=f"taskrun_{d.name}", width="stretch", disabled=busy or not n_ok,
                  help="Runs them in a browser through Playwright MCP (testgen-execute); results appear in the Report tab."):
-        start_execute_job(project, d, allow_host=True)
+        start_execute_job(project, d, allow_host=True, test_data=test_data_path(project),
+                          auth=AUTH_PROFILE_NAME if with_login else "")
         st.session_state["select_run"] = d.name
         st.rerun()
     st.divider()
@@ -772,29 +902,42 @@ def view_cases(ctx: Dict[str, Any]) -> None:
     if not d:
         st.info(_no_run_hint(ctx))
         return
+    running = any(m.get("run_id") == d.name and job_status(m) == "running" for m in jobs_for(ctx["project"]))
+    st.subheader("Cases")
+    # the stage flow is shown even before cases.json exists (Context/Explore still running, or the run stopped early):
+    # it reads each stage's own file, not cases.json, so it is never blank while a run is in progress.
+    if ctx.get("kind") == KIND_CATALOGUE:
+        render_catalogue_flow(d, running)
+    else:
+        render_task_flow(d, running)
     cs = read_json(d / "cases.json")
     if not cs:
-        st.subheader("Cases")
         st.warning(f"Run `{d.name}` has no cases yet. Stages done: {', '.join(stages_done(d)) or 'none'}.")
         return
     ex = read_json(d / "execution.json") or {}
     verdicts = {c["id"]: c for c in ex.get("cases") or []}
     cases = cs.get("cases") or []
 
-    st.subheader("Cases")
     st.caption(f"Run `{d.name}` · {cs.get('base_url') or ''}")
     st.markdown("**Task:** " + ((cs.get("task") or "").replace("\n\n", "\n\n> ") if cs.get("task") else "—"))
-    running = any(m.get("run_id") == d.name and job_status(m) == "running" for m in jobs_for(ctx["project"]))
-    if ctx.get("kind") == KIND_CATALOGUE:
-        render_catalogue_flow(d, running)
-    else:
-        render_task_flow(d, running)
+    not_covered = cs.get("not_covered") or []
+    if not_covered:
+        # a requirement the task or expected behaviour named, with no case and no case even attempted for it: shown
+        # up front, not buried in a collapsed expander below the case table, so it is never missed the way it was
+        # when 2 of 7 requirements (image gallery, details accordion) silently had no case in a real run.
+        st.error(f"⚠️ {len(not_covered)} requirement(s) named in the task/expected behaviour have NO test case, and "
+                 "the designer gave a reason instead of writing one. Check the reason is actually true on the site "
+                 "before accepting it (a reason can itself be a pipeline gap, e.g. a locator the live probe could not "
+                 "find even though the element is really there).")
+        st.dataframe(pd.DataFrame(not_covered), hide_index=True, width="stretch")
     status_of = lambda c: (c.get("review") or {}).get("status", "?")
-    m = st.columns(4)
+    m = st.columns(5 if not_covered else 4)
     m[0].metric("Cases", len(cases))
     m[1].metric("Approved", sum(status_of(c) == "approved" for c in cases))
     m[2].metric("Pending review", sum(status_of(c) == "pending_review" for c in cases))
     m[3].metric("Rejected", sum(status_of(c).startswith("reject") for c in cases))
+    if not_covered:
+        m[4].metric("Not covered", len(not_covered))
 
     if ctx.get("kind") == KIND_CATALOGUE:
         review_run(ctx["project"], d, _job_running(ctx["project"]))
@@ -805,14 +948,21 @@ def view_cases(ctx: Dict[str, Any]) -> None:
     pick_status = st.multiselect("Review status", statuses, default=statuses)
     shown = [c for c in cases if status_of(c) in pick_status]
 
+    from src.qa_gen.agentic.user_review import requirement_stages, case_stage, STAGE_LABELS
+
+    stage_map = requirement_stages(d)
+    stage_of = {c["id"]: case_stage(c.get("requirement_ids") or [], stage_map) for c in shown}
+    found_by = {cid: STAGE_LABELS.get(s, "—") if s else "—" for cid, s in stage_of.items()}
+    stage_options = sorted(set(found_by.values()))
+    if len(stage_options) > 1:  # worth a filter only when a stage (live vs context) is actually known for this run
+        pick_stage = st.multiselect("Found by (catalogue mode)", stage_options, default=stage_options)
+        shown = [c for c in shown if found_by[c["id"]] in pick_stage]
+
     st.dataframe(pd.DataFrame([{"ID": c["id"], "Title": c["title"], "Priority": c.get("priority"),
-                                "Review": status_of(c),
+                                "Review": status_of(c), "Found by": found_by.get(c["id"], "—"),
                                 "Result": VERDICTS.get((verdicts.get(c["id"]) or {}).get("verdict"), ("—",))[0]} for c in shown]),
                  hide_index=True, width="stretch")
 
-    if cs.get("not_covered"):
-        with st.expander(f"Requirements without a case ({len(cs['not_covered'])})"):
-            st.dataframe(pd.DataFrame(cs["not_covered"]), hide_index=True, width="stretch")
     if (d / "cases.md").exists():
         st.download_button("Download cases.md", (d / "cases.md").read_bytes(), file_name=f"{d.name}-cases.md")
 
@@ -917,7 +1067,7 @@ def _spawn(stem: Path, cmd: List[str], meta: Dict[str, Any]) -> Dict[str, Any]:
 
 def start_catalogue_job(project: str, site: str, area: str, page: str, items: List[str], *, catalogues: List[str],
                         allow_host: bool, allow_writes: bool, with_login: bool, retest: bool = False,
-                        fresh: bool = False) -> Dict[str, Any]:
+                        fresh: bool = False, test_data: Optional[Path] = None) -> Dict[str, Any]:
     from src.qa_gen.agentic import catalogue as cat
     from src.qa_gen.agentic.pipeline import check_url
 
@@ -940,13 +1090,15 @@ def start_catalogue_job(project: str, site: str, area: str, page: str, items: Li
         cmd.append("--with-login")
     if fresh:
         cmd.append("--fresh")
+    if test_data:
+        cmd.append(f"--test-data={test_data}")
     stages = ([RERUN] if retest and not fresh else []) + list(CATALOGUE_STAGES)
     return _spawn(JOBS / f"{project}__{run_id}", cmd, {
         "project": project, "run_id": run_id, "url": url, "task": f"Catalogue: {area_obj.label} ({url})", "expected": "",
         "execute": False, "probe": True, "stages": stages, "kind": "catalogue", "allow_host": allow_host})
 
 
-def start_execute_job(project: str, run_dir: Path, *, allow_host: bool, auth: str = "") -> Dict[str, Any]:
+def start_execute_job(project: str, run_dir: Path, *, allow_host: bool, auth: str = "", test_data: Optional[Path] = None) -> Dict[str, Any]:
     cs = read_json(run_dir / "cases.json") or {}
     host = urlsplit(cs.get("base_url") or "").hostname
     cmd = [sys.executable, str(ROOT / "qa_kb.py"), "testgen-execute", f"--run={run_dir}", f"--project={project}"]
@@ -954,6 +1106,8 @@ def start_execute_job(project: str, run_dir: Path, *, allow_host: bool, auth: st
         cmd.append(f"--allow-host={host}")
     if auth.strip():
         cmd.append(f"--auth={auth.strip()}")
+    if test_data:
+        cmd.append(f"--test-data={test_data}")
     return _spawn(JOBS / f"{project}__{run_dir.name}__exec", cmd, {
         "project": project, "run_id": run_dir.name, "url": cs.get("base_url") or "", "task": f"Run the approved cases of {run_dir.name}",
         "expected": "", "execute": True, "probe": False, "stages": [RUN, REPORT], "kind": "execute"})
@@ -979,22 +1133,30 @@ def _flow_states(done: List[tuple], running: bool) -> List[tuple]:
 
 
 def catalogue_flow(d: Path, running: bool) -> List[tuple]:
-    """The steps of a catalogue run as (label, state). Read from the files the pipeline leaves."""
+    """The steps of a catalogue run as (label, state). Read from the files the pipeline leaves. No box for UI map
+    (the explore stage): it still runs (Design needs its `ui_map.json`), but catalogue mode already explores the live
+    page itself first (BROWSE, Playwright MCP), so this strip shows no separate code-based mapping step for it either
+    -- and the pipeline (`fold_explore_stage=True`) does not count it in its own "Stage N/M" log lines, so the two
+    stay in sync: context, design give 2 boxes here, matching the log's n=2 (catalogue never asks for the live probe
+    either, so there is no box for that)."""
     cs = read_json(d / "cases.json") or {}
     decided = any((c.get("review") or {}).get("user_decision") for c in cs.get("cases") or [])
     return _flow_states([(BROWSE, (d / "live_explore.json").exists()), (RULES, (d / "requirements.json").exists()),
-                          (WRITE, (d / "cases.json").exists()), (APPROVAL, decided), (RUN, (d / "execution.json").exists()),
-                          (REPORT, (d / "report.md").exists())], running)
+                          (WRITE, (d / "cases.json").exists()), (APPROVAL, decided),
+                          (RUN, (d / "execution.json").exists()), (REPORT, (d / "report.md").exists())], running)
 
 
 def task_flow(d: Path, running: bool) -> List[tuple]:
     """The steps of a regular-task run as (label, state). Task mode runs Context before Explore/Live probe -- the
-    opposite order of catalogue mode -- and never writes live_explore.json, so it needs its own file checks."""
+    opposite order of catalogue mode -- and never writes live_explore.json, so it needs its own file checks. One box
+    per stage the log counts ("Stage N/M" in the terminal: context, explore, live probe, design = 4): Explore and the
+    live probe used to be folded into a single "Live explore" box, so the log's "Stage 4/4 · Design" landed on what
+    looked like this strip's 3rd box."""
     cs = read_json(d / "cases.json") or {}
     decided = any((c.get("review") or {}).get("user_decision") for c in cs.get("cases") or [])
-    browsed = (d / "ui_map.json").exists() or (d / "live_probe.json").exists()
-    return _flow_states([(RULES, (d / "requirements.json").exists()), (BROWSE, browsed),
-                          (WRITE, (d / "cases.json").exists()), (APPROVAL, decided), (RUN, (d / "execution.json").exists()),
+    return _flow_states([(RULES, (d / "requirements.json").exists()), (ELEMENTS, (d / "ui_map.json").exists()),
+                          (CHECK_SITE, (d / "live_probe.json").exists()), (WRITE, (d / "cases.json").exists()),
+                          (APPROVAL, decided), (RUN, (d / "execution.json").exists()),
                           (REPORT, (d / "report.md").exists())], running)
 
 
@@ -1059,8 +1221,12 @@ def view_catalogue(ctx: Dict[str, Any]) -> None:
     allow_writes = o3.checkbox("Test environment: allow rows that write data", value=False, key=f"cat_writes_{project}",
                                help="Adds rows that need items in the cart, a coupon ... Never tick this for a live shop. "
                                     "The page exploration stays read-only either way.")
-    with_login = o3.checkbox("I have a login profile for the run", value=False, key=f"cat_login_{project}",
-                             help="Adds rows that need a logged-in customer (run them with a login profile).")
+    has_login = has_login_profile(project)
+    with_login = o3.checkbox("Test with login credentials", value=False, key=f"cat_login_{project}", disabled=not has_login,
+                             help="Adds rows that need a logged-in customer, using the \"Sign in\" credentials saved on the "
+                             "Settings page (you still pick whether to actually sign in when you run the approved cases)."
+                             if has_login else "Save a login URL, a username and a password under \"Sign in\" on the "
+                             "Settings page to use this.")
 
     # ---- the page's saved cases (a retest) ----------------------------------------------------------------------------
     rel_page = page if page.strip() != (a.path or "") else ""
@@ -1114,9 +1280,11 @@ def view_catalogue(ctx: Dict[str, Any]) -> None:
     if busy:
         st.info("A run for this project is in progress; wait for it or stop it below.")
     if go:
+        st.session_state[f"want_login_{project}"] = with_login
         try:
             meta = start_catalogue_job(project, site, area, rel_page, picked, catalogues=catalogues, allow_host=True,
-                                       allow_writes=allow_writes, with_login=with_login, retest=bool(suite), fresh=fresh)
+                                       allow_writes=allow_writes, with_login=with_login, retest=bool(suite), fresh=fresh,
+                                       test_data=test_data_path(project))
         except (ValueError, KeyError) as exc:
             st.error(str(exc))
         else:
@@ -1126,10 +1294,14 @@ def view_catalogue(ctx: Dict[str, Any]) -> None:
     jobs = [m for m in jobs_for(project) if m.get("kind") in ("catalogue", "execute")]
     d = ctx["run"]
     job = next((m for m in jobs if d and m.get("run_id") == d.name), None)  # the job of the run picked in the sidebar
+    if d:
+        st.divider()
+        st.markdown(f"**Run · {d.name}**")
+        # the full six-stage picture, like the Tasks page; the job's own strip below (show_stages=False) would
+        # otherwise only list the stages *that job* runs and duplicate it
+        render_catalogue_flow(d, bool(job and job_status(job) == "running"))
     if job:
-        st.markdown(f"**Job of run `{d.name}`**")
-        live_job_panel(Path(job["stem"]).name, "catalogue")
-    st.caption("Once the cases are written, approve or reject them on the Cases tab, then run the approved ones there.")
+        live_job_panel(Path(job["stem"]).name, "catalogue", show_stages=False)
 
 
 def _set_all_approve(editor_key: str, n_rows: int, value: bool) -> None:
@@ -1142,7 +1314,7 @@ def _set_all_approve(editor_key: str, n_rows: int, value: bool) -> None:
 
 
 def review_run(project: str, d: Path, busy: bool) -> None:
-    from src.qa_gen.agentic.user_review import apply_decisions
+    from src.qa_gen.agentic.user_review import apply_decisions, requirement_stages, case_stage, STAGE_LABELS
 
     meta = read_json(d / "catalogue.json") or {}
     cs = read_json(d / "cases.json")
@@ -1188,6 +1360,7 @@ def review_run(project: str, d: Path, busy: bool) -> None:
     cases = cs.get("cases") or []
     ex = read_json(d / "execution.json") or {}
     verdicts = {c["id"]: c for c in ex.get("cases") or []}
+    stages = requirement_stages(d)
     rows, differs = [], {}
     for c in cases:
         rv = c.get("review") or {}
@@ -1195,7 +1368,9 @@ def review_run(project: str, d: Path, busy: bool) -> None:
         live = [w["detail"] for w in rv.get("gate_warnings") or [] if w.get("code") == "live_page_differs"]
         if live:
             differs[c["id"]] = live
+        stage = case_stage(c.get("requirement_ids") or [], stages)
         rows.append({"Approve": rv.get("status") == "approved", "ID": c["id"], "Title": c["title"],
+                     "Found by": STAGE_LABELS.get(stage, "—") if stage else "—",
                      "Checks": CHECK_LABELS.get(auto, auto) + (" · expected to fail: the live page differs" if live else ""),
                      "Your decision": (rv.get("user_decision") or {}).get("decision") or "—",
                      "Result": VERDICTS.get((verdicts.get(c["id"]) or {}).get("verdict"), ("—",))[0]})
@@ -1206,6 +1381,16 @@ def review_run(project: str, d: Path, busy: bool) -> None:
     m[3].metric("Decided by you", sum(r["Your decision"] != "—" for r in rows))
     st.markdown("**Tick the cases to run, then save.** Unticked cases are saved as rejected by you. Cases the code checks "
                 "rejected, or with an open question, cannot be approved (the reason is shown when you save).")
+    found_options = sorted({r["Found by"] for r in rows})
+    if len(found_options) > 1:
+        pick_found = st.multiselect("Found by", found_options, default=found_options,
+                                    help="Live: the live explorer actually saw this on the page. Context: from the QA "
+                                    "catalogue, checked against the code. Mixed: a case that cites both.",
+                                    key=f"found_by_{d.name}")
+        rows = [r for r in rows if r["Found by"] in pick_found]
+    st.caption(f"{sum(1 for r in rows if r['Found by'].startswith('live'))} from the live explorer, "
+               f"{sum(1 for r in rows if r['Found by'].startswith('context'))} from context, "
+               f"{sum(1 for r in rows if r['Found by'].startswith('live + context'))} from both.")
     editor_key = f"rev_{d.name}_{d.stat().st_mtime_ns}"
     ta, tb = st.columns(2)
     if ta.button("Approve all", key=f"approve_all_{d.name}", width="stretch"):
@@ -1213,7 +1398,7 @@ def review_run(project: str, d: Path, busy: bool) -> None:
     if tb.button("Clear all", key=f"clear_all_{d.name}", width="stretch"):
         _set_all_approve(editor_key, len(rows), False)
     edited = st.data_editor(pd.DataFrame(rows), hide_index=True, width="stretch", key=editor_key,
-                            disabled=["ID", "Title", "Checks", "Your decision", "Result"],
+                            disabled=["ID", "Title", "Found by", "Checks", "Your decision", "Result"],
                             column_config={"Approve": st.column_config.CheckboxColumn(width="small")})
     if differs:
         with st.expander(f"{len(differs)} case(s) the live page already contradicts: they will fail if run"):
@@ -1237,11 +1422,18 @@ def review_run(project: str, d: Path, busy: bool) -> None:
                  help="Forget your decisions: every case goes back to the status the code checks gave it."):
         apply_decisions(d, {c["id"]: "reset" for c in cases})
         st.rerun()
+    has_login = has_login_profile(project)
+    with_login = st.checkbox("Sign in with saved credentials first", value=st.session_state.get(f"want_login_{project}", False),
+                             key=f"cat_withlogin_{d.name}", disabled=not has_login,
+                             help="Logs in once with the \"Sign in\" credentials saved on the Settings page, then runs the "
+                             "cases signed in." if has_login else "Save a login URL, a username and a password under "
+                             "\"Sign in\" on the Settings page to use this.")
     n_ok = sum(1 for c in (read_json(d / "cases.json") or {}).get("cases") or [] if (c.get("review") or {}).get("status") == "approved")
     if b3.button(f"Run the {n_ok} approved case(s)", key=f"run_{d.name}", width="stretch", disabled=busy or not n_ok,
                  help="Runs them in a browser through Playwright MCP (testgen-execute); results appear in the Report tab."):
         # The site the user typed for this run is allowed; writes and clicks such as 'place order' stay blocked.
-        start_execute_job(project, d, allow_host=True)
+        start_execute_job(project, d, allow_host=True, test_data=test_data_path(project),
+                          auth=AUTH_PROFILE_NAME if with_login else "")
         st.session_state["select_run"] = d.name
         st.rerun()
 
@@ -1341,8 +1533,13 @@ def page_projects() -> None:
     view_history(ctx["project"])
 
 
+def page_settings() -> None:
+    view_settings(ctx)
+
+
 page = st.navigation([st.Page(page_projects, title="Projects", url_path="projects", default=True),
                       st.Page(page_tasks, title="Tasks", url_path="tasks"),
-                      st.Page(page_catalogue, title="Catalogue", url_path="catalogue")], position="top")
-ctx = sidebar({"Catalogue": KIND_CATALOGUE, "Projects": KIND_PROJECTS}.get(page.title, KIND_TASK))
+                      st.Page(page_catalogue, title="Catalogue", url_path="catalogue"),
+                      st.Page(page_settings, title="Settings", url_path="settings", icon="🔑")], position="top")
+ctx = sidebar({"Catalogue": KIND_CATALOGUE, "Projects": KIND_PROJECTS, "Settings": KIND_PROJECTS}.get(page.title, KIND_TASK))
 page.run()

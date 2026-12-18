@@ -65,7 +65,8 @@ def run_task_pipeline(project_id: str, url: str, task: str, expected: str = "", 
                       report: Optional[Callable[[str, Dict[str, Any]], None]] = None,
                       execute: bool = False, auth: Optional[str] = None, allow_hosts: Sequence[str] = (),
                       probe: bool = True,
-                      thorough: bool = False,
+                      thorough: bool = True,
+                      fold_explore_stage: bool = False,
                       after_context: Optional[Callable[[Path, Any], None]] = None) -> Dict[str, Any]:
     """Run stages 1-4 one after another (and stage 5 when `execute`, against `url`, with the login profile `auth` and the
     extra hosts `allow_hosts`). Between explore and design the live probe (read-only: it loads the pages, never clicks a
@@ -75,6 +76,12 @@ def run_task_pipeline(project_id: str, url: str, task: str, expected: str = "", 
     findings); the brief is then written again. `report(stage, result)` is called after each stage (stage = context, explore, probe, design, execute). Returns the results and the run folder. A stage that failed (no answer) or left nothing to build on (no
     requirements, no UI targets) stops the chain: the result then holds `stopped_after` (the stage) and `stop_reason`,
     and the later stages are not run (they would spend model time on an empty input).
+
+    `fold_explore_stage` (catalogue mode): the explore stage still runs -- `run_design` needs its `ui_map.json`,
+    nothing is skipped -- but it gets no "Stage N/M" banner of its own and is not counted in `n_stages`; its time and
+    tokens are still recorded under "explore" for the final totals table. Catalogue mode already explores the live
+    page itself (Playwright MCP, before this pipeline even starts) and has no progress-strip box for this separate,
+    code-based mapping step either, so without this the log numbered one more stage than the UI showed.
 
     The returned dict always contains:
       run_dir        – path to the run folder (str)
@@ -96,9 +103,12 @@ def run_task_pipeline(project_id: str, url: str, task: str, expected: str = "", 
     # Count every stage that will actually run (context + explore + design always; probe and execute only when asked),
     # so the "Stage N/M" lines in the log match what the UI's own progress strip shows - `probe` used to run silently,
     # with no such line, which left the log one stage short of the UI (5 shown there, "Stage 1/4" in the log).
-    n_stages = 3 + (1 if probe else 0) + (1 if execute else 0)
-    stage_no = {"context": 1, "explore": 2}
-    next_no = 3
+    n_stages = 3 + (1 if probe else 0) + (1 if execute else 0) - (1 if fold_explore_stage else 0)
+    stage_no = {"context": 1}
+    next_no = 2
+    if not fold_explore_stage:
+        stage_no["explore"] = next_no
+        next_no += 1
     if probe:
         stage_no["probe"] = next_no
         next_no += 1
@@ -139,9 +149,23 @@ def run_task_pipeline(project_id: str, url: str, task: str, expected: str = "", 
         if why:
             return _result(done, d, tally, stopped_after="context", stop_reason=why)
 
-        with stage_logger("explore", stage_no["explore"], n_stages, tally=tally):
+        if fold_explore_stage:
+            # still runs (run_design needs ui_map.json), just with no "Stage N/M" banner and not in n_stages; time and
+            # tokens are still attributed to "explore" for the final totals table
+            import time as _time
+
+            if tally:
+                tally._active_stage = "explore"
+            t0 = _time.perf_counter()
             step("explore", run_explore(d, stage_provider("explorer", provider_name),
                                         stage_model("explorer", model_name)))
+            if tally:
+                tally._active_stage = None
+                tally.record_stage_time("explore", _time.perf_counter() - t0)
+        else:
+            with stage_logger("explore", stage_no["explore"], n_stages, tally=tally):
+                step("explore", run_explore(d, stage_provider("explorer", provider_name),
+                                            stage_model("explorer", model_name)))
         why = stage_stop_reason("explore", done["explore"])
         if why:
             return _result(done, d, tally, stopped_after="explore", stop_reason=why)

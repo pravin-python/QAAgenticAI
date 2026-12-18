@@ -272,6 +272,38 @@ Do not resend frozen cases. If code had to rename one of your ids, the next requ
 200 need no literal in the source, but still need a `ref` (the line that renders the list). Write `says`: the expected
 result in plain words.
 
+## Writing the title
+
+A title must read like a tester would say it out loud: one plain-English sentence naming the concrete action or
+situation and what actually happens or is shown. A reviewer with no code access and no idea what an "obligation" is
+must understand what is being checked, and why it matters, from the title alone — never send them to the steps or
+assertions to find that out.
+
+**Good** (names the real action/state and the real, concrete result):
+- "Pressing Enter in the qty input submits the form like clicking Add to Cart"
+- "Invalid quantity shows 'Please enter a valid number in this field.'"
+- "Product name, category and EAN are displayed on the product details page"
+- "Breadcrumbs navigation trail is shown on the product details page"
+
+**Bad** (states an internal label, a bare measurement, or a fact with no real-world meaning attached — never write
+titles like these; each is rewritten below into what it should say):
+- "A 12-character quantity at the max length is accepted" → "Entering the longest allowed quantity (12 digits) is accepted, not rejected"
+- "A 13-character quantity above the max length is rejected" → "Entering one digit more than the allowed quantity length is rejected"
+- "The qty input has an accessible name" → "The quantity field has a label a screen reader can announce"
+- "The Add to Cart button has an accessible name" → "The Add to Cart button has a label a screen reader can announce"
+
+Rules:
+- Never start a title with an obligation's own category word ("Boundary:", "Accessibility:", "State:") or any other
+  internal bookkeeping term (an obligation id, a fact id, `T1`/`F1a2b3c4`) — those are for code, not for a title.
+- Name the field, button or page the way a person recognises it ("the quantity field", "the Add to Cart button"), not
+  a bare `data` value from the obligation (a number alone, like "12-character", means nothing without saying what it
+  is testing or why that length is the boundary).
+- An accessible-name / label check must say what the name is *for* ("...a screen reader can announce it",
+  "...is reachable by keyboard"), not just that one "has an accessible name" with no reason given.
+- A boundary check must describe the real action (what the tester types or does) and the real consequence (accepted,
+  rejected, which message appears) — never the measurement by itself.
+- Still name exactly what the case checks: a clear title is not a shorter one at the cost of precision.
+
 ## Output
 
 Reply with **only** one JSON object:
@@ -279,7 +311,7 @@ Reply with **only** one JSON object:
 ```
 {
   "cases": [
-    {"id": "C1", "title": "<what is checked, in words>", "type": "negative", "priority": "high",
+    {"id": "C1", "title": "<one plain sentence: the real action/state and the real result -- see 'Writing the title' above>", "type": "negative", "priority": "high",
      "requirement_ids": ["R2"], "covers": ["R2.message_on_no_match.1"],
      "preconditions": [], "state_requirements": [], "setup": [], "cleanup": [],
      "steps": [{"action": "goto", "url": "<page path>"},

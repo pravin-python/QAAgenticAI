@@ -694,12 +694,13 @@ def fallback_lite_llm(fallback_models: List[str], **kwargs: Any) -> Any:
             return "thinking off"
 
         def _qa_vary(self, llm_request: Any, n: int) -> Optional[str]:
-            """Change the sampling of a request whose answer looped: a new seed and a temperature of 0.3 (re-ask 1), 0.6
-            (re-ask 2), 0.9 (3+); from the second re-ask also without thinking when that can be switched off here."""
+            """Change the sampling of a request whose answer looped: a new seed and a temperature of 0.2 (re-ask 1), 0.4
+            (re-ask 2), 0.6 (re-ask 3), 0.8 (4), 0.9 (5+); from the second re-ask also without thinking when that can be
+            switched off here."""
             cfg = getattr(llm_request, "config", None)
             if cfg is None:
                 return None
-            temp = min(0.9, 0.3 * n)
+            temp = min(0.9, 0.2 * n)
             did = [f"temperature {temp:g}"]
             try:
                 cfg.temperature = temp

@@ -698,6 +698,19 @@ def _num(v: Any) -> Any:
     return int(f) if f.is_integer() else f
 
 
+def _boundary_title(measure: str, side: str, kind: str, n: Any, name: str) -> str:
+    """A human sentence for a boundary obligation: the real action a tester takes and its real consequence, not the
+    bare numbers (seen live: a title of "Boundary: length 12 for quantity (max 12)" meant nothing to a reviewer who
+    cannot see the obligation's own fields; a title is what they read, so it must say what was typed and what
+    happened to it, not cite the measurement alone)."""
+    word = "length" if measure == "length" else "value"
+    limit_word = "maximum" if side == "max" else "minimum"
+    if kind == "limit_at":
+        return f"Entering the {limit_word} allowed {word} ({n}) for {name} is accepted"
+    off = "one more than" if side == "max" else "one less than"
+    return f"Entering {off} the {limit_word} allowed {word} ({n}) for {name} is rejected"
+
+
 def _pair(r: Any, rt: List[Any], f: Any, field: Any, msgs: List[Any], value: Any = None,
           name: Optional[str] = None) -> List[Obligation]:
     rid = _get(r, "id")
@@ -723,7 +736,7 @@ def _pair(r: Any, rt: List[Any], f: Any, field: Any, msgs: List[Any], value: Any
         hint = (f"type a value of {measure} {v} in {where} ({'limit-1' if v == n - 1 else 'limit+1' if v == n + 1 else 'the limit'}"
                 f"{admin}): {what}")
         out.append(Obligation(requirement_id=rid, type="boundary", kind=kind, level="must",
-                              title=f"Boundary: {measure} {v} for {name} ({side} {n})", target_ids=[fid] if fid else [],
+                              title=_boundary_title(measure, side, kind, n, name), target_ids=[fid] if fid else [],
                               page=_get(field, "page") or _page_of(rt, r), fact_ids=fids,
                               hints=base + [hint + (msg if kind != "limit_at" else "")],
                               reason=f"{side} {measure} {n} at {src}", data=data))
@@ -830,7 +843,7 @@ def _accessibility(r: Any, rt: List[Any], rf: List[Any], claimed: set) -> Tuple[
         name = _get(t, "name") or tid
         if missing:
             o = Obligation(requirement_id=rid, type="ui", kind=okind, level="must",
-                           title=f"Accessibility: {name} has no accessible name", target_ids=[tid], page=_get(t, "page"),
+                           title=f"{name} has no label a screen reader can announce (should have one)", target_ids=[tid], page=_get(t, "page"),
                            fact_ids=[f.id], hints=[f"check that {tid} exposes an accessible name; code gives none ({f.cite}): "
                                                    "report it as a defect (WCAG 4.1.2)"],
                            reason=f"no label, aria-label, title, placeholder or text in code at {f.cite}", data=dict(claim))
@@ -839,7 +852,7 @@ def _accessibility(r: Any, rt: List[Any], rf: List[Any], claimed: set) -> Tuple[
         hint = (f"{tid} is named {f.text!r} ({f.value}, {f.cite})" if f is not None and f.text
                 else "accessible name not checked by code" if f is None else f"{tid}'s name is computed from data")
         should.append([Obligation(requirement_id=rid, type="ui", kind=okind, level="should",
-                                  title=f"Accessibility: {name} has an accessible name", target_ids=[tid], page=_get(t, "page"),
+                                  title=f"{name} has a label a screen reader can announce", target_ids=[tid], page=_get(t, "page"),
                                   fact_ids=[f.id] if f is not None else [], hints=[hint],
                                   reason=f"input/button target {tid} ({(_get(t, 'code') or [''])[0]})", data=dict(claim))])
     fields = [t for t in rt if _get(t, "kind") == "field"]
@@ -851,7 +864,8 @@ def _accessibility(r: Any, rt: List[Any], rf: List[Any], claimed: set) -> Tuple[
             continue
         claimed.add(("enter", tid))
         should.append([Obligation(requirement_id=rid, type="ui", kind="keyboard_submit", level="should",
-                                  title=f"Accessibility: Enter in {_get(fld, 'name') or tid} submits like {_get(btn, 'id')}",
+                                  title=f"Pressing Enter in {_get(fld, 'name') or tid} submits the form like clicking "
+                                        f"{_get(btn, 'name') or _get(btn, 'id')}",
                                   target_ids=[tid, _get(btn, "id")], page=_get(fld, "page"),
                                   hints=[f"fill {tid}, press Enter: same result as clicking {_get(btn, 'id')}"],
                                   reason=f"field {tid} and submit button {_get(btn, 'id')} on {_get(fld, 'page')}",
