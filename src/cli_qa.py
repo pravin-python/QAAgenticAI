@@ -575,16 +575,21 @@ def cmd_testgen_execute(
     only: str = typer.Option("", "--only", help="Comma-separated case ids (default: all approved cases)"),
     headed: bool = typer.Option(False, "--headed", help="Show the browser"),
     fresh_login: bool = typer.Option(False, "--fresh-login", help="Log in again even when a recent saved session exists"),
+    browsers: str = typer.Option("chrome", "--browsers", help="Comma-separated Sitecheck browsers: chrome, msedge, firefox, webkit, chromium"),
     project: str = typer.Option("", "--project", "-p", help="Project slug for testgen.yaml settings (default: the one in cases.json)"),
 ) -> None:
-    """Test generation, stages 5-6: run the approved cases on the site and give every case a verdict (pass, fail_app_bug, fail_test_defect, fail_needs_review, blocked, skipped) -> execution.json (for the next agent) and report.md (for people). An AI executor drives the site through Playwright MCP, one fresh browser per case; code re-checks each of its claims against the saved evidence. No Playwright spec is generated. Failing tests do not make the command fail; usage errors do."""
-    from src.qa_gen.agentic.execute_stage import run_execute
+    """Run approved case headings through Sitecheck; save its report.md and browser screenshots in the run folder."""
+    from src.qa_gen.agentic.execute_stage import run_sitecheck
 
     d = _run_dir_arg(run)
-    _print_execution(_exec_call(run_execute, d, base_url=url or None, test_data=test_data, auth=auth or None,
-                                allow_hosts=tuple(allow_host or ()), allow_writes=allow_writes,
-                                only=[o.strip() for o in only.split(",") if o.strip()] or None, headed=headed,
-                                fresh_login=fresh_login, project=project or None))
+    result = _exec_call(run_sitecheck, d, base_url=url or None, project=project or None,
+                        allow_hosts=tuple(allow_host or ()), only=[o.strip() for o in only.split(",") if o.strip()] or None,
+                        headed=headed, allow_writes=allow_writes,
+                        browsers=[b.strip() for b in browsers.split(",") if b.strip()], auth=auth or None,
+                        test_data=test_data, fresh_login=fresh_login)
+    console.print(f"[green]Sitecheck report:[/green] {result['report_path']}")
+    console.print(f"Screenshots: {result['screenshots_dir']}")
+    console.print(f"Checklist: {result['checklist_path']}")
 
 
 @app.command("testgen-report")
@@ -596,6 +601,9 @@ def cmd_testgen_report(
     from src.qa_gen.agentic.report import render_report
 
     d = _run_dir_arg(run)
+    if (d / "report.json").exists() and not (d / "execution.json").exists():
+        console.print(f"[yellow]This run uses Sitecheck. Its native report is {d / 'report.md'}; rerun testgen-execute to refresh it.[/yellow]")
+        raise typer.Exit(2)
     if not (d / "execution.json").exists():
         console.print(f"[red]No execution.json in {d}. Run testgen-execute first.[/red]")
         raise typer.Exit(2)

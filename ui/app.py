@@ -289,19 +289,21 @@ def runs_of_kind(project: str, kind: str) -> List[Path]:
 
 
 def stages_done(d: Path) -> List[str]:
-    return [label for label, f in STAGES if (d / f).exists()]
+    return [label for label, f in STAGES if ((d / "report.json").exists() if label == RUN else (d / f).exists())]
 
 
 def run_summary(d: Path) -> Dict[str, Any]:
     """One row for the run table: task, stages reached, case count, verdict counts."""
     cases = read_json(d / "cases.json") or {}
     ex = read_json(d / "execution.json") or {}
+    site_report = read_json(d / "report.json") or {}
     req = read_json(d / "requirements.json") or {}
     task = (cases.get("task") or req.get("task") or "").split("\n\nExpected behaviour")[0].strip()
     counts = ((ex.get("summary") or {}).get("counts")) or {}
     approved = sum(1 for c in cases.get("cases") or [] if (c.get("review") or {}).get("status") == "approved")
     return {"run": d.name, "task": task, "site": cases.get("base_url") or req.get("url") or "", "stages": stages_done(d),
-            "cases": len(cases.get("cases") or []), "approved": approved, "counts": counts, "executed": bool(ex),
+            "cases": len(cases.get("cases") or []), "approved": approved, "counts": counts or {"sitecheck_sections": len(site_report.get("coverage") or [])},
+            "executed": bool(ex or site_report),
             "modified": datetime.fromtimestamp(d.stat().st_mtime)}
 
 
@@ -418,7 +420,10 @@ def render_job(meta: Dict[str, Any], where: str = "", show_stages: bool = True) 
         # execute-only job (meta.get("stages") == [RUN]) reaches the RUN stage, handled in the branch above
         wanted = [(l, f) for l, f in STAGES if l != RUN and (l != CHECK_SITE or meta["probe"])]
     # a stage is done when this job wrote its file (an execute-only job finds the execution.json of an earlier run)
-    done = [l for l, f in wanted if (d / f).exists() and (d / f).stat().st_mtime >= meta["started"] - 2] if d.is_dir() else []
+    done = [l for l, f in wanted if d.is_dir() and (
+        ((d / "report.json").exists() if l == RUN else (d / f).exists())
+        and ((d / "report.json").stat().st_mtime if l == RUN and (d / "report.json").exists()
+             else (d / f).stat().st_mtime) >= meta["started"] - 2)] if d.is_dir() else []
     probe_failed = probe_error(d) if d.is_dir() else ""
     if show_stages:
         # omitted where the full six-stage flow strip is already shown right above (task and catalogue run panels):
@@ -843,6 +848,24 @@ def _no_run_hint(ctx: Dict[str, Any]) -> str:
     return "No task run for this project yet. Start one in the \"Start a run\" tab."
 
 
+SITE_CHECK_BROWSERS = [("Chrome", "chrome"), ("Edge", "msedge"), ("Firefox", "firefox"),
+                       ("Safari (WebKit)", "webkit"), ("Chromium", "chromium")]
+
+
+def sitecheck_browser_picker(run_id: str) -> List[str]:
+    """Browser checkboxes shared by the task and catalogue Cases review panels."""
+    st.markdown("**Browsers to run**")
+    cols = st.columns(len(SITE_CHECK_BROWSERS))
+    selected = []
+    for col, (label, browser_id) in zip(cols, SITE_CHECK_BROWSERS):
+        if col.checkbox(label, value=browser_id == "chrome", key=f"sitecheck_browser_{run_id}_{browser_id}"):
+            selected.append(browser_id)
+    st.caption("Each selected browser must be installed for Playwright on this machine.")
+    if not selected:
+        st.caption("Select at least one browser to enable the run button.")
+    return selected
+
+
 def task_review_section(project: str, d: Path, cs: Dict[str, Any], verdicts: Dict[str, Any]) -> None:
     """Regular tasks only: approve or reject each case yourself (there is no AI judge), then run the approved ones.
     Catalogue mode has its own version of this under its "Test a page" tab (review_run), with catalogue-only context
@@ -956,17 +979,15 @@ def task_review_section(project: str, d: Path, cs: Dict[str, Any], verdicts: Dic
                  help="Forget your decisions: every case goes back to the status the code checks gave it."):
         apply_decisions(d, {c["id"]: "reset" for c in cases})
         st.rerun()
-    has_login = has_login_profile(project)
-    with_login = st.checkbox("Sign in with saved credentials first", value=st.session_state.get(f"want_login_{project}", False),
-                             key=f"task_withlogin_{d.name}", disabled=not has_login,
-                             help="Logs in once with the \"Sign in\" credentials saved on the Settings page, then runs the "
-                             "cases signed in." if has_login else "Save a login URL, a username and a password under "
-                             "\"Sign in\" on the Settings page to use this.")
+    with_login = st.checkbox("Sign in with saved credentials first", value=False,
+                             key=f"task_withlogin_{d.name}", disabled=True,
+                             help="Sitecheck runs these checklists in a fresh guest session.")
+    selected_browsers = sitecheck_browser_picker(d.name)
     n_ok = sum(1 for c in (read_json(d / "cases.json") or {}).get("cases") or [] if (c.get("review") or {}).get("status") == "approved")
-    if b3.button(f"Run the {n_ok} approved case(s)", key=f"taskrun_{d.name}", width="stretch", disabled=busy or not n_ok,
-                 help="Runs them in a browser through Playwright MCP (testgen-execute); results appear in the Report tab."):
+    if b3.button(f"Run the {n_ok} approved case(s)", key=f"taskrun_{d.name}", width="stretch", disabled=busy or not n_ok or not selected_browsers,
+                 help="Runs the approved testcase headings through Sitecheck; its report and screenshots appear in the Report tab."):
         start_execute_job(project, d, allow_host=True, test_data=test_data_path(project),
-                          auth=AUTH_PROFILE_NAME if with_login else "")
+                          auth=AUTH_PROFILE_NAME if with_login else "", browsers=selected_browsers)
         st.session_state["select_run"] = d.name
         st.rerun()
     st.divider()
@@ -1068,6 +1089,22 @@ def view_report(ctx: Dict[str, Any]) -> None:
     ex = read_json(d / "execution.json")
     st.subheader("Report")
     st.caption(f"Run `{d.name}`")
+    if (d / "report.json").is_file() and (d / "screenshots").is_dir():
+        report = d / "report.md"
+        if report.is_file():
+            st.markdown(report.read_text(encoding="utf-8"))
+        screenshots = sorted(p for p in (d / "screenshots").rglob("*")
+                             if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"})
+        if screenshots:
+            with st.expander(f"Sitecheck screenshots ({len(screenshots)})"):
+                for shot in screenshots:
+                    st.image(str(shot), caption=str(shot.relative_to(d)))
+        b1, b2 = st.columns(2)
+        if report.is_file():
+            b1.download_button("Download report.md", report.read_bytes(), file_name=f"{d.name}-report.md", width="stretch")
+        b2.download_button("Download Sitecheck report.json", (d / "report.json").read_bytes(),
+                           file_name=f"{d.name}-report.json", width="stretch")
+        return
     if not ex:
         st.warning("This run has no execution result yet (the browser stage has not run). "
                    f"Stages done: {', '.join(stages_done(d)) or 'none'}.")
@@ -1173,16 +1210,17 @@ def start_catalogue_job(project: str, site: str, area: str, page: str, items: Li
         "execute": False, "probe": True, "stages": stages, "kind": "catalogue", "allow_host": allow_host})
 
 
-def start_execute_job(project: str, run_dir: Path, *, allow_host: bool, auth: str = "", test_data: Optional[Path] = None) -> Dict[str, Any]:
+def start_execute_job(project: str, run_dir: Path, *, allow_host: bool, auth: str = "", test_data: Optional[Path] = None,
+                      browsers: Optional[List[str]] = None) -> Dict[str, Any]:
     cs = read_json(run_dir / "cases.json") or {}
     host = urlsplit(cs.get("base_url") or "").hostname
     cmd = [sys.executable, str(ROOT / "qa_kb.py"), "testgen-execute", f"--run={run_dir}", f"--project={project}"]
     if allow_host and host:
         cmd.append(f"--allow-host={host}")
+    if browsers:
+        cmd.append(f"--browsers={','.join(browsers)}")
     if auth.strip():
         cmd.append(f"--auth={auth.strip()}")
-    if test_data:
-        cmd.append(f"--test-data={test_data}")
     return _spawn(JOBS / f"{project}__{run_dir.name}__exec", cmd, {
         "project": project, "run_id": run_dir.name, "url": cs.get("base_url") or "", "task": f"Run the approved cases of {run_dir.name}",
         "expected": "", "execute": True, "probe": False, "stages": [RUN, REPORT], "kind": "execute"})
@@ -1218,7 +1256,8 @@ def catalogue_flow(d: Path, running: bool) -> List[tuple]:
     decided = any((c.get("review") or {}).get("user_decision") for c in cs.get("cases") or [])
     return _flow_states([(BROWSE, (d / "live_explore.json").exists()), (RULES, (d / "requirements.json").exists()),
                           (WRITE, (d / "cases.json").exists()), (APPROVAL, decided),
-                          (RUN, (d / "execution.json").exists()), (REPORT, (d / "report.md").exists())], running)
+                          (RUN, (d / "execution.json").exists() or (d / "report.json").exists()),
+                          (REPORT, (d / "report.md").exists())], running)
 
 
 def task_flow(d: Path, running: bool) -> List[tuple]:
@@ -1231,7 +1270,7 @@ def task_flow(d: Path, running: bool) -> List[tuple]:
     decided = any((c.get("review") or {}).get("user_decision") for c in cs.get("cases") or [])
     return _flow_states([(RULES, (d / "requirements.json").exists()), (ELEMENTS, (d / "ui_map.json").exists()),
                           (CHECK_SITE, (d / "live_probe.json").exists()), (WRITE, (d / "cases.json").exists()),
-                          (APPROVAL, decided), (RUN, (d / "execution.json").exists()),
+                          (APPROVAL, decided), (RUN, (d / "execution.json").exists() or (d / "report.json").exists()),
                           (REPORT, (d / "report.md").exists())], running)
 
 
@@ -1492,18 +1531,16 @@ def review_run(project: str, d: Path, busy: bool) -> None:
                  help="Forget your decisions: every case goes back to the status the code checks gave it."):
         apply_decisions(d, {c["id"]: "reset" for c in cases})
         st.rerun()
-    has_login = has_login_profile(project)
-    with_login = st.checkbox("Sign in with saved credentials first", value=st.session_state.get(f"want_login_{project}", False),
-                             key=f"cat_withlogin_{d.name}", disabled=not has_login,
-                             help="Logs in once with the \"Sign in\" credentials saved on the Settings page, then runs the "
-                             "cases signed in." if has_login else "Save a login URL, a username and a password under "
-                             "\"Sign in\" on the Settings page to use this.")
+    with_login = st.checkbox("Sign in with saved credentials first", value=False,
+                             key=f"cat_withlogin_{d.name}", disabled=True,
+                             help="Sitecheck runs these checklists in a fresh guest session.")
+    selected_browsers = sitecheck_browser_picker(d.name)
     n_ok = sum(1 for c in (read_json(d / "cases.json") or {}).get("cases") or [] if (c.get("review") or {}).get("status") == "approved")
-    if b3.button(f"Run the {n_ok} approved case(s)", key=f"run_{d.name}", width="stretch", disabled=busy or not n_ok,
-                 help="Runs them in a browser through Playwright MCP (testgen-execute); results appear in the Report tab."):
-        # The site the user typed for this run is allowed; writes and clicks such as 'place order' stay blocked.
+    if b3.button(f"Run the {n_ok} approved case(s)", key=f"run_{d.name}", width="stretch", disabled=busy or not n_ok or not selected_browsers,
+                 help="Runs the approved testcase headings through Sitecheck; its report and screenshots appear in the Report tab."):
+        # Sitecheck runs the approved testcase checklist in fresh guest browser sessions.
         start_execute_job(project, d, allow_host=True, test_data=test_data_path(project),
-                          auth=AUTH_PROFILE_NAME if with_login else "")
+                          auth=AUTH_PROFILE_NAME if with_login else "", browsers=selected_browsers)
         st.session_state["select_run"] = d.name
         st.rerun()
 

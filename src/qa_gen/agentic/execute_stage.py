@@ -250,6 +250,7 @@ def run_execute(run_dir: Path, *, base_url: Optional[str] = None, test_data: Opt
         raise ExecuteError("No site URL: pass --url, or set base_url in cases.json / testgen.yaml.")
     hosts = sorted({h.strip().lower() for h in [*(getattr(settings, "allowed_hosts", None) or []), *allow_hosts] if h and h.strip()})
     base = validate_target_url(base, hosts)  # raises before any browser starts
+    (run_dir / "executor.md").write_text(render_executor_checklist(case_set, base), encoding="utf-8")
     host = (urlsplit(base).hostname or "").lower()
     allowed_hosts = sorted({host, *hosts})
     allow_writes = bool(allow_writes or getattr(settings, "allow_writes", False))
@@ -375,3 +376,146 @@ def run_inputs(run_dir: Path, case_set: Any) -> Dict[str, Any]:
             "designed_with_probe": designed.get("probed"),
             "ui_map_changed_since_design": bool(designed.get("sha") and map_sha and designed["sha"] != map_sha),
             "case_hashes": {c.id: content_hash(case_set, c.id) for c in case_set.cases}}
+
+
+def render_executor_checklist(case_set: Any, base_url: str, settings: Any = None) -> str:
+    """Human-readable Markdown index of exactly the cases selected for execution.
+
+    `cases.json` remains the executor's source of truth; this file is a portable companion
+    checklist in the same style as a hand-authored site checklist such as homepage.md.
+    """
+    approved = [c for c in case_set.cases if (c.review or {}).get("status") == "approved"]
+    task = str(case_set.task or "—")
+    task_title, _, _ = task.partition("\n\nExpected behaviour (written by the user):\n")
+    lines = [f"{case_set.project} test execution checklist", "",
+             f"Task: {task_title}", "",
+             "Scope rules:",
+             "- Test desktop browser behavior as a guest.",
+             "- Do not place orders, make payments, delete data, or change account settings.",
+             "- Keep each testcase in its own fresh browser session."]
+    description = str(getattr(settings, "site_description", None) or "").strip()
+    if description:
+        lines += ["", "About this site:", description]
+    configured_rules = list(getattr(settings, "scope_rules", None) or [])
+    if configured_rules:
+        lines += ["", "Additional scope rules:", *[f"- {rule}" for rule in configured_rules]]
+    known = list(getattr(settings, "known_issues", None) or [])
+    if known:
+        lines += ["", "Known issues:", *[f"- {issue}" for issue in known]]
+    lines += [f"Site: {base_url}", f"Run: {case_set.run_id}", "",
+             "## Approved testcases", ""]
+    for case in approved:
+        lines.append(f"# {case.id}: {case.title}")
+        expected = [str(a.says or a.expected or a.kind).strip() for a in case.assertions]
+        lines.extend(["", "Expected behaviour:"])
+        lines.extend(f"- {item}" for item in expected if item)
+        if not expected:
+            lines.append("- —")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def run_sitecheck(run_dir: Path, *, base_url: Optional[str] = None, project: Optional[str] = None,
+                  allow_hosts: Sequence[str] = (), only: Optional[Sequence[str]] = None,
+                  headed: bool = False, allow_writes: bool = False,
+                  browsers: Sequence[str] = ("chrome",), **_legacy_options: Any) -> Dict[str, Any]:
+    """Run the approved cases through Sitecheck and leave its native report and screenshot artifacts in the run folder.
+
+    The former case-by-case executor remains available as `run_execute`; the CLI/UI execution path uses this
+    adapter so Sitecheck owns the report format and evidence files.
+    """
+    import asyncio
+    import os
+    from dotenv import dotenv_values
+    from openai import OpenAI
+
+    from src.execution.browser_session import validate_target_url
+    from src.providers.registry import get_provider_registry
+    from src.qa_gen.agentic import mcp_exec
+    from src.qa_gen.agentic.design_stage import load_cases
+    from src.qa_gen.agentic.exec_data import load_exec_settings
+    from sitecheck import BROWSERS, SiteCheck, clean_browsers, run_check
+
+    if _legacy_options.get("auth"):
+        raise ExecuteError("Sitecheck currently runs these checklists as a guest; remove --auth and run again.")
+    if _legacy_options.get("test_data") or _legacy_options.get("fresh_login"):
+        raise ExecuteError("Sitecheck checklists do not use executor test-data files or saved login sessions.")
+    d = Path(run_dir).resolve()
+    case_set = load_cases(d)
+    approved = [c for c in case_set.cases if (c.review or {}).get("status") == "approved"]
+    wanted = {str(x).strip() for x in only or () if str(x).strip()}
+    if wanted:
+        unknown = sorted(wanted - {c.id for c in case_set.cases})
+        if unknown:
+            raise ExecuteError(f"--only names unknown case id(s): {', '.join(unknown)}")
+        approved = [c for c in approved if c.id in wanted]
+    if not approved:
+        raise ExecuteError("No approved cases to run.")
+    requested_browsers = [str(b).strip().lower() for b in browsers if str(b).strip()]
+    invalid_browsers = sorted(set(requested_browsers) - set(BROWSERS))
+    if invalid_browsers:
+        raise ExecuteError(f"Unknown browser(s): {', '.join(invalid_browsers)}. Choose from {', '.join(BROWSERS)}.")
+    if not requested_browsers:
+        raise ExecuteError("Select at least one browser on the Cases page.")
+    selected_browsers = clean_browsers(requested_browsers)
+
+    project_id = project or case_set.project
+    exec_settings = load_exec_settings(project_id)
+    if getattr(exec_settings, "auth", None):
+        raise ExecuteError("Sitecheck runs the generated checklist as a guest; remove execute.auth from testgen.yaml.")
+    base = (base_url or getattr(exec_settings, "base_url", None) or
+            (_origin(case_set.base_url) if case_set.base_url else "")).strip()
+    if not base:
+        raise ExecuteError("No site URL: pass --url, or set base_url in cases.json / testgen.yaml.")
+    hosts = sorted({str(h).strip().lower() for h in [*(getattr(exec_settings, "allowed_hosts", None) or []), *allow_hosts]
+                    if h and str(h).strip()})
+    base = validate_target_url(base, hosts)
+
+    # Sitecheck's checklist parser starts a fresh section at each level-one heading.
+    # Write only approved cases so rejected and pending cases cannot be run by this path.
+    selected_set = case_set.model_copy(deep=True)
+    selected_ids = {c.id for c in approved}
+    selected_set.cases = [c for c in selected_set.cases if c.id in selected_ids]
+    checklist_path = d / "executor.md"
+    checklist_path.write_text(render_executor_checklist(selected_set, base, exec_settings), encoding="utf-8")
+
+    registry = get_provider_registry()
+    provider, model = registry.resolve_llm_model()
+    spec = registry._get_spec(provider)
+    api_key = registry._resolve_api_key(spec, required=False)
+    if not api_key:
+        from src.config import ROOT_DIR
+
+        api_key = str(dotenv_values(ROOT_DIR / ".env").get(spec.api_key_env) or "")
+    if not api_key and not spec.api_key_optional:
+        raise ExecuteError(f"Missing API key {spec.api_key_env} for the configured Sitecheck model provider.")
+    api_base = spec.api_base
+    if spec.kind == "google_gemini":
+        api_base = "https://generativelanguage.googleapis.com/v1beta/openai/"
+    if not api_base:
+        raise ExecuteError(f"Provider {provider!r} has no OpenAI-compatible API base for Sitecheck.")
+    client = OpenAI(base_url=api_base, api_key=api_key or "not-needed")
+
+    guard_dir = d / "artifacts"
+    guard_dir.mkdir(parents=True, exist_ok=True)
+    guard_file = guard_dir / "sitecheck_guard.ts"
+    guard_log = guard_dir / "sitecheck_guard.jsonl"
+    guard_file.write_text(mcp_exec.render_guard(
+        hosts=sorted({(urlsplit(base).hostname or "").lower(), *hosts}),
+        allow_writes=bool(allow_writes or getattr(exec_settings, "allow_writes", False)),
+        write_paths=getattr(exec_settings, "write_paths", None) or [], log_file=str(guard_log)), encoding="utf-8")
+
+    def event(kind: str, message: str, _payload: dict) -> None:
+        print(f"[sitecheck:{kind}] {message}", flush=True)
+
+    command = ["npx", "-y", f"@playwright/mcp@{mcp_exec.mcp_version()}",
+               "--init-page", str(guard_file.resolve())]
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        command.append("--no-sandbox")
+    ctx = SiteCheck(client=client, model=model, out_dir=d, mcp_command=command,
+                    headless=not headed, browsers=selected_browsers, on_event=event)
+    result = asyncio.run(run_check(ctx, base, case_set.task or "Run the approved testcases.",
+                                   checklist=str(checklist_path)))
+    return {"base_url": base, "report_path": str(d / "report.md"), "checklist_path": str(checklist_path),
+            "screenshots_dir": str(d / "screenshots"), "report": result.report.model_dump(),
+            "sections": result.sections, "browsers": result.browsers, "usage": result.usage}
