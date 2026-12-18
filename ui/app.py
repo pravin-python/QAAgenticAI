@@ -239,6 +239,7 @@ def test_data_path(project: str) -> Optional[Path]:
             "password": f"{{{{secret.{pass_name}}}}}" if pass_name in secrets else f"{{{{data.{pass_name}}}}}",
         }}
     out_path = CREDS_DIR / f"{project}.testdata.yaml"
+    CREDS_DIR.mkdir(parents=True, exist_ok=True)  # may not exist yet if the user never saved on the Settings page
     out_path.write_text(yaml.safe_dump(doc, sort_keys=False, allow_unicode=True), encoding="utf-8")
     return out_path
 
