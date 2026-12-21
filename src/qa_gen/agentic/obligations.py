@@ -281,6 +281,8 @@ def plan(brief: Any, m: Any, facts: Optional[Sequence[Any]], test_data: Optional
     list; its `.dropped` (and the module's `last_plan_dropped`) holds what did not fit either cap.
     In main mode (`thorough=False`), only core functional/negative flows (and explicitly mentioned boundaries) are planned;
     accessibility, state, toggle-reveals and unrequested boundary checks are skipped unless `thorough=True`."""
+    from .task_expectations import specified_by_user
+
     global last_plan_dropped
     reqs = list(_get(brief, "requirements") or [])
     order = {_get(r, "id"): i for i, r in enumerate(reqs)}
@@ -300,7 +302,8 @@ def plan(brief: Any, m: Any, facts: Optional[Sequence[Any]], test_data: Optional
         rid = _get(r, "id")
         rt = sorted((t for t in targets if rid in (_get(t, "requirement_ids") or [])), key=lambda t: _id_key(_get(t, "id")))
         rf = sorted((f for f in fl if rid in f.requirement_ids), key=lambda f: (-_score(f, rid), f.cite, f.id))
-        if (_get(r, "status") or "cited") == "unclear" and not _shown_live(rt):
+        if ((_get(r, "status") or "cited") == "unclear" and not _shown_live(rt)
+                and not specified_by_user(_get(brief, "task"), r)):
             out.append(_clarification(r))
             continue
         negatives = _negatives(r, rt, rf, order)

@@ -191,7 +191,23 @@ def _normalize_target_enums(data: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def parse_output(text: str) -> ExplorerOutput:
-    return ExplorerOutput.model_validate(_normalize_target_enums(extract_json(text)))
+    data = extract_json(text)
+    # A model sometimes appends page objects to targets. Move only unambiguous
+    # page rows, leaving malformed controls for normal validation and repair.
+    from .models import UiPage
+
+    if isinstance(data.get("targets"), list) and isinstance(data.get("pages", []), list):
+        targets = []
+        for row in data["targets"]:
+            if (isinstance(row, dict) and isinstance(row.get("path"), str)
+                    and row["path"].startswith("/") and set(row) <= set(UiPage.model_fields)):
+                pages = data.setdefault("pages", [])
+                if row not in pages:
+                    pages.append(row)
+            else:
+                targets.append(row)
+        data["targets"] = targets
+    return ExplorerOutput.model_validate(_normalize_target_enums(data))
 
 
 def build_explorer(project_id: str, log: CallLog, provider_name: Optional[str] = None, model_name: Optional[str] = None) -> Any:

@@ -141,6 +141,15 @@ def default_runner(cmd: List[str], *, cwd: Path, env: Dict[str, str], timeout: f
         out, err = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
+        if os.name == "nt":
+            # Windows has no killpg or SIGKILL. Stop browser descendants as well.
+            try:
+                subprocess.run(["taskkill.exe", "/PID", str(p.pid), "/T", "/F"],
+                               capture_output=True, timeout=5, check=True)
+            except (OSError, subprocess.SubprocessError):
+                p.kill()
+            out, err = p.communicate(timeout=5)
+            return RunnerResult(p.returncode, out or "", err or "", True, round(time.monotonic() - t0, 2))
         for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
                 os.killpg(p.pid, sig)
@@ -386,9 +395,16 @@ def render_executor_checklist(case_set: Any, base_url: str, settings: Any = None
     """
     approved = [c for c in case_set.cases if (c.review or {}).get("status") == "approved"]
     task = str(case_set.task or "—")
+    from .design_checks import _say
+    from .design_stage import _step_text
+
+    def inline(value):
+        # Embedded Markdown headings must never create additional checklist sections.
+        return " ".join(str(value).splitlines()).strip()
+
     task_title, _, _ = task.partition("\n\nExpected behaviour (written by the user):\n")
     lines = [f"{case_set.project} test execution checklist", "",
-             f"Task: {task_title}", "",
+             f"Task: {inline(task_title)}", "",
              "Scope rules:",
              "- Test desktop browser behavior as a guest.",
              "- Do not place orders, make payments, delete data, or change account settings.",
@@ -405,8 +421,17 @@ def render_executor_checklist(case_set: Any, base_url: str, settings: Any = None
     lines += [f"Site: {base_url}", f"Run: {case_set.run_id}", "",
              "## Approved testcases", ""]
     for case in approved:
-        lines.append(f"# {case.id}: {case.title}")
-        expected = [str(a.says or a.expected or a.kind).strip() for a in case.assertions]
+        lines.append(f"# {inline(case.id)}: {inline(case.title)}")
+        if case.preconditions:
+            lines.extend(["", "Preconditions:", *[f"- {inline(item)}" for item in case.preconditions]])
+        if case.steps:
+            lines.extend(["", "Steps:"])
+            for index, step in enumerate(case.steps, 1):
+                if step.data_source == "secret":
+                    step = step.model_copy(update={"data": "[requires saved credentials]"})
+                lines.append(inline(_step_text(index, step)))
+        expected = [(f"After step {a.after_step}: " if a.after_step else "") + inline(a.says or _say(a))
+                    for a in case.assertions]
         lines.extend(["", "Expected behaviour:"])
         lines.extend(f"- {item}" for item in expected if item)
         if not expected:

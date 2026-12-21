@@ -127,6 +127,12 @@ def run_task_context(project_id: str, task: str, url: Optional[str] = None, run_
         if clues:
             kb["live_clues"] = clues
     run_id = run_id or new_run_id(task[:40])
+    from .homepage_probe import homepage_brief
+
+    homepage = homepage_brief(task, url, project_id, run_id, kb)
+    if homepage:
+        d = run_dir(project_id, run_id, out_base)
+        return {"brief": homepage, "path": str(write_brief(homepage, d)), "run_dir": str(d)}
     repo = RepoAtCommit(kb["repo_dir"], kb["commit"])
     _attach_resolved_routes(kb, url, repo)
     try:

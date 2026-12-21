@@ -54,3 +54,5 @@ projects:
     #       success_visible: null
     #       failure_visible: null                # e.g. ".message-error": if shown, the login failed
   # wpro: three child themes (Gifts4u, Wilkeshop, Wpro), one per store; not set, so all three are checked.
+  magento:
+    sites: ["https://magento249-agent.demoproject.info/"]   # added from the UI (Projects page)

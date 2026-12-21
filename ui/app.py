@@ -30,6 +30,24 @@ import streamlit as st
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+
+class _QuietClosedSockets:
+    """Windows: a browser tab that closes or reloads makes asyncio log `ConnectionResetError: [WinError 10054]` from
+    `_ProactorBasePipeTransport._call_connection_lost`. It is harmless (the connection was already gone), so drop only
+    that record; every other asyncio error is still logged."""
+
+    def filter(self, record: Any) -> bool:
+        exc = record.exc_info[1] if record.exc_info else None
+        return not (isinstance(exc, ConnectionResetError) and getattr(exc, "winerror", None) == 10054)
+
+
+if os.name == "nt":
+    import logging
+
+    _asyncio_log = logging.getLogger("asyncio")
+    if not any(isinstance(f, _QuietClosedSockets) for f in _asyncio_log.filters):  # Streamlit re-runs this script
+        _asyncio_log.addFilter(_QuietClosedSockets())
+
 OUT = ROOT / "testgen_output"  # the pipeline's default base folder (pipeline.DEFAULT_OUTPUT_DIR)
 JOBS = OUT / ".ui_jobs"  # one <project>__<run_id>.json (+ .exit) per run started from this UI
 INGEST = OUT / ".ui_ingest"  # the same files for "Add a project" (ingest) jobs, kept apart so they never show up as test runs
@@ -76,17 +94,33 @@ def _log_text(meta: Dict[str, Any]) -> str:
         return ""
 
 
+# Runs a command and records its exit code in a file (so "finished" survives a Streamlit restart). A Python one-liner instead
+# of `bash -c`: on Windows `bash` is WSL's launcher, which fails when no Linux distribution is installed.
+_EXIT_WRAPPER = "import subprocess,sys;rc=subprocess.call(sys.argv[2:]);open(sys.argv[1],'w').write(str(rc)+chr(10))"
+
+
+def _with_exit_file(exit_path: Path, cmd: List[str]) -> List[str]:
+    return [sys.executable, "-c", _EXIT_WRAPPER, str(exit_path), *cmd]
+
+
+def _detach_kwargs() -> Dict[str, Any]:
+    """Keep the job alive when Streamlit restarts: a new session on POSIX, a new process group on Windows."""
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "DETACHED_PROCESS", 0)}
+    return {"start_new_session": True}
+
+
 def _popen_logged(cmd: List[str], log_path: Path, exit_path: Path, key: str, label: str) -> subprocess.Popen:
     """Start `cmd` in the background; its stdout+stderr are appended to `log_path`, preceded by a header naming this
     run (`key`, the job's unique stem name, so its section can be found again; `label` is just the human-readable
-    text after it). `exit_path` records the exit code, written by bash, so "finished" survives a Streamlit restart."""
+    text after it). `exit_path` records the exit code, written by the wrapper, so "finished" survives a Streamlit restart."""
     JOBS.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "160", "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
     with open(log_path, "ab") as log:
         log.write(_log_header(key, label))
         log.flush()
-        return subprocess.Popen(["bash", "-c", '"$@"; echo $? > "$0"', str(exit_path), *cmd], cwd=ROOT, env=env,
-                                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        return subprocess.Popen(_with_exit_file(exit_path, cmd), cwd=ROOT, env=env,
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **_detach_kwargs())
 # Stage names shown to the user. "UI map" (the explore stage: elements from the templates, no browser) was "Explore",
 # too close to "Live explore"; the internal keys and file names stay as they were.
 BROWSE, RULES, ELEMENTS, CHECK_SITE, WRITE, WRITE_REVIEW, RUN, RERUN = (
@@ -360,11 +394,11 @@ def job_status(meta: Dict[str, Any]) -> str:
             return "done" if code == "0" else "incomplete" if code == "1" and stop_reason(meta) else "failed"
         except OSError:
             return "failed"
-    try:
-        os.kill(meta["pid"], 0)
-        return "running"
-    except OSError:
-        return "stopped"
+    # never os.kill(pid, 0) here: on Windows any signal other than CTRL_C/CTRL_BREAK TERMINATES the process, so every
+    # status poll used to kill the running job's wrapper (no .exit file, shown as "stopped" while it was still writing)
+    from src.db.checkpoints import pid_alive
+
+    return "running" if pid_alive(meta.get("pid")) else "stopped"
 
 
 def stop_reason(meta: Dict[str, Any]) -> str:
@@ -381,6 +415,10 @@ def stop_reason(meta: Dict[str, Any]) -> str:
 
 
 def stop_job(meta: Dict[str, Any]) -> None:
+    """Stop the job and everything it started (the pipeline and its browser)."""
+    if os.name == "nt":  # no process groups / killpg on Windows: end the whole process tree
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(meta["pid"])], capture_output=True)
+        return
     try:
         os.killpg(meta["pid"], signal.SIGTERM)
     except OSError:
@@ -683,8 +721,8 @@ def start_ingest_job(project: str, repo: str, *, branch: str, brd: Optional[Any]
         cmd.append(f"--brd={brd_path}")
     env = {**os.environ, "NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "160", "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
     with open(stem.with_suffix(".log"), "wb") as log:
-        proc = subprocess.Popen(["bash", "-c", '"$@"; echo $? > "$0"', str(stem.with_suffix(".exit")), *cmd], cwd=ROOT, env=env,
-                                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        proc = subprocess.Popen(_with_exit_file(stem.with_suffix(".exit"), cmd), cwd=ROOT, env=env,
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **_detach_kwargs())
     meta = {"project": project, "run_id": job_id, "repo": repo, "branch": branch, "brd": brd.name if brd is not None else "",
             "pid": proc.pid, "started": time.time(), "stem": str(stem), "kind": "ingest"}
     stem.with_suffix(".json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
@@ -946,6 +984,12 @@ def task_review_section(project: str, d: Path, cs: Dict[str, Any], verdicts: Dic
                     st.rerun()
                 except Exception as exc:
                     st.error(f"Could not add testcase: {exc}")
+    manual = [c for c in cases if not c.get("automatable", True) and not c.get("needs_clarification")]
+    if manual:
+        st.caption(f"{len(manual)} manual checks are listed in the case details below the browser review table.")
+        cases = [c for c in cases if c not in manual]
+    if not cases:
+        return
     rows = [{"Approve": (c.get("review") or {}).get("status") == "approved", "ID": c["id"], "Title": c["title"],
              "Checks": CHECK_LABELS.get((c.get("review") or {}).get("auto_status", (c.get("review") or {}).get("status")),
                                         (c.get("review") or {}).get("status")),
@@ -1016,6 +1060,15 @@ def view_cases(ctx: Dict[str, Any]) -> None:
 
     st.caption(f"Run `{d.name}` · {cs.get('base_url') or ''}")
     st.markdown("**Task:** " + ((cs.get("task") or "").replace("\n\n", "\n\n> ") if cs.get("task") else "—"))
+    coverage = (cs.get("validation") or {}).get("area_coverage")
+    if coverage:
+        st.subheader("Coverage by requested area")
+        st.caption("Design counts only. Manual cases require a person and cannot be approved for browser execution.")
+        st.dataframe(pd.DataFrame(coverage), hide_index=True, width="stretch")
+        for observation in (cs.get("stage") or {}).get("observations", []):
+            st.warning(observation)
+    for gap in (cs.get("validation") or {}).get("expectation_gaps", []):
+        st.warning(gap)
     not_covered = cs.get("not_covered") or []
     if not_covered:
         # a requirement the task or expected behaviour named, with no case and no case even attempted for it: shown

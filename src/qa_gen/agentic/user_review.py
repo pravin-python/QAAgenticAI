@@ -116,6 +116,9 @@ def apply_decisions(run_dir: Path, decisions: Mapping[str, str], *, note: str = 
         if before != (review.get("status"), (review.get("user_decision") or {}).get("decision")):
             changed.append(cid)
     if changed:
+        from .design_stage import refresh_summary
+
+        refresh_summary(cs)
         data = cs.model_dump(mode="json")
         (d / "cases.json").write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
         (d / "cases.md").write_text(render_md(cs), encoding="utf-8")

@@ -119,9 +119,18 @@ def _parse_live_html(raw: str, safe_url: str) -> Dict[str, Any]:
             tl = tok.lower()
             if any(p in tl for p in ("carousel", "slider", "brand", "search", "instant", "mgs-", "owl-", "minicart", "swatch")):
                 markers[tok] = markers.get(tok, 0) + 1
+    from .category_navigation import MenuParser
+
+    menu = MenuParser(safe_url)
+    try:
+        menu.feed(raw)
+        menu.close()
+    except ValueError:
+        menu.links.clear()
     top_markers = [k for k, _ in sorted(markers.items(), key=lambda kv: (-kv[1], kv[0]))[:20]]
     return {
         "url": safe_url,
+        **({"category_links": menu.links} if menu.links else {}),
         "themes_seen": [k for k, _ in sorted(themes_seen.items(), key=lambda kv: (-kv[1], kv[0]))],
         "forms": forms,
         "notable_classes": top_markers,
@@ -184,6 +193,19 @@ def requirement_labels(run_dir: Path) -> Dict[str, Dict[str, List[str]]]:
                 ids = out.setdefault(page, {}).setdefault(label, [])
                 if str(r.get("id")) not in ids:
                     ids.append(str(r.get("id")))
+    # Navigation starts on the page supplied by the user. Its named link can be
+    # missing from the KB even when the destination has a known route.
+    task = d.get("task") or ""
+    if d.get("url") and re.match(r"(?i)^(open|click|follow|select)\b", task):
+        entry = urlsplit(d["url"]).path or "/"
+        for match in _QUOTED.finditer(task):
+            label = (match[1] or match[2]).strip()
+            if not re.fullmatch(r"[\w &'-]{2,60}", label) or label.lower() not in task.split("\n\n")[0].lower():
+                continue
+            ids = [r["id"] for r in d.get("requirements", []) if isinstance(r, dict) and r.get("id")
+                   and label.lower() in str(r.get("text") or "").lower()]
+            if ids:
+                out.setdefault(entry, {}).setdefault(label, ids)
     return {p: dict(list(ls.items())[:MAX_LABELS_PER_PAGE]) for p, ls in out.items()}
 
 
@@ -295,6 +317,39 @@ def remap_dead_pages(run_dir: Path, dead: Sequence[str]) -> Optional[str]:
     return target
 
 
+def add_search_field(m: Any, run_dir: Path) -> None:
+    """Seed a missing search field from the page HTML. The probe still has to verify it."""
+    from html import unescape
+    from .models import UiTarget
+
+    try:
+        brief = json.loads((run_dir / "requirements.json").read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return
+    clues = (brief.get("kb") or {}).get("live_clues") or {}
+    if not clues or not re.search(r"\bsearch\b", brief.get("task") or "", re.I):
+        return
+    page = urlsplit(brief.get("url") or "").path or "/"
+    fields = [c for form in clues.get("forms", []) if (form.get("method") or "get").lower() == "get"
+              for c in form.get("controls", []) if c.get("type") == "search"
+              and re.fullmatch(r"[A-Za-z][\w-]*", c.get("id") or "")]
+    if len(fields) != 1:
+        return
+    field = fields[0]
+    if any(t.page == page and t.kind == "field" and
+           ("#" + field["id"] in (t.locator or "") or "search" in t.name.lower()) for t in m.targets):
+        return
+    ids = [r["id"] for r in brief.get("requirements", []) if re.search(
+        r"\b(search|query|keyword|results?)\b", f"{r.get('text')} {r.get('task_quote')}", re.I)]
+    if not ids:
+        return
+    n = 1 + max((int(t.id[1:]) for t in m.targets if re.fullmatch(r"T\d+", t.id)), default=0)
+    name = unescape(field.get("placeholder") or "Search")[:80]
+    m.targets.append(UiTarget(id=f"T{n}", requirement_ids=ids, page=page, kind="field",
+                              name=f"Search field ({name})", locator=f"page.locator('#{field['id']}')",
+                              note="Search input from the live GET form. Check visibility before typing."))
+
+
 def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, runner: Optional[Any] = None,
               _remapped: bool = False) -> Dict[str, Any]:
     """Visit the live pages of the run and write `live_probe.json` + `target.live` into `ui_map.json`. Returns a summary
@@ -302,7 +357,7 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
     from src.execution.browser_session import validate_target_url
     from src.qa_gen.agentic.design_stage import load_map
     from src.qa_gen.agentic.explore_stage import write_map
-    from src.qa_gen.agentic.node_runner import runner_dir
+    from src.qa_gen.agentic.node_runner import probe_command, runner_dir
 
     run_dir = Path(run_dir).resolve()  # node runs in the runner folder: its paths must not be relative
     m = load_map(run_dir)
@@ -312,6 +367,15 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
     allow_hosts = [*configured, *allow_hosts]
     base = validate_target_url(base_url, sorted({h.strip().lower() for h in allow_hosts if h and h.strip()}))  # refuses production unless listed
     host = (urlsplit(base).hostname or "").lower()
+    from .homepage_probe import PROFILE, capture, save_inventory
+
+    if m.stage.get("profile") == PROFILE:
+        from .explore_stage import load_brief
+
+        if base.rstrip("/") != (load_brief(run_dir).url or "").rstrip("/"):
+            raise ValueError("Homepage probe must match the task URL")
+        return save_inventory(run_dir, m, capture(base))
+    add_search_field(m, run_dir)
     cands = code_candidates(m, run_dir)
     labels = requirement_labels(run_dir)
     pages = probe_inputs(m, cands, labels)
@@ -324,7 +388,7 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
         if runner is not None:
             runner(cfg_path, out_path)
         else:
-            r = subprocess.run(["node", "probe.mjs", str(cfg_path), str(out_path)], cwd=str(runner_dir()), capture_output=True,
+            r = subprocess.run([*probe_command(), str(cfg_path), str(out_path)], cwd=str(runner_dir()), capture_output=True,
                                text=True, timeout=PROBE_TIMEOUT_S)
             if r.returncode != 0:
                 lines = [x for x in (r.stderr or r.stdout or "probe failed").strip().splitlines() if x.strip()]
@@ -343,7 +407,7 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
             again["pages_moved"] = {"from": dead, "to": moved_to}
             return again
     hidden, revealed = [], []
-    for t in m.targets:
+    for t in list(m.targets):
         rec = (res.get("targets") or {}).get(t.id)
         if not rec or rec.get("error"):
             # what an earlier probe saw is not evidence any more (the locator may have changed): say it is unverified
@@ -356,6 +420,8 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
         words = describe_in_words(rec.get("described"))
         if words:
             t.live["described"] = words
+            if t.kind == "field" and (t.note or "").startswith("Search input from the live GET form"):
+                t.name = words
         rules = live_rules(rec.get("attrs"))
         if rules:  # the validation the live element carries (its template may compute it): kept for the facts
             t.live["validation_rules"] = rules

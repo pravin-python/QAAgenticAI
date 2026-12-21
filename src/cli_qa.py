@@ -578,10 +578,19 @@ def cmd_testgen_execute(
     browsers: str = typer.Option("chrome", "--browsers", help="Comma-separated Sitecheck browsers: chrome, msedge, firefox, webkit, chromium"),
     project: str = typer.Option("", "--project", "-p", help="Project slug for testgen.yaml settings (default: the one in cases.json)"),
 ) -> None:
-    """Run approved case headings through Sitecheck; save its report.md and browser screenshots in the run folder."""
-    from src.qa_gen.agentic.execute_stage import run_sitecheck
+    """Run approved guest cases through Sitecheck, or use the MCP executor for login and test data."""
+    from src.qa_gen.agentic.execute_stage import run_execute, run_sitecheck
 
     d = _run_dir_arg(run)
+    if auth or fresh_login or test_data:
+        if browsers != "chrome":
+            raise typer.BadParameter("Custom Sitecheck browsers require a guest run without test data.")
+        result = _exec_call(run_execute, d, base_url=url or None, project=project or None,
+                            allow_hosts=tuple(allow_host or ()), only=[o.strip() for o in only.split(",") if o.strip()] or None,
+                            headed=headed, allow_writes=allow_writes, auth=auth or None,
+                            test_data=test_data, fresh_login=fresh_login)
+        _print_execution(result)
+        return
     result = _exec_call(run_sitecheck, d, base_url=url or None, project=project or None,
                         allow_hosts=tuple(allow_host or ()), only=[o.strip() for o in only.split(",") if o.strip()] or None,
                         headed=headed, allow_writes=allow_writes,
@@ -639,6 +648,7 @@ def _ask_lines(label: str, optional: bool = False) -> str:
 
 @app.command("testgen")
 def cmd_testgen(
+    thorough: bool = typer.Option(False, "--thorough", help="Include detailed UI and boundary checks"),
     url: str = typer.Option("", "--url", help="Site under test (asked when missing)"),
     task: str = typer.Option("", "--task", help="What to test (asked when missing)"),
     expected: Optional[str] = typer.Option(None, "--expected", help="The behaviour you expect (asked when missing; '' for none)"),
@@ -696,7 +706,7 @@ def cmd_testgen(
 
     res = _exec_call(run_task_pipeline, project, url, task, expected or "", run_id=run_id or None, out_base=out,
                      test_data=test_data, provider_name=provider, model_name=model, theme=theme or None, report=report,
-                     allow_hosts=tuple(allow_host or ()), probe=probe, _broad=False)
+                     allow_hosts=tuple(allow_host or ()), probe=probe, thorough=thorough, _broad=False)
     if res.get("stopped_after"):
         console.print(f"[red]Stopped after the {res['stopped_after']} stage: {res.get('stop_reason')}. No test cases were "
                       f"written. Run folder: {res['run_dir']}[/red]")

@@ -17,6 +17,22 @@ def runner_dir() -> Path:
     return Path(__file__).resolve().parents[3] / "tools" / "testgen_runner"
 
 
+def probe_command() -> list[str]:
+    """Prefer the project runner. Python Playwright also ships Node and playwright-core."""
+    if shutil.which("node") and (runner_dir() / "node_modules" / "@playwright" / "test").is_dir():
+        return ["node", "probe.mjs"]
+    try:
+        import playwright
+    except ImportError:
+        return ["node", "probe.mjs"]
+    driver = Path(playwright.__file__).resolve().parent / "driver"
+    node = driver / ("node.exe" if os.name == "nt" else "node")
+    module = driver / "package" / "index.mjs"
+    if not node.is_file() or not module.is_file():
+        return ["node", "probe.mjs"]
+    return [str(node), "probe.mjs", "--driver", module.as_uri()]
+
+
 def _browsers_cache() -> Path:
     env = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
     if env:

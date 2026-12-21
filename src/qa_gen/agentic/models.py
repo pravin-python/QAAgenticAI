@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
-RequirementStatus = Literal["cited", "unclear"]
+RequirementStatus = Literal["cited", "unclear", "task_specified"]
 RequirementSource = Literal["task", "code", "change"]
 
 # `{{chars:129}}` in a step value: a made-up text of exactly 129 characters, written by code. A model that has to type a long
@@ -207,7 +207,7 @@ class UiMap(BaseModel):
 # The expected result of every check comes from the task or the KB code (`source` + `ref`), never from the live site.
 # ----------------------------------------------------------------------------------------------------------------------
 CaseType = Literal["functional", "negative", "boundary", "regression", "ui"]
-ASSERTION_KINDS = ("visible", "hidden", "text_contains", "text_equals", "url_contains", "count", "enabled", "disabled",
+ASSERTION_KINDS = ("manual_check", "visible", "hidden", "text_contains", "text_equals", "url_contains", "count", "enabled", "disabled",
                    "attribute", "value", "response_status",
                    # every repeated item's text matches (a filter really filters), and the accessibility checks
                    "each_text_matches", "accessible_name", "focused", "role",
