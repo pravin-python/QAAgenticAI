@@ -597,10 +597,28 @@ def _check_source(a: Assertion, case: TestCase, cx: _Ctx, out: Dict[str, List[An
     missing: List[str] = []
     own: Optional[List[str]] = None
     for f in literal_fragments(expected, a.kind):
+        # "zero product links" is an explicit numeric assertion even when written in words.
+        if (a.kind == "count" and f == "0" and (a.count_op or "eq") == "eq" and not a.negate
+                and re.search(r"\b(?:zero|no)\s+product (?:links|results)\b", text, re.I)
+                and "product" in (a.target or "").lower()):
+            continue
         if has_value(text, f):
             present.append(f)
             continue
         own = case_values(case, cx.data) if own is None else own  # values the case entered itself need no source
+        if a.kind == "url_contains" and f.startswith("q="):
+            from urllib.parse import quote_plus
+            if any(s.action == "fill" and isinstance(s.data, str) and f == "q=" + quote_plus(s.data)
+                   for s in case.steps):
+                own.append(f)
+        # A menu click supplies its label and href, like a selection supplies its value.
+        for o in cx.obligations:
+            if o.id in case.covers and o.data.get("menu_target") and any(
+                    s.action == "click" and s.target == o.data["menu_target"] for s in case.steps):
+                if a.kind == "url_contains":
+                    own.append(o.data["path"].strip("/"))
+                elif a.kind == "text_equals":
+                    own.append(o.data["label"])
         rest = _rest_after_own(f, own, a.kind)
         if rest is None:
             missing.append(f)
@@ -1115,6 +1133,9 @@ def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
             out["problems"].append(_problem(case, "bad_assertion_kind", a.id, f"kind {a.kind!r}: use one of {list(ASSERTION_KINDS)}"))
             continue
         need = []
+        if a.kind == "manual_check":
+            if case.automatable or not a.says.strip():
+                need.append("manual checks need a non-automatable case and an explicit pass criterion")
         if a.kind in VALUE_KINDS and a.kind not in EXPECTED_OPTIONAL and a.expected in (None, "") and a.derived is None:
             need.append("expected (or derived)")
         if a.kind == "role" and a.expected in (None, ""):
@@ -1220,7 +1241,8 @@ def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
         out["problems"].append(_problem(case, "writes_without_cleanup", "case",
                                         "the case writes data: add cleanup steps or use {{unique}} data"))
     _check_data_dependency(case, cx, out)
-    case.expected = [f"{a.id}: {a.says or _say(a)}" for a in case.assertions]
+    case.expected = [f"{a.id}: {a.says or _say(a)}" + (f" (after step {a.after_step})" if a.after_step else "")
+                     for a in case.assertions]
 
 
 def generated_inputs(case: TestCase, data: Optional[Dict[str, Any]] = None) -> List[str]:
@@ -1959,7 +1981,10 @@ def validate_cases(cs: CaseSet, brief: ContextBrief, m: UiMap, repo: RepoAtCommi
         if r.id in reasons:
             continue
         if r.status == "unclear":
-            if not any(c.needs_clarification for c in cs.cases if r.id in c.requirement_ids):
+            planned_flow = any(o.requirement_id == r.id and o.kind == "positive_flow"
+                               for o in cx.obligations)
+            if not any(c.needs_clarification or (planned_flow and c.assertions)
+                       for c in cs.cases if r.id in c.requirement_ids):
                 need_question.append(r.id)
         elif not cov.get(r.id):
             not_covered.append(r.id)
@@ -1983,6 +2008,9 @@ def validate_cases(cs: CaseSet, brief: ContextBrief, m: UiMap, repo: RepoAtCommi
         cs.validation["auto_fixed"] = fixes
     if obligation_report is not None:
         cs.validation["obligations"] = obligation_report
+    from .task_expectations import expectation_gaps
+
+    cs.validation["expectation_gaps"] = expectation_gaps(cs)
     cs.validation["requirement_gaps"] = requirement_gaps(cs, cx)
     cs.validation["ok"] = not out["problems"] and not not_covered and not need_question and not unknown_nc
     return cs
@@ -2017,6 +2045,7 @@ def set_issues(cs: CaseSet, judge: Optional[Dict[str, Any]] = None) -> List[str]
                    "cannot be tested on the site.")
     for r in v.get("unknown_not_covered_ids", []):
         out.append(f"not_covered names {r}, which is not a requirement of the brief.")
+    out.extend(v.get("expectation_gaps") or [])
     for g in v.get("requirement_gaps", []):
         out.append(f"{g['requirement_id']} (code, coverage gap): {g['detail']}")
     if judge:

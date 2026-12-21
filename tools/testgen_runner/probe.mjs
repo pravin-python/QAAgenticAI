@@ -8,9 +8,10 @@
 //   A page may also list `labels`: texts the task quotes ("Shop Now"). For each, the probe says whether the text is on the page as
 //   loaded, how many copies a visitor sees, and what element holds it. This works with no targets at all.
 import fs from 'node:fs';
-import { chromium } from '@playwright/test';
-
-const [inFile, outFile] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const driver = args[0] === '--driver' ? args.splice(0, 2)[1] : null;
+const { chromium } = await import(driver || '@playwright/test');
+const [inFile, outFile] = args;
 const cfg = JSON.parse(fs.readFileSync(inFile, 'utf8'));
 const hosts = new Set((cfg.hosts || []).map((h) => h.toLowerCase()));
 const out = { pages: {}, targets: {}, labels: {} };
@@ -34,7 +35,8 @@ function describeEl(el) {
   const labelled = el.getAttribute('aria-labelledby');
   const byId = labelled ? clean(labelled.split(/\s+/).map((i) => (document.getElementById(i) || {}).textContent || '').join(' ')) : '';
   const img = el.querySelector('img[alt]');
-  const own = el.getAttribute('aria-label') || byId || (tag === 'img' ? el.getAttribute('alt') : '') || el.getAttribute('title')
+  const labels = clean(Array.from(el.labels || [], label => label.textContent || '').join(' '));
+  const own = byId || el.getAttribute('aria-label') || labels || (tag === 'img' ? el.getAttribute('alt') : '') || el.getAttribute('title')
     || el.getAttribute('placeholder') || (img && img.getAttribute('alt')) || '';
   const text = clean(el.innerText || el.textContent);
   const interactive = ['button', 'link', 'textbox', 'checkbox', 'radio', 'combobox', 'searchbox', 'tab', 'menuitem', 'image', 'heading'].includes(role);
@@ -95,7 +97,9 @@ const anyShown = async (loc) => (await shownFlags(loc)).some(Boolean);
 const settle = async (pg) => { await pg.waitForLoadState('load', { timeout: 12000 }).catch(() => {}); await pg.waitForTimeout(1200); };
 const shownWithin = async (loc, ms) => { const end = Date.now() + ms; for (;;) { if (await anyShown(loc)) return true; if (Date.now() >= end) return false; await new Promise((r) => setTimeout(r, 250)); } };
 
-const browser = await chromium.launch({ headless: true });
+// The Python package may be installed without a downloaded Chromium build.
+const channel = driver && !fs.existsSync(chromium.executablePath()) ? 'chrome' : undefined;
+const browser = await chromium.launch({ headless: true, channel });
 try {
   for (const pg of cfg.pages || []) {
     const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });

@@ -147,6 +147,28 @@ def finalize_map(m: UiMap, partial: bool) -> UiMap:
     return m
 
 
+def recover_entry_page(brief, m):
+    """Use the successfully prescanned task URL as a starting point, never as a verified outcome."""
+    from urllib.parse import urlsplit
+    from .models import UiPage
+
+    if m.pages or m.targets or m.stage.get("failed") or brief.mode != "task":
+        return False
+    clues = (brief.kb or {}).get("live_clues") or {}
+    url = urlsplit(brief.url or "")
+    observed = urlsplit(clues.get("url") or "")
+    if not url.hostname or (url.scheme, url.netloc, url.path or "/") != (
+            observed.scheme, observed.netloc, observed.path or "/"):
+        return False
+    path = url.path or "/"
+    if not path.startswith("/") or path.startswith("//") or url.query:
+        return False
+    m.pages.append(UiPage(path=path, requirement_ids=[r.id for r in brief.requirements],
+                          how_to_reach=[f"Open {path}"], note="Entry page confirmed by the live HTML prescan"))
+    m.validation["entry_page_from_prescan"] = path
+    return True
+
+
 def run_explore(run_path: Path, provider_name: Optional[str] = None, model_name: Optional[str] = None,
                 repo_dir: Optional[Path] = None) -> Dict[str, Any]:
     from src.config import get_settings
@@ -164,6 +186,11 @@ def run_explore(run_path: Path, provider_name: Optional[str] = None, model_name:
     if run_dir.is_file():
         run_dir = run_dir.parent
     brief = load_brief(run_dir)
+    from .homepage_probe import PROFILE, entry_map
+
+    if brief.stage.get("profile") == PROFILE:
+        m = entry_map(brief)
+        return {"ui_map": m, "path": str(write_map(m, run_dir)), "run_dir": str(run_dir)}
     kb = brief.kb or {}
     rd = repo_dir or (get_settings().raw_dir / brief.project / "git_mirror")
     repo = RepoAtCommit(rd if rd.exists() else None, kb.get("commit") or "")
@@ -225,5 +252,6 @@ def run_explore(run_path: Path, provider_name: Optional[str] = None, model_name:
     if info.get("stopped_unchanged"):
         stage["stopped_unchanged_after_round"] = info["stopped_unchanged"]
     m.stage = stage
+    recover_entry_page(brief, m)
     m.kb_calls = info.get("kb_calls") or []
     return {"ui_map": m, "path": str(write_map(m, run_dir)), "run_dir": str(run_dir)}

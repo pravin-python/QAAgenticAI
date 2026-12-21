@@ -31,3 +31,4 @@ tree-sitter-php>=0.25.0
 # pip install docling tree-sitter tree-sitter-language-pack
 # Testing:
 pytest>=8.0.0
+playwright>=1.49,<2

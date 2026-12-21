@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from src.qa_gen.agentic.context_checks import _CITE_PARTS, RepoAtCommit, _cite
-from src.qa_gen.agentic.design_checks import (case_issues, issues_for_revision, load_test_data, recheck_obligations,
+from src.qa_gen.agentic.design_checks import (_say, case_issues, issues_for_revision, load_test_data, recheck_obligations,
                                               set_from_output, set_issues, validate_cases, whole_requirement_reasons)
 from src.qa_gen.agentic.explore_stage import load_brief
 from src.qa_gen.agentic.models import CaseSet, ContextBrief, DesignerOutput, NotCovered, TestCase, UiMap
@@ -221,6 +221,16 @@ def _summary_md(cs: CaseSet) -> List[str]:
     out = ["## Summary", "", f"- Cases: {len(cs.cases)} (" + (", ".join(f"{k}: {v}" for k, v in sorted(status.items())) or "none") + ")",
            f"- Requirements: {len(cs.requirements)}; without a case, a question or an accepted reason: "
            f"{', '.join(s.get('requirements_without_a_case') or []) or 'none'}"]
+    for observation in cs.stage.get("observations", []):
+        out.append(f"- Live observation: {observation}")
+    if cs.validation.get("area_coverage"):
+        out += ["", "These are design counts. Browser results are tracked separately.", "",
+                "| Area | Browser candidates | Manual | Gaps |", "|---|---:|---:|---:|"]
+        for row in cs.validation["area_coverage"]:
+            out.append(f"| {_cell(row['Area'])} | {row['Browser candidates']} | {row['Manual']} | {row['Gaps']} |")
+        out.append("")
+    for gap in cs.validation.get("expectation_gaps", []):
+        out.append(f"- Missing expected behaviour: {gap}")
     if s.get("requirements_with_question_only"):
         out.append(f"- Requirements with only a question for a person: {', '.join(s['requirements_with_question_only'])}")
     if cs.obligations:
@@ -298,7 +308,7 @@ def render_md(cs: CaseSet) -> str:
             out += ["", "Expected:", ""]
             for a in c.assertions:
                 when = f" (after step {a.after_step})" if a.after_step else ""
-                out.append(f"- {a.id}: {a.says or a.kind}{when} [{a.source}: {a.ref}]")
+                out.append(f"- {a.id}: {a.says or _say(a)}{when} [{a.source}: {a.ref}]")
         if c.data_generated:
             out.append(f"\nGenerated data (not from the user's test data): {', '.join(c.data_generated)}")
         probs = c.review.get("gate_problems") or []
@@ -364,16 +374,17 @@ def export_cases(run_dir: Path, fmt: str) -> str:
 
 
 def summarize(cs: CaseSet) -> Dict[str, Any]:
-    """A requirement is handled by a candidate case (not necessarily approved yet: that is the user's decision), by a
-    question for a person (`needs_clarification`, gate-clean), or by an accepted `not_covered` reason."""
+    """Report unanswered questions separately from usable cases and accepted exclusions."""
     status: Dict[str, int] = {}
     for c in cs.cases:
         status[c.review.get("status", "?")] = status.get(c.review.get("status", "?"), 0) + 1
     reasons = whole_requirement_reasons(cs.not_covered)
-    questions = {r for c in cs.cases if c.review.get("status") == "needs_clarification" for r in c.requirement_ids}
+    usable = {r for c in cs.cases if not c.needs_clarification and c.assertions
+              and c.review.get("status") not in {"rejected_by_checks", "rejected_by_user"} for r in c.requirement_ids}
+    questions = {r for c in cs.cases if c.needs_clarification for r in c.requirement_ids} - usable
     return {"cases": len(cs.cases), "status": status,
-            "requirements_with_question_only": sorted(r for r, ids in cs.coverage.items() if not ids and r in questions),
-            "requirements_without_a_case": [r for r, ids in cs.coverage.items() if not ids
+            "requirements_with_question_only": sorted(questions),
+            "requirements_without_a_case": [r for r in cs.coverage if r not in usable
                                            and r not in reasons and r not in questions]}
 
 
@@ -425,16 +436,33 @@ def _finish(cs: CaseSet, stage: Dict[str, Any]) -> CaseSet:
             status = "pending_review"
         c.review["status"] = status
     recheck_obligations(cs, None)
-    s = summarize(cs)
     cs.stage = stage
+    refresh_summary(cs)
+    return cs
+
+
+def refresh_summary(cs: CaseSet) -> None:
+    """Recount usable cases after design or a review decision without changing approvals."""
+    s = summarize(cs)
     cs.done_when = {
-        "every_requirement_has_a_case_or_a_reason": not s["requirements_without_a_case"],
+        "every_requirement_has_a_case_or_a_reason": not (s["requirements_without_a_case"]
+                                                        or s["requirements_with_question_only"]),
         "every_case_passes_the_code_gates": not any(c.review.get("gate_problems") for c in cs.cases),
     }
     if (cs.validation or {}).get("obligations") is not None:
         cs.done_when["every_must_obligation_covered_or_explained"] = not cs.validation["obligations"]["not_covered_must"]
+    from .task_expectations import expectation_gaps, expected_text
+
+    if expected_text(cs.task):
+        cs.validation["expectation_gaps"] = expectation_gaps(cs)
+        cs.done_when["no_detected_expectation_gaps"] = (
+            cs.done_when["every_requirement_has_a_case_or_a_reason"] and not cs.validation["expectation_gaps"])
+    if cs.stage.get("profile") == "guest_homepage":
+        from .homepage import area_coverage
+
+        cs.validation["area_coverage"] = rows = area_coverage(cs)
+        cs.done_when["all_requested_areas_designed"] = bool(rows) and not any(row["Gaps"] for row in rows)
     cs.validation["summary"] = s
-    return cs
 
 
 def _content(cs: CaseSet, case_id: str) -> str:
@@ -454,11 +482,10 @@ def content_hash(cs: CaseSet, case_id: str) -> str:
     return hashlib.sha1(_content(cs, case_id).encode("utf-8")).hexdigest()[:16]
 
 
-def _round_score(cs: CaseSet) -> Tuple[int, int]:
-    """(cases the gates leave clean, minus gate problems) of one evaluated round: there is no judge score to break a
-    tie between several designer attempts, so the cleanest round by the gates alone is kept."""
-    clean = sum(1 for c in cs.cases if not c.review.get("gate_problems"))
-    return clean, -len(cs.validation.get("problems") or [])
+def _round_score(cs: CaseSet) -> Tuple[int, int, int]:
+    """Prefer coverage of requested outcomes before rewarding additional cases."""
+    clean = sum(1 for c in cs.cases if not c.review.get("gate_problems") and not c.needs_clarification)
+    return -len(cs.validation.get("expectation_gaps") or []), clean, -len(cs.validation.get("problems") or [])
 
 
 def _case_refs(c: TestCase, problems: List[str]) -> List[str]:
@@ -530,6 +557,12 @@ def run_design(run_path: Path, test_data_path: Optional[Path] = None, provider_n
     provider_name, model_name = stage_provider("designer", provider_name), stage_model("designer", model_name)
     run_dir, brief, m, repo, themes = _setup(run_path, repo_dir)
     test_data = load_test_data(test_data_path)
+    from .homepage_probe import PROFILE
+
+    if brief.stage.get("profile") == PROFILE:
+        from .homepage import design_homepage
+
+        return design_homepage(run_dir, brief, m, repo)
     prov, model = get_provider_registry().resolve_llm_model(provider_name=provider_name, model_name=model_name, fast=False)
     stage: Dict[str, Any] = {
         "n": 3, "name": "Designer", "goal": STAGE_GOAL,
@@ -546,16 +579,38 @@ def run_design(run_path: Path, test_data_path: Optional[Path] = None, provider_n
     ev = prepare_evidence(brief, m, repo, ledger, themes, test_data)
     stage["evidence"] = ev["stats"]
     facts, obligations = ev["facts"], ev["obligations"]
+    from .category_navigation import navigation_design
+    from .explicit_design import explicit_design
+
+    menu = navigation_design(brief, obligations)
+    draft = None
+    if menu:
+        draft, obligations = menu
+        stage["evidence"].update(obligations=len(obligations),
+                                 obligations_by_type={"functional/positive_flow": len(obligations)})
+        stage["done_by"] = "Desktop category menu expansion from the live HTML, checked by the design gates"
+    else:
+        draft = explicit_design(brief, m, obligations)
+        if draft:
+            stage["done_by"] = "User-specified results with live targets, checked by the design gates"
     dropped_rows = list(ev.get("obligations_dropped") or [])
     fact_rows = [f.model_dump(mode="json") for f in facts]
     obligation_rows = [o.model_dump(mode="json") for o in obligations]
     judged_rounds: List[Dict[str, Any]] = []
     evaluated: List[Tuple[int, CaseSet]] = []
 
-    async def evaluate(out: DesignerOutput, rnd: int) -> Tuple[Any, List[str], Dict[str, Any]]:
+    def check_round(out: DesignerOutput, rnd: int) -> Tuple[Any, List[str], Dict[str, Any]]:
         cs = set_from_output(out, brief, m, stage, test_data)
         cs.facts, cs.obligations, cs.obligations_dropped = fact_rows, obligation_rows, dropped_rows
         validate_cases(cs, brief, m, repo, ledger, test_data, facts=facts, obligations=obligations, autofix=True)
+        if draft is not None and not cs.validation["problems"]:
+            # A missing template cannot justify excluding a literal the case now checks.
+            checked = {str(a.expected).lower() for c in cs.cases for a in c.assertions
+                       if a.expected and a.source == "task" and not a.negate}
+            cs.not_ui_testable = [n for n in cs.not_ui_testable if not (
+                any(f"'{value}'" in n.get("item", "").lower() or f'"{value}"' in n.get("item", "").lower()
+                    for value in checked)
+                and any(word in n.get("reason", "").lower() for word in ("template", "locating", "missing code")))]
         evaluated.append((rnd, cs))  # the gated set is kept whatever happens afterward
         by_case: Dict[str, List[str]] = {}
         for p in cs.validation["problems"]:  # what each round's gates found, per case (a count alone hid round 2's)
@@ -569,9 +624,16 @@ def run_design(run_path: Path, test_data_path: Optional[Path] = None, provider_n
         _write_partial(cs, stage, judged_rounds, run_dir, rnd)
         return cs, issues, revision_request(cs, repo, ledger)
 
+    async def evaluate(out: DesignerOutput, rnd: int):
+        return check_round(out, rnd)
+
     try:
-        res, info = design(brief.project, brief, m, test_data, evaluate, provider_name, model_name,
-                           facts=facts, obligations=obligations, excerpts=ev["excerpts"])
+        if draft is not None:
+            res, _, _ = check_round(draft, 1)
+            info = {"rounds": 1, "kb_calls": []}
+        else:
+            res, info = design(brief.project, brief, m, test_data, evaluate, provider_name, model_name,
+                               facts=facts, obligations=obligations, excerpts=ev["excerpts"])
     finally:
         clear_ledger()
         _SCAN_CTX.reset(token)

@@ -27,7 +27,7 @@ from src.qa_gen.agentic.models import Requirement, ResearcherOutput
 from src.retrieval.evidence import code_citation, normalize_path
 
 AGENT_NAME = "testgen_researcher"
-_FENCE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.S)
+_FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
 
 
 def _env_int(name: str, default: int, low: int) -> int:
@@ -224,6 +224,9 @@ def _repair_loop(t: str, max_fixes: int) -> Any:
             return _loads(t)
         except json.JSONDecodeError as e:
             pos, msg = e.pos, e.msg
+            if msg.startswith("Illegal trailing comma") and t[pos:pos+1] == ",":
+                t = t[:pos] + t[pos+1:]
+                continue
             if msg.startswith("Expecting ',' delimiter"):
                 prev = t[:pos].rstrip()
                 if pos < len(t) and t[pos] in '"{[' and prev[-1:] in '}]"0123456789el':

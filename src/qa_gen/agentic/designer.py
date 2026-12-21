@@ -198,7 +198,7 @@ def map_for_prompt(m: UiMap) -> Dict[str, Any]:
     }
 
 
-def _requirement_for_prompt(r: Any, m: UiMap) -> Dict[str, Any]:
+def _requirement_for_prompt(r: Any, m: UiMap, task: str = "") -> Dict[str, Any]:
     """One requirement for the designer. An `unclear` one whose quoted text the live probe found shown on the page is no longer a
     question for a person: the code could not say what happens, but the page has the thing the task names, so it is written as
     `live_confirmed` with the target to check (the obligation planner does the same)."""
@@ -207,7 +207,13 @@ def _requirement_for_prompt(r: Any, m: UiMap) -> Dict[str, Any]:
     d = {"id": r.id, "text": r.text, "task_quote": r.task_quote, "status": r.status, "code": r.code,
          "page_should": r.page_should.model_dump(), "pages": r.pages, "unclear_reason": r.unclear_reason}
     rt = [t for t in m.targets if r.id in t.requirement_ids]
-    if r.live:  # catalogue mode: seen on the live page by the browsing agent (checked by code against the browser's results)
+    from .task_expectations import specified_by_user
+
+    if r.status == "unclear" and specified_by_user(task, r):
+        d.update(status="task_specified", unclear_reason=None,
+                 live_note="The expected result is explicitly specified by the user. Write a test with source task "
+                           "and the exact user quote as ref. Template evidence is unnecessary for that assertion.")
+    elif r.live:  # catalogue mode: seen on the live page by the browsing agent (checked by code against the browser's results)
         d.update(status="live_observed", unclear_reason=None, seen_on_live_page=r.live,
                  live_note="The live page was seen doing this (the browsing agent's record, checked against the browser's results). "
                            "Write an ordinary case from the requirement's own words in the task (`source: \"task\"`, the quote as "
@@ -230,9 +236,16 @@ def design_prompt(brief: ContextBrief, m: UiMap, test_data: Dict[str, Any], fact
     kb = brief.kb or {}
     data = {"data": (test_data or {}).get("data") or {}, "secret_names": (test_data or {}).get("secrets") or []}
     parts = [
+        "Check each distinct outcome in the user's expected behaviour, even when two elements share the same text. "
+        "Use separate assertions for heading, link, URL, price, SKU, stock and enabled state when requested. "
+        "For zero result links assert count eq 0 on the links as well as any requested message. "
+        "Preserve the requested action and submission method. Never replace a search or click with a direct result URL. "
+        "For task_specified requirements, use source task and ref from the Expected behaviour section for literal checks. "
+        "Name semantic targets like the results heading and product links in the results. Include a literal Enter press "
+        "when requested and click the verified opener first for a hidden input.",
         "STAGE 1 OUTPUT (the task and its requirements, with the code behind each):\n"
         + json.dumps({**brief_for_prompt(brief), "requirements": [
-            _requirement_for_prompt(r, m) for r in brief.requirements]}, indent=1, ensure_ascii=False),
+            _requirement_for_prompt(r, m, brief.task) for r in brief.requirements]}, indent=1, ensure_ascii=False),
         "STAGE 2 OUTPUT (the UI map: where and how to reach each thing; never the expected result). A target with "
         "`live.visible` false is on the page but HIDDEN when it loads: start the case with the click in its `navigation` / "
         "`live.reveal` (a click step on the opener) and only then wait for, assert or use the target; `live_labels` lists the texts the task "
