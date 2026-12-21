@@ -1406,8 +1406,13 @@ def build_researcher(project_id: str, log: CallLog, provider_name: Optional[str]
     )
 
 
-def task_prompt(task: str, url: Optional[str], kb: Dict[str, Any]) -> str:
+def task_prompt(task: str, url: Optional[str], kb: Dict[str, Any], site_context: str = "") -> str:
     live = kb.get("live_clues") or {}
+    context_note = (
+        "SITE CONTEXT (written by a person, about the site under test; use it to understand the site and its flows, "
+        "but cite code only from tool results):\n<<<\n" + site_context.strip() + "\n>>>\n\n"
+        if site_context.strip() else ""
+    )
     live_note = ""
     if live:
         live_note = (
@@ -1425,6 +1430,7 @@ def task_prompt(task: str, url: Optional[str], kb: Dict[str, Any]) -> str:
     )
     return (
         f"TASK (written by a person):\n<<<\n{task}\n>>>\n\n"
+        + context_note +
         f"Site under test: {url or '(not given)'}\n"
         + (f"Live storefront theme: {kb['theme']}. A template in this theme (or its parent themes) wins over the same "
            "template in a parent theme or a module: cite the file this theme renders.\n" if kb.get("theme") else "")
@@ -1476,9 +1482,11 @@ def research_task(project_id: str, task: str, url: Optional[str], kb: Dict[str, 
     t0 = time.perf_counter()
 
     best: Dict[str, Optional[ResearcherOutput]] = {"out": None}  # survives a timeout or a failed turn
+    from src.qa_gen.agentic.site_context import load_site_context
+    site_context = load_site_context(project_id)
 
     async def flow(turn: Any) -> Optional[ResearcherOutput]:
-        reply = await turn(task_prompt(task, url, kb))
+        reply = await turn(task_prompt(task, url, kb, site_context))
         out = _parse_or_none(reply, info)
         if out is None:  # one repair turn for unparseable output, with the tools really removed (not only asked)
             force_final(log, "the reply must be the JSON object")

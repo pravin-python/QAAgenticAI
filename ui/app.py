@@ -1608,8 +1608,34 @@ def changes_section(meta: Dict[str, Any]) -> None:
 # ----------------------------------------------------------------------------------------------------------------------
 
 
+def view_site_context(ctx: Dict[str, Any]) -> None:
+    """Free text about the site, saved per project; the researcher reads it on every task run of that project."""
+    from src.qa_gen.agentic.site_context import estimated_tokens, load_site_context, save_site_context, WARN_TOKENS
+
+    project = ctx["project"]
+    st.subheader(f"Site context · {project}")
+    st.caption("Describe the site in your own words: its pages, flows, rules, roles, quirks. It is added to the "
+               "requirements prompt for every task run of this project. No length limit here.")
+    key = f"site_context_{project}"
+    if key not in st.session_state:
+        st.session_state[key] = load_site_context(project)
+    text = st.text_area("Site context", key=key, height=420, label_visibility="collapsed",
+                        placeholder="Example: The store sells outdoor gear. Guests can check out without an account. "
+                                    "Free shipping starts at 75 EUR. Returns are accepted for 30 days.")
+    tokens = estimated_tokens(text)
+    if tokens > WARN_TOKENS:
+        st.warning(f"About {tokens:,} tokens (estimate). This may be more than the researcher model can read; the run "
+                   "may fail. Shorten the text if that happens.")
+    else:
+        st.caption(f"About {tokens:,} tokens (estimate) · {len(text):,} characters")
+    if st.button("Save site context", type="primary", key=f"save_{key}"):
+        save_site_context(project, text)
+        st.success("Saved. Runs started from now on use this text." if text.strip()
+                   else "Cleared. Runs started from now on use no site context.")
+
+
 def page_tasks() -> None:
-    t_run, t_cases, t_report = st.tabs(["Start a run", "Cases", "Report"])
+    t_run, t_cases, t_context, t_report = st.tabs(["Start a run", "Cases", "Site context", "Report"])
     with t_run:
         if ctx["project"]:
             view_projects(ctx)
@@ -1617,6 +1643,11 @@ def page_tasks() -> None:
             st.info("No project yet. Add one on the Projects page.")
     with t_cases:
         view_cases(ctx)
+    with t_context:
+        if ctx["project"]:
+            view_site_context(ctx)
+        else:
+            st.info("No project yet. Add one on the Projects page.")
     with t_report:
         view_report(ctx)
 
