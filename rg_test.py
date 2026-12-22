@@ -5,6 +5,7 @@ tools against data/raw/mycarspares/git_mirror until it can cite file:line eviden
 
     venv/bin/python rg_test.py "how are TikTok orders repaired?"
     venv/bin/python rg_test.py -v --no-vendor "where is the checkout totals collector?"
+    venv/bin/python rg_test.py --mode test "how can an automation script test add to cart?"
 """
 from __future__ import annotations
 
@@ -35,7 +36,7 @@ NOISE_GLOBS = ["!var/**", "!generated/**", "!pub/static/**", "!pub/media/**", "!
 VENDOR_GLOB = "!vendor/**"
 SECRET_NAME_RE = re.compile(r"(^|/)(auth\.json|\.env[^/]*|app/etc/env\.php|[^/]+\.(pem|key))$")
 
-SYSTEM_PROMPT = """You answer questions about a Magento 2 e-commerce codebase (mycarspares).
+INVESTIGATION_PROMPT = """You answer questions about a Magento 2 e-commerce codebase (mycarspares).
 You cannot see the code directly; use the tools to search and read it. Be thorough: the first
 file you find is rarely the whole story. Your job is to map every code path that affects the answer.
 
@@ -65,18 +66,67 @@ How to investigate (do all that apply before answering):
 3. Verify, don't assume: never claim a template/class is used for a route without reading the layout
    or wiring that connects them. Read the file around each match before relying on it.
 4. Before answering, ask yourself which branches you have not opened yet, and open them.
+"""
 
-Final answer: direct and well structured. Cite every claim as path:line (relative to the repo root).
-Note conditions (config flags, theme, module enabled) that change behaviour. If the code doesn't settle
-something (e.g. a value stored only in the database), say so. Never invent code, ids or URLs."""
+# Per-mode extra investigation focus and final-answer format, appended to INVESTIGATION_PROMPT.
+ANSWER_FORMATS = {
+    "dev": """
+Final answer (for a developer): direct and well structured. Cite every claim as path:line (relative to
+the repo root). Note conditions (config flags, theme, module enabled) that change behaviour. If the code
+doesn't settle something (e.g. a value stored only in the database), say so. Never invent code, ids or URLs.""",
+
+    "test": """
+This question comes from testing. The answer is read by a manual tester or by an LLM that drives a real
+browser (Playwright): it clicks, types, reads visible text and inspects the DOM. It cannot use code
+internals (plugins, controllers, class names, JS widget names, events), so use those only to work out
+what the user sees.
+
+Extra investigation focus:
+- For every user action, find what appears on screen next: popups/modals and their text and buttons,
+  messages, loading states (button text changes, spinners), redirects, counters or totals that change.
+  Read the template or JS that renders it.
+- Use only selectors from templates that actually render on that page (check the layout handle and theme
+  overrides), and check they are unique there: forms and blocks in the header/footer or popups on every
+  page can reuse the same id.
+- If templates or JS branch on viewport width (mobile vs desktop) or on admin config, cover each variant.
+
+Final answer format (markdown):
+1. **Where**: page(s) and URL(s) to open, and any preconditions (logged in, item in cart, viewport).
+2. **Steps**: numbered. Each step = action (what to click/type, with selector and visible label) ->
+   expected result on screen (visible text, element that appears or changes, URL).
+3. **Checks**: assertions to make, with selector and expected text/state.
+4. **Variants and negative cases**: empty states, validation errors, mobile vs desktop, config-dependent
+   behaviour. When behaviour depends on admin config the tester cannot see, give the visible cue that tells
+   which variant is live (e.g. "if a popup with X appears ... otherwise ...").
+5. **Selectors**: table of purpose | selector | visible text | notes. Prefer ids and stable classes.
+6. **Evidence**: short list of path:line for the templates/JS the above comes from.
+Leave out code internals that do not change what the tester does or sees. Never invent ids, text or URLs;
+if something is not settled by the code, say so in one line.""",
+}
 
 REVIEW_PROMPT = """Before I accept this answer, review it critically:
 - Which claims are not backed by a file you actually read? Verify them now.
 - Which branches did you not follow? Check theme overrides (app/design, including parent themes),
   di.xml preferences/plugins, observers, layout handles, JS/Knockout templates, and the vendor/
   base implementation where relevant.
-- Is there anything the question asks that you have not answered?
-Use the tools to fill the gaps, then give your complete, corrected final answer (not a diff)."""
+- Is there anything the question asks that you have not answered?"""
+
+REVIEW_EXTRAS = {
+    "dev": "",
+    "test": """
+- For every action, did you say what appears on screen next (popup, message, loading text, redirect,
+  count change)? If not, find the template/JS that renders it.
+- Is every selector from a template that renders on that page, and unique on it (header/footer/popup
+  forms often reuse ids)?
+- Did you cover mobile vs desktop and config-dependent variants, with a visible cue for each?
+- Remove code internals the tester cannot act on.""",
+}
+
+REVIEW_SUFFIX = """
+Use the tools to fill the gaps. Then reply with ONLY the complete, corrected final answer in the required
+format: no review notes, no list of what you changed."""
+
+MODES = tuple(ANSWER_FORMATS)
 
 TOOLS = [
     {
@@ -225,8 +275,14 @@ def _strip_reasoning(text: str) -> str:
 
 def ask(question: str, model: str | None = None, max_turns: int = 500,
         include_vendor: bool = True, verbose: bool = False, review: bool = True,
-        review_turns: int = 10) -> str:
-    """Answer a question about the mycarspares codebase using rg-backed tool calls."""
+        review_turns: int = 10, mode: str = "dev") -> str:
+    """Answer a question about the mycarspares codebase using rg-backed tool calls.
+
+    mode="dev" answers with code paths and citations; mode="test" answers with steps, visible results
+    and selectors for a manual tester or a browser-driving LLM.
+    """
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
     load_dotenv(PROJECT_DIR / ".env")
     api_key = os.getenv("NVIDIA_API_KEY")
     if not api_key:
@@ -238,7 +294,7 @@ def ask(question: str, model: str | None = None, max_turns: int = 500,
     client = OpenAI(base_url=NVIDIA_API_BASE, api_key=api_key)
     tools = CodeTools(CODE_ROOT, include_vendor=include_vendor)
     messages: list[dict] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": INVESTIGATION_PROMPT + ANSWER_FORMATS[mode]},
         {"role": "user", "content": question},
     ]
 
@@ -249,7 +305,7 @@ def ask(question: str, model: str | None = None, max_turns: int = 500,
         last = turn == limit
         if last:
             messages.append({"role": "user", "content": "Search budget exhausted. Give your final answer now "
-                                                        "from the evidence gathered, with path:line citations."})
+                                                        "from the evidence gathered, in the required format."})
         resp = client.chat.completions.create(
             model=model,
             messages=messages,
@@ -269,7 +325,7 @@ def ask(question: str, model: str | None = None, max_turns: int = 500,
                     print(f"[turn {turn}] draft answer ({len(answer)} chars) -> review round "
                           f"(+{review_turns} turns)", file=sys.stderr)
                 messages.append({"role": "assistant", "content": answer})
-                messages.append({"role": "user", "content": REVIEW_PROMPT})
+                messages.append({"role": "user", "content": REVIEW_PROMPT + REVIEW_EXTRAS[mode] + REVIEW_SUFFIX})
                 continue
             return answer
 
@@ -298,12 +354,14 @@ def main() -> None:
     parser.add_argument("--no-vendor", action="store_true", help="Exclude vendor/ (Magento core, libs)")
     parser.add_argument("--no-review", action="store_true", help="Skip the self-review round")
     parser.add_argument("--review-turns", type=int, default=10, help="Extra turns for the self-review round")
+    parser.add_argument("--mode", choices=MODES, default="dev",
+                        help="dev: code paths with citations; test: steps, visible results and selectors")
     parser.add_argument("-v", "--verbose", action="store_true", help="Print each tool call to stderr")
     args = parser.parse_args()
     console = Console()
     console.print(Markdown(ask(" ".join(args.question), model=args.model, max_turns=args.max_turns,
               include_vendor=not args.no_vendor, verbose=args.verbose, review=not args.no_review,
-              review_turns=args.review_turns)))
+              review_turns=args.review_turns, mode=args.mode)))
 
 
 if __name__ == "__main__":
