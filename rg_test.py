@@ -26,7 +26,7 @@ from rich.console import Console
 from rich.markdown import Markdown
 
 PROJECT_DIR = Path(__file__).resolve().parent
-PROJECT_ID = "mycarspares"
+PROJECT_ID = "magento"
 CODE_ROOT = (PROJECT_DIR / f"data/raw/{PROJECT_ID}/git_mirror").resolve()
 TESTGEN_CONFIG = PROJECT_DIR / "testgen.yaml"  # projects.<id>.theme = the live storefront theme
 NVIDIA_API_BASE = "https://integrate.api.nvidia.com/v1"
@@ -43,7 +43,7 @@ NOISE_GLOBS = ["!var/**", "!generated/**", "!pub/static/**", "!pub/media/**", "!
 VENDOR_GLOB = "!vendor/**"
 SECRET_NAME_RE = re.compile(r"(^|/)(auth\.json|\.env[^/]*|app/etc/env\.php|[^/]+\.(pem|key))$")
 
-INVESTIGATION_PROMPT = """You answer questions about a Magento 2 e-commerce codebase (mycarspares).
+INVESTIGATION_PROMPT = """You answer questions about a Magento 2 e-commerce codebase .
 You cannot see the code directly; use the tools to search and read it. Be thorough: the first
 file you find is rarely the whole story. Your job is to map every code path that affects the answer.
 
