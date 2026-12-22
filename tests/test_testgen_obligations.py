@@ -145,8 +145,9 @@ def test_unclear_and_change_mode_requirements():
              "changed": {"file": "t.phtml", "lines": "3-4", "diff": {"added": ["New label"], "removed": ["Old label"]}}}]
     obls = _plan(reqs=reqs, m={"targets": []}, facts=[_fact("F1", "label", "New label", ["R2"], cite=f"t.phtml:3-3@{C}")],
                  mode="change")
-    assert [o.kind for o in obls if o.requirement_id == "R1"] == ["needs_clarification"]
-    reg = [o for o in obls if o.kind == "changed_behaviour"][0]
+    assert "needs_clarification" not in [o.kind for o in obls]  # an unclear requirement is never a question
+    assert "positive_flow" in [o.kind for o in obls if o.requirement_id == "R1"]
+    reg = [o for o in obls if o.kind == "changed_behaviour" and o.requirement_id == "R2"][0]
     assert reg.type == "regression" and reg.level == "must" and reg.fact_ids == ["F1"]
     assert "+ New label" in reg.hints and "- Old label" in reg.hints
 
@@ -482,7 +483,7 @@ def test_an_unclear_requirement_whose_quoted_text_the_live_probe_found_is_planne
     kinds = [o.kind for o in plan(brief, UiMap(run_id="r", project="p", kb={}, stage={}, targets=[t]), [])]
     assert "needs_clarification" not in kinds and "positive_flow" in kinds
     plain = [o.kind for o in plan(brief, UiMap(run_id="r", project="p", kb={}, stage={}, targets=[]), [])]
-    assert plain == ["needs_clarification"]
+    assert "needs_clarification" not in plain and "positive_flow" in plain
 
 
 def test_main_mode_plans_only_core_flows_and_skips_noise_obligations():

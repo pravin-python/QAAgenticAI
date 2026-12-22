@@ -101,8 +101,60 @@ def normalize_not_covered(data: Any, obligations: Optional[Dict[str, str]] = Non
     return {**data, "not_covered": entries}
 
 
+def validate_leniently(data: Dict[str, Any]) -> DesignerOutput:
+    """DesignerOutput.model_validate that does not lose a whole answer for one bad element. A reply of 20,000 characters failed
+    on a single assertion that was written in the shape of a step (no `kind`); everything else in it was fine. Each element the
+    schema rejects (an assertion, a step, a data item) is dropped, or the whole case when the fault is in the case itself, and
+    the rest is validated again. What was dropped is logged; the gates then report a case left without checks, so the
+    revision turn can write it again. Nothing is invented. Raises the last error when nothing can be kept."""
+    import logging
+
+    from pydantic import ValidationError
+
+    data = json.loads(json.dumps(data))  # a private copy: the repair edits it
+    dropped: List[str] = []
+    for _ in range(60):
+        try:
+            out = DesignerOutput.model_validate(data)
+            if dropped:
+                logging.getLogger(__name__).warning("designer reply: dropped %d invalid element(s): %s", len(dropped), "; ".join(dropped[:8]))
+            return out
+        except ValidationError as e:
+            fixed = False
+            for err in e.errors():
+                loc = list(err["loc"])
+                if not loc or loc[0] != "cases" or len(loc) < 2 or not isinstance(loc[1], int):
+                    continue
+                cases = data.get("cases")
+                if not isinstance(cases, list) or loc[1] >= len(cases):
+                    continue
+                # the deepest list element on the path is what to drop (an assertion / step), else the case
+                cut = None
+                for depth in range(len(loc) - 1, 1, -1):
+                    if isinstance(loc[depth], int):
+                        cut = depth
+                        break
+                try:
+                    if cut is not None:
+                        node = cases[loc[1]]
+                        for part in loc[2:cut]:
+                            node = node[part]
+                        node.pop(loc[cut])
+                        dropped.append(f"case {loc[1] + 1} {'.'.join(str(x) for x in loc[2:cut + 1])}: {err['msg']}")
+                    else:
+                        dropped.append(f"case {loc[1] + 1}: {err['msg']}")
+                        cases.pop(loc[1])
+                    fixed = True
+                    break  # indexes moved: validate again before touching the next error
+                except (KeyError, IndexError, TypeError, AttributeError):
+                    continue
+            if not fixed:
+                raise
+    return DesignerOutput.model_validate(data)
+
+
 def parse_output(text: str, obligations: Optional[Dict[str, str]] = None) -> DesignerOutput:
-    return DesignerOutput.model_validate(normalize_not_covered(extract_json(text), obligations))
+    return validate_leniently(normalize_not_covered(extract_json(text), obligations))
 
 
 def parse_patch(text: str, obligations: Optional[Dict[str, str]] = None) -> Tuple[DesignerOutput, List[str]]:
@@ -110,7 +162,7 @@ def parse_patch(text: str, obligations: Optional[Dict[str, str]] = None) -> Tupl
     data = extract_json(text)
     drop = data.get("drop") or data.get("remove") or []
     data = normalize_not_covered({**data, "cases": data.get("cases") or []}, obligations)
-    return DesignerOutput.model_validate(data), [str(x).strip() for x in (drop if isinstance(drop, list) else [drop])]
+    return validate_leniently(data), [str(x).strip() for x in (drop if isinstance(drop, list) else [drop])]
 
 
 def build_designer(project_id: str, log: CallLog, provider_name: Optional[str] = None, model_name: Optional[str] = None) -> Any:
@@ -209,10 +261,11 @@ def _requirement_for_prompt(r: Any, m: UiMap, task: str = "") -> Dict[str, Any]:
     rt = [t for t in m.targets if r.id in t.requirement_ids]
     from .task_expectations import specified_by_user
 
-    if r.status == "unclear" and specified_by_user(task, r):
+    if r.status == "unclear" and not r.live and not _shown_live(rt):
         d.update(status="task_specified", unclear_reason=None,
-                 live_note="The expected result is explicitly specified by the user. Write a test with source task "
-                           "and the exact user quote as ref. Template evidence is unnecessary for that assertion.")
+                 live_note="The task states this behaviour and the code does not contradict it. Write an ordinary case with source "
+                           "task and the task's own words as ref; use a manual_check assertion for what the browser cannot "
+                           "measure. NEVER ask a question and never set needs_clarification.")
     elif r.live:  # catalogue mode: seen on the live page by the browsing agent (checked by code against the browser's results)
         d.update(status="live_observed", unclear_reason=None, seen_on_live_page=r.live,
                  live_note="The live page was seen doing this (the browsing agent's record, checked against the browser's results). "
@@ -295,8 +348,8 @@ def revision_prompt(issues: List[str]) -> str:
         "The checker (code gates) found these problems in your test cases:\n- "
         + "\n- ".join(issues)
         + "\n\nFix them: read the code you need, then reply with the COMPLETE corrected JSON object only (all cases, not "
-          "just the changed ones). Where neither the task nor the code says what should happen, set needs_clarification "
-          "with the question instead of guessing. Drop a case you cannot fix and say why in `not_covered` if its "
+          "just the changed ones). Where neither the task nor the code says what should happen, write a manual_check "
+          "assertion quoting the task instead of asking a question (never set needs_clarification). Drop a case you cannot fix and say why in `not_covered` if its "
           "requirement is left without a case."
     )
 
@@ -325,7 +378,7 @@ def targeted_revision_prompt(revision: Dict[str, Any], notes: Optional[Sequence[
                "add, or to replace the entry with the same requirement_id and obligation_id], \"drop\": [ids of failing "
                "cases you remove, or the requirement id / obligation id of a not_covered entry you withdraw]}. Use "
                "`\"fact\": \"<id>\"` to assert a harvested fact. Read code only for what is not shown here. "
-               "Where neither the task nor the code says what should happen, set needs_clarification instead of guessing.")
+               "Where neither the task nor the code says what should happen, write a manual_check assertion quoting the task; never set needs_clarification.")
     return "\n\n".join(out)
 
 

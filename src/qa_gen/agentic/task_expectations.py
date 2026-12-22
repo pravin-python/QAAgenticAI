@@ -47,7 +47,9 @@ def expectation_gaps(cs):
         value = match[1].strip()
         before = expected[:match.start()]
         context = re.split(r'[.;,\n"]|\band\b', before, flags=re.I)[-1].lower()
-        if not value or re.search(r"\b(?:not|without|unless|when|if|enter|type|click|select|never)\b", context):
+        if not value or re.search(r"<[^<>]+>|\{[^{}]+\}", value):  # a template ("You added <product name> ...") is not a literal to find
+            continue
+        if re.search(r"\b(?:not|without|unless|when|if|enter|type|click|select|never)\b", context):
             continue
         if re.search(r"\b(?:heading|title)\b", context):
             scope = "heading"
@@ -62,7 +64,7 @@ def expectation_gaps(cs):
         else:
             continue
         for a in assertions:
-            target = (a.target or "").lower()
+            target = f"{a.target or ''} {a.locator or ''}".lower()  # a target id (T7) says nothing: its locator names the element
             if scope == "URL":
                 if a.kind == "url_contains" and a.expected == value:
                     break

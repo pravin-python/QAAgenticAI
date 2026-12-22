@@ -366,17 +366,17 @@ def test_a_non_schema_kind_word_is_coerced_not_rejected():
     assert out.targets[0].kind == "form" and out.targets[1].kind == "field" and out.targets[1].locator_basis == "css"
 
 
-def test_an_unrecognized_kind_still_fails_validation_rather_than_being_guessed():
-    with pytest.raises(Exception):
-        ex.parse_output(json.dumps({"targets": [
+def test_an_unrecognized_kind_becomes_the_generic_element_not_a_failed_run():
+    out = ex.parse_output(json.dumps({"targets": [
             {"id": "T1", "requirement_ids": ["R1"], "page": "/", "kind": "frobnicator", "locator": "page.locator('#f')", "code": ["a:1@abc1234567"]},
-        ]}))
+    ]}))
+    assert out.targets[0].kind == "element"
 
 
 def test_explorer_repair_turn_tells_the_model_the_actual_schema_error(monkeypatch):
     # The generic "that wasn't valid JSON, retry" prompt is exactly what let a weak model repeat its own bad answer
     # verbatim (kind:"fieldset" twice in a row, seen live). The repair turn must carry the parser's real error.
-    bad = json.dumps({"targets": [{"id": "T1", "requirement_ids": ["R1"], "page": "/", "kind": "frobnicator",
+    bad = json.dumps({"targets": [{"id": "T1", "requirement_ids": ["R1"], "frobnicator": "page-missing",
                                   "locator": "page.locator('#x')", "code": ["a:1@abc1234567"]}]})
     good = json.dumps({"targets": [{"id": "T1", "requirement_ids": ["R1"], "page": "/", "locator": "page.locator('#x')",
                                    "code": ["a:1@abc1234567"]}]})
@@ -394,7 +394,7 @@ def test_explorer_repair_turn_tells_the_model_the_actual_schema_error(monkeypatc
     monkeypatch.setattr(ex, "_run", fake_run)
     out, info = ex.explore("p", _brief(), lambda o: [])
     assert out.targets[0].locator == "page.locator('#x')"
-    assert "frobnicator" in prompts[1] and "Reply with ONLY" in prompts[1]
+    assert "page" in prompts[1] and "Reply with ONLY" in prompts[1]
 
 
 def test_stage_runner_writes_ui_map_next_to_requirements(repo, tmp_path, monkeypatch):
@@ -946,3 +946,22 @@ def test_a_missing_file_whose_name_fits_no_cited_file_stays_a_dropped_citation(r
          "code": [f"app/design/frontend/V/child/Magento_Theme/templates/other.xml:4-5@{C}"]}]})
     m = validate_ui_map(map_from_output(out, brief, {}), brief, repo, None, ["V/child"])
     assert m.validation["targets_rejected"] and not m.targets
+
+
+def test_an_unknown_target_kind_never_fails_the_whole_map():
+    from src.qa_gen.agentic.explorer import parse_output
+
+    out = parse_output('{"targets": [{"id": "T1", "page": "/", "kind": "h1", "name": "heading"}, '
+                       '{"id": "T2", "page": "/", "kind": "btn-primary", "locator_basis": "magic"}]}')
+    assert [t.kind for t in out.targets] == ["element", "button"] and out.targets[1].locator_basis == "unknown"
+
+
+def test_a_failed_explorer_does_not_stop_the_run_when_the_entry_page_is_known():
+    from types import SimpleNamespace
+
+    from src.qa_gen.agentic.pipeline import stage_stop_reason
+
+    page = SimpleNamespace(stage={"failed": "no JSON"}, targets=[], pages=[object()])
+    assert stage_stop_reason("explore", {"ui_map": page}) is None
+    nopage = SimpleNamespace(stage={"failed": "no JSON"}, targets=[], pages=[])
+    assert "failed" in stage_stop_reason("explore", {"ui_map": nopage})

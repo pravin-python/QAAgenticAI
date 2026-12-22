@@ -130,6 +130,34 @@ def _loads(text: str) -> Any:
     return json.loads(text, strict=False)
 
 
+_TOOL_MARKUP = re.compile(r"</?(?:function|tool_call|tool_response|parameter)\b[^>]*>", re.I)
+
+
+def _drop_cut_tail(t: str) -> str:
+    """A reply cut off in the middle of a value: the text up to the last element that was completed, with the open brackets
+    closed. Nothing is invented: the half-written element is dropped. Returns `t` when no element was completed."""
+    stack, last, in_str, esc = [], None, False, False
+    for i, ch in enumerate(t):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]" and stack:
+            stack.pop()
+            last = (i, list(stack))
+    if last is None or (not stack and not in_str):
+        return t
+    i, open_ = last
+    return t[:i + 1].rstrip().rstrip(",") + "".join(reversed(open_))
+
+
 def extract_json(text: str) -> Dict[str, Any]:
     """The JSON object in a model reply: a ```json fence, else the outermost {...}. Raises ValueError."""
     t = (text or "").strip()
@@ -137,14 +165,22 @@ def extract_json(text: str) -> Dict[str, Any]:
     if m:
         t = m.group(1)
     else:
-        start, end = t.find("{"), t.rfind("}")
-        if start < 0 or end <= start:
+        start = t.find("{")
+        if start < 0:
             raise ValueError("no JSON object in the reply")
-        t = t[start:end + 1]
+        # a model sometimes writes tool-call markup in the middle of its answer (`</function></tool_call>`) and stops: what
+        # follows is not JSON, and what came before is a reply cut off, which repair_json closes (no value is invented)
+        cut = _TOOL_MARKUP.search(t, start)
+        if cut:
+            t = t[:cut.start()]
+        end = t.rfind("}")
+        t = t[start:end + 1] if end > start and not cut else t[start:]
     try:
         data = _loads(t)
     except json.JSONDecodeError as first:
-        fixed = repair_json(t)  # a long reply often has one missing comma or an unescaped quote: fix that, not the whole answer
+        fixed = repair_json(t)
+        if fixed is None:
+            fixed = repair_json(_drop_cut_tail(t))  # a reply cut off inside a value: keep the elements that were completed
         if fixed is None:
             # say where and show the text there: the error alone ("Expecting ',' delimiter: line 83 column 17") tells
             # neither the model (in the repair turn) nor a person (in parse_errors) what to change
@@ -1419,7 +1455,12 @@ def task_prompt(task: str, url: Optional[str], kb: Dict[str, Any]) -> str:
             + json.dumps({k: v for k, v in live.items() if v not in (None, [], {})}, indent=1, ensure_ascii=False)
             + "\n\n"
         )
-    scope_note = (
+    list_note = (
+        "LISTS IN THE TASK: when the task lists areas to cover (a numbered or bulleted checklist) and/or gives expected behaviour, "
+        "every listed area and every distinct expected behaviour is a requirement of its own (quote it in `task_quote`); do not merge "
+        "two areas into one requirement and do not drop an area because no code was found for it.\n\n"
+    )
+    scope_note = list_note + (
         "SCOPE: MAIN FLOWS ONLY. Group small UI details (placeholders, button labels, JS init attributes, internal config "
         "settings) into the main user-facing flow requirements (keep them inside `page_should`), rather than splitting them "
         "into separate micro-requirements. Produce as many requirements as the feature's main user behaviours require.\n\n"

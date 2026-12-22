@@ -611,10 +611,10 @@ def _check_source(a: Assertion, case: TestCase, cx: _Ctx, out: Dict[str, List[An
             if any(s.action == "fill" and isinstance(s.data, str) and f == "q=" + quote_plus(s.data)
                    for s in case.steps):
                 own.append(f)
-        # A menu click supplies its label and href, like a selection supplies its value.
+        # A menu click (or a choice in a dropdown) supplies its label and href / query value.
         for o in cx.obligations:
             if o.id in case.covers and o.data.get("menu_target") and any(
-                    s.action == "click" and s.target == o.data["menu_target"] for s in case.steps):
+                    s.action in ("click", "select") and s.target == o.data["menu_target"] for s in case.steps):
                 if a.kind == "url_contains":
                     own.append(o.data["path"].strip("/"))
                 elif a.kind == "text_equals":
@@ -1220,21 +1220,21 @@ def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
     case.trace.ui_target_ids = used_targets
 
     if case.needs_clarification:
-        from src.qa_gen.agentic.obligations import _shown_live
-
-        for rid in case.requirement_ids:
-            rt = [t for t in cx.m.targets if rid in t.requirement_ids]
-            live = [t.id for t in rt if "found by the live probe from the text" in (t.note or "")]
-            if live and _shown_live(rt):
-                out["problems"].append(_problem(case, "clarification_but_live_confirmed", "case",
-                                                f"{rid}: the live page shows the text the task quotes (target {', '.join(live)}), so there "
-                                                "is something to check against the task's own words: write an ordinary case on that target "
-                                                "(`source: task`, the quote as `ref`) instead of asking; the code's doubt is about the KB, "
-                                                "not about this site"))
-                break
+        # No case is left as an open question: it becomes a written pass criterion quoting what the task says about the
+        # requirement, which the person reviewing the case judges (nobody has to answer anything).
+        quotes = [cx.req[r].task_quote or cx.req[r].text for r in case.requirement_ids if r in cx.req]
+        quote = next((q for q in quotes if q), "")
+        said = re.sub(r"^R\d+\.needs_clarification\.\d+:\s*", "", case.needs_clarification).strip()
+        case.needs_clarification = None
         case.automatable = False
-    elif not case.assertions:
-        out["problems"].append(_problem(case, "nothing_checked", "case", "no assertion and no needs_clarification question"))
+        if not case.assertions:
+            case.assertions = [Assertion(kind="manual_check", target="Behaviour stated by the task",
+                                         says=f"The page behaves as the task states: {quote or said}"[:400], source="task", ref=quote or said)]
+            if case.assertions[0].ref and not task_span(case.assertions[0].ref, cx.brief.task):
+                case.assertions[0].ref = ""
+        case.review["note"] = "written as a pass criterion for the reviewer, not as a question"
+    if not case.assertions:
+        out["problems"].append(_problem(case, "nothing_checked", "case", "no assertion: write a manual_check quoting the task when nothing is measurable"))
 
     if case.writes_data and not case.cleanup and not any(m.group(3) in ("unique", "run_id") for s in case.steps
                                                          for m in PLACEHOLDER.finditer(str(s.data or ""))):
@@ -1958,6 +1958,22 @@ def validate_cases(cs: CaseSet, brief: ContextBrief, m: UiMap, repo: RepoAtCommi
     if autofix:
         for case in cs.cases:
             _autofix_case(case, cx, out)
+    if autofix:
+        # a case with the same steps and checks as an earlier one adds nothing: it is merged into the first (its requirements and
+        # obligations are kept on it) instead of costing a revision round; the designer padded a 10-case set with 4 copies
+        first: Dict[str, Any] = {}
+        kept = []
+        for case in cs.cases:
+            sig = _signature(case)
+            if case.steps and sig in first:
+                keep = first[sig]
+                keep.requirement_ids = list(dict.fromkeys([*keep.requirement_ids, *case.requirement_ids]))
+                keep.covers = list(dict.fromkeys([*keep.covers, *case.covers]))
+                out["warnings"].append(_problem(case, "auto_fixed:duplicate_case", "case", f"merged into {keep.id}, which has the same steps and checks"))
+                continue
+            first.setdefault(sig, case)
+            kept.append(case)
+        cs.cases = kept
     sigs: Dict[str, str] = {}
     for case in cs.cases:
         _check_case(case, cx, out)

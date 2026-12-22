@@ -21,7 +21,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 import pandas as pd
@@ -1119,19 +1119,48 @@ def view_cases(ctx: Dict[str, Any]) -> None:
 # ----------------------------------------------------------------------------------------------------------------------
 # view 3: report
 # ----------------------------------------------------------------------------------------------------------------------
+GALLERY_COLUMNS = 3
+GALLERY_VISIBLE = 6  # tiles in view by default (2 rows of 3); the rest are reached by scrolling
+
+
+@st.dialog("Screenshot", width="large")
+def _show_full_screenshot(path: str, caption: str) -> None:
+    st.caption(caption)
+    st.image(path, width="stretch")
+
+
+def _screenshot_gallery(items: List[Tuple[str, str]], key: str) -> None:
+    """Tiles of (path, caption), 3 per row. The box shows the first 6 and scrolls for more; a tile's button opens the full image."""
+    if not items:
+        return
+    rows = -(-len(items) // GALLERY_COLUMNS)
+    visible_rows = GALLERY_VISIBLE // GALLERY_COLUMNS
+    box = st.container(height=420 if rows > visible_rows else "content", border=True)
+    with box:
+        for r in range(rows):
+            cols = st.columns(GALLERY_COLUMNS)
+            for c in range(GALLERY_COLUMNS):
+                i = r * GALLERY_COLUMNS + c
+                if i >= len(items):
+                    break
+                path, caption = items[i]
+                with cols[c]:
+                    st.image(path, caption=caption, width="stretch")
+                    if st.button("Open full view", key=f"{key}-{i}", width="stretch"):
+                        _show_full_screenshot(path, caption)
+
+
 def _render_screenshots(d: Path, case: Dict[str, Any], case_id: str) -> None:
-    """Show a case's screenshots: the final one, then the per-step ones (paths in `evidence` are relative to the run folder)."""
+    """Show a case's screenshots as tiles: the final one, then the per-step ones (paths in `evidence` are relative to the run folder)."""
     ev = case.get("evidence") or {}
     final = ev.get("screenshot")
     step_shots = ev.get("step_screenshots") or {}
+    items: List[Tuple[str, str]] = []
     if final and (d / final).is_file():
-        st.image(str(d / final), caption=f"{case_id} at the end of the run")
+        items.append((str(d / final), f"{case_id} at the end of the run"))
     keys = sorted(step_shots, key=lambda x: int(x) if str(x).isdigit() else 9999)
-    shown = [(k, d / step_shots[k]) for k in keys if (d / step_shots[k]).is_file()]
-    if shown:
-        with st.expander(f"Step screenshots ({len(shown)})"):
-            for k, p in shown:
-                st.image(str(p), caption=f"{case_id} · step {k}")
+    items += [(str(d / step_shots[k]), f"{case_id} · step {k}") for k in keys if (d / step_shots[k]).is_file()]
+    _screenshot_gallery(items, f"shots-{case_id}")
 
 
 def view_report(ctx: Dict[str, Any]) -> None:
@@ -1149,9 +1178,8 @@ def view_report(ctx: Dict[str, Any]) -> None:
         screenshots = sorted(p for p in (d / "screenshots").rglob("*")
                              if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"})
         if screenshots:
-            with st.expander(f"Sitecheck screenshots ({len(screenshots)})"):
-                for shot in screenshots:
-                    st.image(str(shot), caption=str(shot.relative_to(d)))
+            st.markdown(f"**Sitecheck screenshots ({len(screenshots)})**")
+            _screenshot_gallery([(str(s), str(s.relative_to(d))) for s in screenshots], "sitecheck-shots")
         b1, b2 = st.columns(2)
         if report.is_file():
             b1.download_button("Download report.md", report.read_bytes(), file_name=f"{d.name}-report.md", width="stretch")

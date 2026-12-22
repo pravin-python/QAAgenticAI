@@ -14,6 +14,7 @@ refused unless listed), and every request to another host is blocked.
 
 import json
 import re
+from html.parser import HTMLParser
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -79,6 +80,103 @@ def _action_signature(action: str, method: str) -> Tuple[str, str]:
     return (method or "get").lower(), p.rstrip("/") or "/"
 
 
+class _Outline(HTMLParser):
+    """What a page is made of, read from plain HTML semantics (no site, theme or framework class names): the headings,
+    the `<select>` controls with their label and options, the labelled `<nav>` landmarks with their links, and the buttons.
+    It tells the researcher which components the live page really has, whatever the platform."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.title, self.headings, self.selects, self.navs, self.buttons = "", [], [], [], []
+        self._labels: Dict[str, str] = {}
+        self._text: List[str] = []
+        self._in: List[str] = []   # open tags we collect text for: title, h1-h3, button, label, option, a
+        self._sel: Optional[Dict[str, Any]] = None
+        self._nav: Optional[Dict[str, Any]] = None
+        self._label_for = ""
+        self._skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        a = {k: (v or "") for k, v in attrs}
+        if tag in ("script", "style", "noscript", "template"):
+            self._skip += 1
+        if self._skip:
+            return
+        if tag in ("title", "h1", "h2", "h3", "button", "option", "a") or tag == "label":
+            self._in.append(tag)
+            self._text.append("")
+            if tag == "label":
+                self._label_for = a.get("for", "")
+            if tag == "option" and self._sel is not None:
+                self._sel["_v"] = a.get("value", "")
+        if tag == "select":
+            self._sel = {"id": a.get("id", ""), "name": a.get("name", ""), "label": a.get("aria-label", ""), "options": []}
+        elif tag == "nav" and len(self.navs) < 8:
+            self._nav = {"label": a.get("aria-label", ""), "links": []}
+        elif tag == "input" and a.get("type", "").lower() in ("submit", "button") and a.get("value"):
+            self.buttons.append(a["value"].strip())
+
+    def handle_data(self, data):
+        if not self._skip and self._text:
+            self._text[-1] += data
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "noscript", "template"):
+            self._skip = max(0, self._skip - 1)
+            return
+        if self._skip:
+            return
+        if tag == "select" and self._sel is not None:
+            sel, self._sel = self._sel, None
+            sel.pop("_v", None)
+            if sel["options"]:
+                self.selects.append(sel)
+        elif tag == "nav" and self._nav is not None:
+            nav, self._nav = self._nav, None
+            if nav["links"]:
+                self.navs.append({"label": nav["label"], "links": nav["links"][:12]})
+        if tag in self._in and tag in ("title", "h1", "h2", "h3", "button", "option", "label", "a"):
+            while self._in and self._in[-1] != tag:
+                self._in.pop(); self._text.pop()
+            if not self._in:
+                return
+            self._in.pop()
+            text = " ".join(self._text.pop().split())
+            if not text:
+                return
+            if tag == "title":
+                self.title = text[:120]
+            elif tag in ("h1", "h2", "h3") and len(self.headings) < 15:
+                self.headings.append(f"{tag}: {text[:80]}")
+            elif tag == "button" and text not in self.buttons and len(self.buttons) < 25:
+                self.buttons.append(text[:60])
+            elif tag == "label" and self._label_for:
+                self._labels[self._label_for] = text[:60]
+            elif tag == "option" and self._sel is not None and len(self._sel["options"]) < 12:
+                self._sel["options"].append(text[:40])
+            elif tag == "a" and self._nav is not None and text not in self._nav["links"]:
+                self._nav["links"].append(text[:40])
+
+    def result(self) -> Dict[str, Any]:
+        for s in self.selects:
+            s["label"] = s["label"] or self._labels.get(s["id"], "")
+            for k in [k for k, v in s.items() if v == ""]:
+                s.pop(k)
+        out = {"title": self.title, "headings": self.headings, "selects": self.selects[:8], "navs": self.navs,
+               "buttons": self.buttons[:25]}
+        return {k: v for k, v in out.items() if v}
+
+
+def page_outline(raw: str) -> Dict[str, Any]:
+    p = _Outline()
+    try:
+        p.feed(raw)
+        p.close()
+    except Exception:  # noqa: BLE001 - a hint only; broken markup must never stop a run
+        pass
+    return p.result()
+
+
 def _parse_live_html(raw: str, safe_url: str) -> Dict[str, Any]:
     themes_seen: Dict[str, int] = {}
     for m in _THEME_ASSET_RE.finditer(raw):
@@ -133,6 +231,7 @@ def _parse_live_html(raw: str, safe_url: str) -> Dict[str, Any]:
         **({"category_links": menu.links} if menu.links else {}),
         "themes_seen": [k for k, _ in sorted(themes_seen.items(), key=lambda kv: (-kv[1], kv[0]))],
         "forms": forms,
+        "page_outline": page_outline(raw),
         "notable_classes": top_markers,
         "has_instantsearch_markup": "instantsearch" in raw.lower() or "mgs-instant" in raw.lower(),
     }
@@ -350,6 +449,126 @@ def add_search_field(m: Any, run_dir: Path) -> None:
                               note="Search input from the live GET form. Check visibility before typing."))
 
 
+_CONTROLS_JS = r"""() => {
+  const vis = e => { const r = e.getBoundingClientRect(), cs = getComputedStyle(e); return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none'; };
+  const txt = e => (e.innerText || e.textContent || '').replace(/\s+/g, ' ').trim();
+  const nameOf = e => {
+    const lb = e.getAttribute('aria-labelledby');
+    if (lb) { const t = lb.split(/\s+/).map(i => document.getElementById(i)).filter(Boolean).map(txt).join(' ').trim(); if (t) return t; }
+    if (e.getAttribute('aria-label')) return e.getAttribute('aria-label').trim();
+    if (e.id) { const l = document.querySelector('label[for="' + CSS.escape(e.id) + '"]'); if (l && txt(l)) return txt(l); }
+    const wrap = e.closest('label'); if (wrap && txt(wrap)) return txt(wrap);
+    const own = txt(e); if (own) return own;
+    const img = e.querySelector('img[alt]'); if (img && img.alt.trim()) return img.alt.trim();
+    return (e.getAttribute('title') || e.getAttribute('placeholder') || e.value || '').trim();
+  };
+  const roleOf = e => {
+    const r = e.getAttribute('role'); if (r) return r;
+    const t = e.tagName.toLowerCase(), ty = (e.getAttribute('type') || 'text').toLowerCase();
+    if (t === 'a') return 'link'; if (t === 'button' || t === 'summary') return 'button'; if (t === 'select') return 'combobox';
+    if (t === 'textarea') return 'textbox';
+    if (t === 'input') return ({checkbox: 'checkbox', radio: 'radio', search: 'searchbox', submit: 'button', button: 'button', range: 'slider'})[ty] || (ty === 'hidden' ? '' : 'textbox');
+    return '';
+  };
+  const seen = new Map(), out = [];
+  for (const e of document.querySelectorAll('a[href], button, input, select, textarea, summary, [role=button], [role=link], [role=tab], [role=checkbox], [role=radio], [role=combobox], [role=switch]')) {
+    if (!vis(e)) continue;
+    const role = roleOf(e), name = nameOf(e).slice(0, 70); if (!role || !name) continue;
+    const key = role + '|' + name; if (seen.has(key)) { seen.get(key).count++; continue; }
+    const row = {role, name, count: 1, in: (() => { const c = e.closest('header,nav,footer,aside,main'); if (!c) return ''; const n = e.closest('nav'); if (n && !n.closest('header,footer') && /pagina|breadcrumb|page|toolbar/i.test(n.getAttribute('aria-label') || '')) return 'main'; return c.tagName.toLowerCase(); })(),
+                 options: e.tagName === 'SELECT' ? [...e.options].map(o => txt(o)).slice(0, 12) : []};
+    seen.set(key, row); out.push(row);
+  }
+  return out.slice(0, 400);
+}"""
+
+_ROLE_KIND = {"link": "link", "button": "button", "tab": "button", "switch": "field", "textbox": "field", "searchbox": "field",
+              "combobox": "field", "checkbox": "field", "radio": "field", "slider": "field"}
+
+
+def capture_controls(url: str) -> List[Dict[str, Any]]:
+    """The visible interactive controls of one live page (role + accessible name + options of a dropdown), read from the DOM
+    with the browser's own accessibility semantics: no site, theme or framework names. [] when the page cannot be opened."""
+    try:
+        from pathlib import Path as _P
+
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as pw:
+            channel = None if _P(pw.chromium.executable_path).is_file() else "chrome"
+            browser = pw.chromium.launch(headless=True, channel=channel)
+            try:
+                page = browser.new_context(viewport={"width": 1280, "height": 900}, service_workers="block").new_page()
+                resp = page.goto(url, wait_until="load", timeout=30000)
+                if not resp or resp.status >= 400:
+                    return []
+                page.wait_for_timeout(2500)  # script-drawn controls (swatches, toolbars) appear after load
+                return page.evaluate(_CONTROLS_JS)
+            finally:
+                browser.close()
+    except Exception:  # noqa: BLE001 - a hint source; the run goes on without it
+        return []
+
+
+_WORD = re.compile(r"[a-z][a-z0-9]{2,}")
+_STOP = {"the", "and", "for", "with", "that", "this", "from", "page", "shows", "show", "all", "are", "any", "its", "can", "not"}
+
+
+def seed_live_controls(m: Any, run_dir: Path, base: str, controls: Optional[List[Dict[str, Any]]] = None, limit: int = 120) -> int:
+    """When the code gave the map (almost) no target for the entry page, take the page's real controls from the live DOM so the
+    designer has something to write steps on. Each becomes a `semantic` target (getByRole + accessible name), linked to the
+    requirements whose words it shares (a control no requirement mentions is added to none, but is still in the map); the probe
+    then verifies each one is on the page. Returns the number of targets added."""
+    from .models import UiTarget
+
+    try:
+        brief = json.loads((run_dir / "requirements.json").read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return 0
+    page_path = urlsplit(base).path or "/"
+    if sum(1 for t in m.targets if t.page == page_path) >= 3:
+        return 0
+    rows = controls if controls is not None else capture_controls(base)
+    reqs = [(r["id"], set(_WORD.findall(f"{r.get('text')} {r.get('task_quote')}".lower())) - _STOP) for r in brief.get("requirements", [])
+            if isinstance(r, dict) and r.get("id")]
+    n = max((int(t.id[1:]) for t in m.targets if re.fullmatch(r"T\d+", t.id)), default=0)
+    added = 0
+    have = {(t.kind, t.name.lower()) for t in m.targets if t.page == page_path}
+    # the page's own content first (main, sidebars, anything outside the header/menu/footer chrome), then a few of the chrome
+    # controls: a long menu must not use up the room the toolbar, filters and product controls need
+    chrome = [r for r in rows if r.get("in") in ("header", "nav", "footer")]
+    content = [r for r in rows if r.get("in") not in ("header", "nav", "footer")]
+    from html import unescape
+
+    per_shape: Dict[Tuple[str, str], int] = {}
+    ordered = []
+    for row in [*content, *chrome[:15]]:
+        # a list of look-alike controls ("Jackets filter, 11 available products", "Tees filter, 12 available products", ...)
+        # is one kind of control: three samples say as much as eighty and leave room for the rest of the page
+        words = re.sub(r"\d+", "#", unescape(row.get("name") or "").lower()).split()
+        shape = (row.get("role") or "", " ".join(w.rstrip("s") for w in words[-2:]) if len(words) >= 4 else "")
+        head = (row.get("role") or "", "^" + " ".join(words[:3])) if len(words) >= 5 else ("", "")  # "Add to Cart <product name>"
+        per_shape[shape] = per_shape.get(shape, 0) + 1
+        per_shape[head] = per_shape.get(head, 0) + 1
+        if (not shape[1] or per_shape[shape] <= 3) and (not head[1] or per_shape[head] <= 3):
+            ordered.append(row)
+    for row in ordered[:limit]:
+        name, role = unescape(row.get("name") or ""), row.get("role") or ""
+        kind = _ROLE_KIND.get(role, "element")
+        if not name or (kind, name.lower()) in have:
+            continue
+        words = (set(_WORD.findall(name.lower())) | set(_WORD.findall(unescape(" ".join(row.get("options") or [])).lower()))) - _STOP
+        ids = [rid for rid, rw in reqs if words & rw]
+        n += 1
+        added += 1
+        loc = f"page.getByRole({json.dumps(role)}, {{ name: {json.dumps(name)} }})"
+        opts = f" Options: {', '.join(row['options'])}." if row.get("options") else ""
+        m.targets.append(UiTarget(id=f"T{n}", requirement_ids=ids, page=page_path, kind=kind, name=name, locator=loc, locator_basis="semantic",
+                                  note=f"Found on the live page ({role}{', in ' + row['in'] if row.get('in') else ''}"
+                                       f"{', ' + str(row['count']) + ' times' if row.get('count', 1) > 1 else ''}).{opts}"))
+    return added
+
+
 def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, runner: Optional[Any] = None,
               _remapped: bool = False) -> Dict[str, Any]:
     """Visit the live pages of the run and write `live_probe.json` + `target.live` into `ui_map.json`. Returns a summary
@@ -367,15 +586,8 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
     allow_hosts = [*configured, *allow_hosts]
     base = validate_target_url(base_url, sorted({h.strip().lower() for h in allow_hosts if h and h.strip()}))  # refuses production unless listed
     host = (urlsplit(base).hostname or "").lower()
-    from .homepage_probe import PROFILE, capture, save_inventory
-
-    if m.stage.get("profile") == PROFILE:
-        from .explore_stage import load_brief
-
-        if base.rstrip("/") != (load_brief(run_dir).url or "").rstrip("/"):
-            raise ValueError("Homepage probe must match the task URL")
-        return save_inventory(run_dir, m, capture(base))
     add_search_field(m, run_dir)
+    seed_live_controls(m, run_dir, base)
     cands = code_candidates(m, run_dir)
     labels = requirement_labels(run_dir)
     pages = probe_inputs(m, cands, labels)

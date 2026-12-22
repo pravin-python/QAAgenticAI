@@ -237,6 +237,10 @@ def stage_stop_reason(name: str, res: Dict[str, Any]) -> Optional[str]:
         return None
     stage = getattr(doc, "stage", None) or {}
     if stage.get("failed"):
+        if name == "explore" and list(getattr(doc, "pages", None) or []):
+            # the explorer gave no usable map, but the entry page is known (confirmed by the live pre-scan): go on with the
+            # probe and the designer on that page (a thinner map) instead of losing the whole run; the stage still says why
+            return None
         return f"stage {name} failed: {stage['failed']}"
     if name == "context" and not list(getattr(doc, "requirements", None) or []):
         return "stage context found no requirements"

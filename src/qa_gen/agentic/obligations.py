@@ -302,10 +302,8 @@ def plan(brief: Any, m: Any, facts: Optional[Sequence[Any]], test_data: Optional
         rid = _get(r, "id")
         rt = sorted((t for t in targets if rid in (_get(t, "requirement_ids") or [])), key=lambda t: _id_key(_get(t, "id")))
         rf = sorted((f for f in fl if rid in f.requirement_ids), key=lambda f: (-_score(f, rid), f.cite, f.id))
-        if ((_get(r, "status") or "cited") == "unclear" and not _shown_live(rt)
-                and not specified_by_user(_get(brief, "task"), r)):
-            out.append(_clarification(r))
-            continue
+        # An unclear requirement never becomes a question for a person: the task states it, so it is planned like any other
+        # requirement (its main flow, checked against the task's own words; written criteria where nothing is measurable).
         negatives = _negatives(r, rt, rf, order)
         main_negative = _main_negative(r, negatives, rf)
         must: List[List[Obligation]] = []

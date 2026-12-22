@@ -41,6 +41,33 @@ LOG_LIMIT = 400_000  # bytes of child-process output kept in the logs
 STEP_INDEX_BASE = 1  # `failed_step["i"]` counts the case's steps from 1 (mcp_exec: enumerate(case.steps, 1))
 
 
+def find_npx() -> str:
+    """The path of `npx`, or "". On Windows this is `npx.cmd` (a bare "npx" cannot be started). A program started before Node.js was
+    installed keeps the PATH it was launched with (an editor terminal keeps it until the whole editor restarts), so the usual install
+    folders are searched too, and the folder found is put on this process's PATH so npx can find its own `node`."""
+    import shutil
+
+    found = shutil.which("npx")
+    if not found:
+        homes = [os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)"),
+                 os.path.join(os.environ.get("LOCALAPPDATA") or "", "Programs"), os.environ.get("NVM_SYMLINK")]
+        for home in homes:
+            for folder in ([os.path.join(home, "nodejs")] if home and os.path.basename(home) != "nodejs" else [home] if home else []):
+                for name in ("npx.cmd", "npx.exe", "npx"):
+                    if os.path.isfile(os.path.join(folder, name)):
+                        found = os.path.join(folder, name)
+                        break
+                if found:
+                    break
+            if found:
+                break
+    if found:
+        folder = os.path.dirname(found)
+        if folder and folder.lower() not in [x.lower() for x in os.environ.get("PATH", "").split(os.pathsep)]:
+            os.environ["PATH"] = folder + os.pathsep + os.environ.get("PATH", "")
+    return found or ""
+
+
 class ExecuteError(ValueError):
     """A usage problem found before any browser starts (no cases.json, unknown case id, unknown auth profile ...)."""
 
@@ -533,7 +560,11 @@ def run_sitecheck(run_dir: Path, *, base_url: Optional[str] = None, project: Opt
     def event(kind: str, message: str, _payload: dict) -> None:
         print(f"[sitecheck:{kind}] {message}", flush=True)
 
-    command = ["npx", "-y", f"@playwright/mcp@{mcp_exec.mcp_version()}",
+    npx = find_npx()
+    if not npx:
+        raise ExecuteError("Node.js is not installed (no `npx` on PATH). The browser executor runs @playwright/mcp through npx: install "
+                           "Node.js LTS (Windows: `winget install OpenJS.NodeJS.LTS`), restart the terminal and the app, then run again.")
+    command = [npx, "-y", f"@playwright/mcp@{mcp_exec.mcp_version()}",
                "--init-page", str(guard_file.resolve())]
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         command.append("--no-sandbox")

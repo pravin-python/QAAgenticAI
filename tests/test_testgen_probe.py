@@ -309,4 +309,46 @@ def test_an_unclear_requirement_with_a_shown_live_target_reaches_the_designer_as
                  note='found by the live probe from the text "Shop Now" the task quotes: 5 shown (button)', live={"visible": True})
     d = _requirement_for_prompt(r, UiMap(run_id="r", project="p", kb={}, stage={}, targets=[t]))
     assert d["status"] == "live_confirmed" and d["unclear_reason"] is None and "T1" in d["live_note"]
-    assert _requirement_for_prompt(r, UiMap(run_id="r", project="p", kb={}, stage={}, targets=[]))["status"] == "unclear"
+    assert _requirement_for_prompt(r, UiMap(run_id="r", project="p", kb={}, stage={}, targets=[]))["status"] == "task_specified"  # never a question
+
+
+def test_page_outline_reads_components_from_plain_html_semantics():
+    from src.qa_gen.agentic.live_probe import page_outline
+
+    html = ('<html><head><title>Tops</title><script>var x="<h1>no</h1>"</script></head><body><h1>Tops</h1><h2>Filters</h2>'
+            '<nav aria-label="Breadcrumbs"><a href="/">Home</a><a href="/m">Men</a></nav>'
+            '<label for="s">Sort By</label><select id="s" name="order"><option value="p">Position</option><option>Price</option></select>'
+            '<button>Add to Cart</button><input type="submit" value="Search"></body></html>')
+    o = page_outline(html)
+    assert o["title"] == "Tops" and o["headings"] == ["h1: Tops", "h2: Filters"]
+    assert o["selects"] == [{"id": "s", "name": "order", "label": "Sort By", "options": ["Position", "Price"]}]
+    assert o["navs"] == [{"label": "Breadcrumbs", "links": ["Home", "Men"]}]
+    assert "Add to Cart" in o["buttons"] and "Search" in o["buttons"]
+    assert page_outline("<<<not html") is not None
+
+
+def test_a_reply_cut_off_by_tool_call_markup_keeps_the_completed_elements():
+    from src.qa_gen.agentic.researcher import extract_json
+
+    cut = '{"targets": [{"id": "T1", "name": "a"}, {"id": "T2", "locator": "page.locator(\'//h1\',\n</function>\n</tool_call>'
+    assert extract_json(cut) == {"targets": [{"id": "T1", "name": "a"}]}
+    assert extract_json('Here: {"a": 1} thanks') == {"a": 1}
+
+
+def test_live_controls_seed_a_map_that_has_no_targets_and_link_them_to_requirements(tmp_path):
+    import json
+
+    from src.qa_gen.agentic.live_probe import seed_live_controls
+    from src.qa_gen.agentic.models import UiMap
+
+    (tmp_path / "requirements.json").write_text(json.dumps({"requirements": [
+        {"id": "R1", "text": "Sort control offers Position and Price", "task_quote": ""},
+        {"id": "R2", "text": "Newsletter signup", "task_quote": ""}]}), encoding="utf8")
+    m = UiMap(run_id="r", project="p", kb={}, stage={}, targets=[])
+    rows = [{"role": "combobox", "name": "Sort By", "options": ["Position", "Price"], "count": 1, "in": "main"},
+            {"role": "button", "name": "Add to Cart", "options": [], "count": 12, "in": "main"}]
+    assert seed_live_controls(m, tmp_path, "https://s.test/tops.html", rows) == 2
+    t = {x.name: x for x in m.targets}
+    assert t["Sort By"].kind == "field" and t["Sort By"].requirement_ids == ["R1"] and "Position, Price" in t["Sort By"].note
+    assert t["Sort By"].locator == 'page.getByRole("combobox", { name: "Sort By" })' and t["Add to Cart"].requirement_ids == []
+    assert seed_live_controls(m, tmp_path, "https://s.test/tops.html", rows) == 0  # not twice

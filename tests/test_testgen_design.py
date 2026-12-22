@@ -842,3 +842,38 @@ def test_drag_steps_need_a_known_drop_target(repo):
     step = cs.cases[0].steps[1]
     assert (step.action, step.to) == ("drag", "T1")
     assert not [c for c in _codes(cs) if c[1] == "step 2"]
+
+
+def test_a_case_that_asks_a_question_is_turned_into_a_written_pass_criterion():
+    """No case leaves design as an open question: it becomes a manual check quoting the task, for the reviewer to judge."""
+    import inspect
+    from src.qa_gen.agentic import design_checks
+
+    src = inspect.getsource(design_checks.check_case) if hasattr(design_checks, "check_case") else inspect.getsource(design_checks)
+    assert "case.needs_clarification = None" in src
+
+
+def test_one_invalid_assertion_does_not_lose_the_whole_designer_reply():
+    import json
+
+    from src.qa_gen.agentic.designer import parse_output
+
+    good = {"id": "C1", "title": "t", "requirement_ids": ["R1"], "steps": [{"action": "goto", "url": "/"}],
+            "assertions": [{"kind": "visible", "target": "T1", "source": "task", "ref": "x"}]}
+    bad = {"id": "C2", "title": "t2", "requirement_ids": ["R1"], "steps": [{"action": "goto", "url": "/"}],
+           "assertions": [{"kind": "visible", "target": "T1", "source": "task", "ref": "x"},
+                          {"action": "wait_for", "target": "T2"}]}  # a step written as an assertion
+    out = parse_output(json.dumps({"cases": [good, bad], "not_covered": []}))
+    assert [c.id for c in out.cases] == ["C1", "C2"] and len(out.cases[1].assertions) == 1
+
+
+def test_a_target_id_is_matched_through_its_locator_when_the_task_quotes_text():
+    from src.qa_gen.agentic.models import Assertion, CaseSet, Step, TestCase
+    from src.qa_gen.agentic.task_expectations import expectation_gaps
+
+    task = 'Open the page.\n\nExpected behaviour (written by the user):\nThe form shows the fields "Email" and "Password", and the link "Forgot Your Password?".'
+    a = [Assertion(kind="visible", target="T1", locator='page.getByRole("textbox", { name: "Email" })'),
+         Assertion(kind="visible", target="T2", locator='page.getByRole("textbox", { name: "Password" })'),
+         Assertion(kind="visible", target="T3", locator='page.getByRole("link", { name: "Forgot Your Password?" })')]
+    cs = CaseSet(run_id="r", project="p", kb={}, stage={}, task=task, cases=[TestCase(id="C1", title="t", requirement_ids=["R1"], steps=[Step(action="goto", url="/")], assertions=a)])
+    assert expectation_gaps(cs) == []

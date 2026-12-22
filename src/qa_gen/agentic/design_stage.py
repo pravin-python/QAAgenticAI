@@ -457,11 +457,6 @@ def refresh_summary(cs: CaseSet) -> None:
         cs.validation["expectation_gaps"] = expectation_gaps(cs)
         cs.done_when["no_detected_expectation_gaps"] = (
             cs.done_when["every_requirement_has_a_case_or_a_reason"] and not cs.validation["expectation_gaps"])
-    if cs.stage.get("profile") == "guest_homepage":
-        from .homepage import area_coverage
-
-        cs.validation["area_coverage"] = rows = area_coverage(cs)
-        cs.done_when["all_requested_areas_designed"] = bool(rows) and not any(row["Gaps"] for row in rows)
     cs.validation["summary"] = s
 
 
@@ -557,12 +552,6 @@ def run_design(run_path: Path, test_data_path: Optional[Path] = None, provider_n
     provider_name, model_name = stage_provider("designer", provider_name), stage_model("designer", model_name)
     run_dir, brief, m, repo, themes = _setup(run_path, repo_dir)
     test_data = load_test_data(test_data_path)
-    from .homepage_probe import PROFILE
-
-    if brief.stage.get("profile") == PROFILE:
-        from .homepage import design_homepage
-
-        return design_homepage(run_dir, brief, m, repo)
     prov, model = get_provider_registry().resolve_llm_model(provider_name=provider_name, model_name=model_name, fast=False)
     stage: Dict[str, Any] = {
         "n": 3, "name": "Designer", "goal": STAGE_GOAL,
@@ -579,20 +568,7 @@ def run_design(run_path: Path, test_data_path: Optional[Path] = None, provider_n
     ev = prepare_evidence(brief, m, repo, ledger, themes, test_data)
     stage["evidence"] = ev["stats"]
     facts, obligations = ev["facts"], ev["obligations"]
-    from .category_navigation import navigation_design
-    from .explicit_design import explicit_design
-
-    menu = navigation_design(brief, obligations)
-    draft = None
-    if menu:
-        draft, obligations = menu
-        stage["evidence"].update(obligations=len(obligations),
-                                 obligations_by_type={"functional/positive_flow": len(obligations)})
-        stage["done_by"] = "Desktop category menu expansion from the live HTML, checked by the design gates"
-    else:
-        draft = explicit_design(brief, m, obligations)
-        if draft:
-            stage["done_by"] = "User-specified results with live targets, checked by the design gates"
+    draft = None  # every case is written by the designer from the task, the evidence and the live page; no canned drafts
     dropped_rows = list(ev.get("obligations_dropped") or [])
     fact_rows = [f.model_dump(mode="json") for f in facts]
     obligation_rows = [o.model_dump(mode="json") for o in obligations]
