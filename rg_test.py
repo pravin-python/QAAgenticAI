@@ -6,6 +6,9 @@ tools against data/raw/mycarspares/git_mirror until it can cite file:line eviden
     venv/bin/python rg_test.py "how are TikTok orders repaired?"
     venv/bin/python rg_test.py -v --no-vendor "where is the checkout totals collector?"
     venv/bin/python rg_test.py --mode test "how can an automation script test add to cart?"
+    venv/bin/python rg_test.py --checklist -o checklist/generated/add_to_cart.md "how can an automation script test add to cart?"
+
+--checklist turns the test guide into a browser-test checklist (converter.py) and writes it to -o.
 """
 from __future__ import annotations
 
@@ -29,6 +32,8 @@ TESTGEN_CONFIG = PROJECT_DIR / "testgen.yaml"  # projects.<id>.theme = the live 
 NVIDIA_API_BASE = "https://integrate.api.nvidia.com/v1"
 
 MAX_TOOL_OUTPUT = 8000  # chars returned to the model per tool call
+MAX_ANSWER_TOKENS = 16384  # per model reply; whole-page test guides run past 4k tokens
+MAX_EMPTY_RETRIES = 2
 MAX_READ_LINES = 300
 
 # Files that hold credentials: never searched, never read, never sent to the API.
@@ -80,6 +85,22 @@ Which file the site really uses ({THEME_LINE}):
   Never base an answer on such a file, except to say it is not used.
 - A file that is not overridden can still be unused: confirm a layout XML, block or JS references it
   (rg_search for its Module::path or Module/path id) before saying it renders.
+
+Conditional elements (never drop them):
+- Many elements render only sometimes: ifconfig="..." in layout XML, if-statements in .phtml (admin config,
+  product data such as an attribute value, store id, customer logged in), Knockout visible/if bindings,
+  JS checks. Never leave an element out because it is conditional or because you are not sure it shows on
+  the live site. Include it and mark it "if exists" with its condition, e.g. "(if exists: product has an
+  EAN value)" or "(if exists: config mpanel/product_details/wishlist is on)".
+- State only a condition you saw being read where the element renders, and cite that line. A config path
+  that merely appears in a settings array or system.xml is not a condition until a template, layout or
+  block reads it for this element. If you cannot find what controls an element, write "(may be
+  conditional: not confirmed)" rather than inventing one.
+- When the question is about a whole page ("how to test the product page"), go through every block the
+  page's layout adds: resolve_file on the layout handle (e.g. Magento_Catalog::layout/catalog_product_view.xml)
+  lists every layout file that merges into it; read the theme's files fully. Include custom theme/module
+  blocks (extra info rows, banners, badges), not only the standard Magento ones; conditional ones with
+  "if exists".
 """
 
 # Per-mode extra investigation focus and final-answer format, appended to INVESTIGATION_PROMPT.
@@ -108,11 +129,13 @@ Final answer format (markdown):
 1. **Where**: page(s) and URL(s) to open, and any preconditions (logged in, item in cart, viewport).
 2. **Steps**: numbered. Each step = action (what to click/type, with selector and visible label) ->
    expected result on screen (visible text, element that appears or changes, URL).
-3. **Checks**: assertions to make, with selector and expected text/state.
+3. **Checks**: assertions to make, with selector and expected text/state. For a conditional element write
+   "if exists: <condition>": assert it when present; its absence is expected when the condition is false.
 4. **Variants and negative cases**: empty states, validation errors, mobile vs desktop, config-dependent
    behaviour. When behaviour depends on admin config the tester cannot see, give the visible cue that tells
    which variant is live (e.g. "if a popup with X appears ... otherwise ...").
-5. **Selectors**: table of purpose | selector | visible text | notes. Prefer ids and stable classes.
+5. **Selectors**: table of purpose | selector | visible text | shown when | notes. "shown when" is "always"
+   or "if exists: <condition>". Prefer ids and stable classes.
 6. **Evidence**: short list of path:line for the templates/JS the above comes from.
 Leave out code internals that do not change what the tester does or sees. Never invent ids, text or URLs;
 if something is not settled by the code, say so in one line.""",
@@ -125,6 +148,11 @@ REVIEW_PROMPT = """Before I accept this answer, review it critically:
   base implementation where relevant.
 - Did you run resolve_file on every template, JS and Knockout template you cite, and cite the file it
   reports as used? Is each cited file actually referenced by a layout, block or JS?
+- Did you leave out any element because it is conditional or uncertain? Add it back marked "if exists"
+  with its condition. For each condition you state, can you cite the line that reads it for that element?
+  If not, change it to "(may be conditional: not confirmed)".
+- For a whole-page question: did you cover every block the page's layout files add, including custom
+  theme/module blocks?
 - Is there anything the question asks that you have not answered?"""
 
 REVIEW_EXTRAS = {
@@ -681,7 +709,10 @@ class CodeTools:
 
 
 def _strip_reasoning(text: str) -> str:
-    return re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL).strip()
+    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL)
+    if "<think>" in text:  # reasoning cut off by the token limit: no answer after it
+        text = text.split("<think>", 1)[0]
+    return text.strip()
 
 
 def ask(question: str, model: str | None = None, max_turns: int = 500,
@@ -719,6 +750,8 @@ def ask(question: str, model: str | None = None, max_turns: int = 500,
 
     limit = max_turns  # grows by review_turns when the review round starts
     turn = 0
+    draft = ""  # the pre-review answer: returned if the final answer comes back empty
+    empty_retries = 0
     while turn < limit:
         turn += 1
         last = turn == limit
@@ -730,12 +763,28 @@ def ask(question: str, model: str | None = None, max_turns: int = 500,
             messages=messages,
             tools=None if last else TOOLS,
             temperature=0.1,
-            max_tokens=4096,
+            max_tokens=MAX_ANSWER_TOKENS,
         )
-        msg = resp.choices[0].message
+        choice = resp.choices[0]
+        msg = choice.message
         if not msg.tool_calls:
             answer = _strip_reasoning(msg.content)
+            if not answer:
+                # Empty reply (e.g. the token limit was spent on reasoning): ask again, a few times at most.
+                if verbose:
+                    print(f"[turn {turn}] empty reply (finish_reason={choice.finish_reason})", file=sys.stderr)
+                if empty_retries < MAX_EMPTY_RETRIES:
+                    empty_retries += 1
+                    limit = max(limit, turn + 1)
+                    messages.append({"role": "user", "content": (
+                        "Your last reply was empty. Write the complete final answer now, in the required format. "
+                        "Be concise: tables over prose, no repetition.")})
+                    continue
+                return draft or "(no answer: the model returned empty replies)"
+            if verbose and choice.finish_reason == "length":
+                print(f"[turn {turn}] reply hit the token limit and may be cut off", file=sys.stderr)
             if review:
+                draft = answer
                 # One review round per question, with its own budget so it runs even when the
                 # initial search used every turn.
                 review = False
@@ -773,15 +822,47 @@ def main() -> None:
     parser.add_argument("--no-vendor", action="store_true", help="Exclude vendor/ (Magento core, libs)")
     parser.add_argument("--no-review", action="store_true", help="Skip the self-review round")
     parser.add_argument("--review-turns", type=int, default=10, help="Extra turns for the self-review round")
-    parser.add_argument("--mode", choices=MODES, default="dev",
-                        help="dev: code paths with citations; test: steps, visible results and selectors")
+    parser.add_argument("--mode", choices=MODES, default=None,
+                        help="dev: code paths with citations; test: steps, visible results and selectors "
+                             "(default: dev, or test with --checklist)")
     parser.add_argument("--theme", help="Live storefront theme, e.g. Mgs/unero (default: testgen.yaml)")
+    parser.add_argument("--checklist", action="store_true",
+                        help="Also convert the test guide into a browser-test checklist (converter.py); implies --mode test")
+    parser.add_argument("-o", "--out", type=Path,
+                        help="Checklist file to write with --checklist (default: checklist/generated/<title>.md)")
     parser.add_argument("-v", "--verbose", action="store_true", help="Print each tool call to stderr")
     args = parser.parse_args()
+    if args.checklist and args.mode == "dev":
+        parser.error("--checklist converts the test guide: use --mode test (or leave --mode out)")
+    if args.out and not args.checklist:
+        parser.error("-o/--out is the checklist file: it needs --checklist")
+    mode = args.mode or ("test" if args.checklist else "dev")
+
     console = Console()
-    console.print(Markdown(ask(" ".join(args.question), model=args.model, max_turns=args.max_turns,
-              include_vendor=not args.no_vendor, verbose=args.verbose, review=not args.no_review,
-              review_turns=args.review_turns, mode=args.mode, theme=args.theme)))
+    answer = ask(" ".join(args.question), model=args.model, max_turns=args.max_turns,
+                 include_vendor=not args.no_vendor, verbose=args.verbose, review=not args.no_review,
+                 review_turns=args.review_turns, mode=mode, theme=args.theme)
+    console.print(Markdown(answer))
+    if not args.checklist:
+        return
+    if answer.startswith("(no answer"):
+        raise SystemExit("No guide was produced, so there is no checklist to write.")
+
+    from converter import convert_to_file  # only needed here: it loads the checklist generator's LLM helpers
+
+    console.rule("checklist")
+    try:
+        convert_to_file(answer, args.out, args.model)
+    except BaseException:
+        # the guide took the whole investigation to produce: keep it so the conversion can be rerun alone
+        out = args.out or PROJECT_DIR / "checklist" / "generated" / "guide.md"
+        guide_path = out.with_name(out.stem + ".guide.md")
+        guide_path.parent.mkdir(parents=True, exist_ok=True)
+        guide_path.write_text(answer, encoding="utf-8")
+        print(f"Checklist conversion failed; the guide is saved in {guide_path}. "
+              f"Rerun only the conversion with: venv/bin/python converter.py {guide_path}"
+              + (f" -o {args.out}" if args.out else ""), file=sys.stderr)
+        raise
 
 
 if __name__ == "__main__":
