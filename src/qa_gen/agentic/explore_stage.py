@@ -157,11 +157,13 @@ def recover_entry_page(brief, m):
     clues = (brief.kb or {}).get("live_clues") or {}
     url = urlsplit(brief.url or "")
     observed = urlsplit(clues.get("url") or "")
-    if not url.hostname or (url.scheme, url.netloc, url.path or "/") != (
-            observed.scheme, observed.netloc, observed.path or "/"):
+    if not url.hostname or (url.scheme, url.netloc) != (observed.scheme, observed.netloc):
         return False
-    path = url.path or "/"
-    if not path.startswith("/") or path.startswith("//") or url.query:
+    # The page the pre-scan really loaded is the entry page. It may differ from the typed URL by a trailing slash, or by a
+    # redirect (a login page that adds a /referer/... segment, a store that redirects to its language path): the loaded page is
+    # still the user's page, so it is used instead of leaving the map without any page (seen live: "mapped no UI target or page").
+    path = observed.path or "/"
+    if not path.startswith("/") or path.startswith("//"):
         return False
     m.pages.append(UiPage(path=path, requirement_ids=[r.id for r in brief.requirements],
                           how_to_reach=[f"Open {path}"], note="Entry page confirmed by the live HTML prescan"))
@@ -186,11 +188,6 @@ def run_explore(run_path: Path, provider_name: Optional[str] = None, model_name:
     if run_dir.is_file():
         run_dir = run_dir.parent
     brief = load_brief(run_dir)
-    from .homepage_probe import PROFILE, entry_map
-
-    if brief.stage.get("profile") == PROFILE:
-        m = entry_map(brief)
-        return {"ui_map": m, "path": str(write_map(m, run_dir)), "run_dir": str(run_dir)}
     kb = brief.kb or {}
     rd = repo_dir or (get_settings().raw_dir / brief.project / "git_mirror")
     repo = RepoAtCommit(rd if rd.exists() else None, kb.get("commit") or "")

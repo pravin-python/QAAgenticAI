@@ -174,6 +174,10 @@ _KIND_SYNONYMS = {
     "table": "list", "ul": "list", "ol": "list", "grid": "list", "anchor": "link", "hyperlink": "link",
     "section": "element", "container": "element", "modal": "element", "dialog": "element", "popup": "element",
 }
+_KINDS = {"page", "form", "field", "button", "link", "element", "message", "list", "widget"}
+_KIND_PREFIXES = (("btn", "button"), ("button", "button"), ("link", "link"), ("input", "field"), ("field", "field"),
+                  ("form", "form"), ("list", "list"), ("menu", "list"), ("nav", "list"), ("msg", "message"), ("message", "message"),
+                  ("alert", "message"), ("widget", "widget"))
 _LOCATOR_BASIS_SYNONYMS = {"id": "css", "selector": "css", "xpath": "css", "text": "semantic", "role": "semantic"}
 
 
@@ -184,9 +188,15 @@ def _normalize_target_enums(data: Dict[str, Any]) -> Dict[str, Any]:
         k = str(t.get("kind") or "").strip().lower()
         if k in _KIND_SYNONYMS:
             t["kind"] = _KIND_SYNONYMS[k]
+        elif k and k not in _KINDS:
+            # any other word (an HTML tag such as h1, a role, a made-up kind) is the generic "element" unless it names a
+            # control: one odd word must not fail the whole map (seen live: kind "h1" stopped a run after 48 s)
+            t["kind"] = next((v for pre, v in _KIND_PREFIXES if k.startswith(pre)), "element")
         b = str(t.get("locator_basis") or "").strip().lower()
         if b in _LOCATOR_BASIS_SYNONYMS:
             t["locator_basis"] = _LOCATOR_BASIS_SYNONYMS[b]
+        elif b and b not in ("kb_selector", "semantic", "css", "unknown"):
+            t["locator_basis"] = "unknown"  # the checks set it from the locator anyway
     return data
 
 

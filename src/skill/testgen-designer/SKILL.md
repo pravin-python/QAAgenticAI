@@ -58,8 +58,7 @@ must still be in the cited lines, and the cited lines must show the value back (
 the URL built from it). The judge checks that they do.
 
 Never take an expected result from what a site does, from your own knowledge of the platform, or from a guess. When
-neither the task nor the code says what should happen, write the case with `needs_clarification` (the question) and no
-guessed assertion.
+neither the task nor the code says what should happen, write the case with a `manual_check` assertion that quotes the task (a written pass criterion for a person to judge), never a guessed measurable assertion and never a question: **`needs_clarification` is not used.**
 
 A value computed at run time (a total, a discount) is `derived`: `{"formula": "subtotal * (1 - pct / 100)", "inputs":
 [{"name": "pct", "value": 10, "source": "kb", "ref": "..."}, {"name": "subtotal", "data": "cart_subtotal"}],
@@ -106,7 +105,7 @@ A value you make up (a term typed into a field, a filter value, a code, a letter
 then expects results (a count of at least one, a visible list, a list holding a text, every item matching) must:
 - use the user's test data (`{{data.NAME}}`), or
 - state the data in a precondition (`"At least one item matching '<value>' exists in the store"`), or
-- set `needs_clarification`.
+- write the case with a `manual_check` assertion instead.
 A precondition about the page ("the page exists", "the results page is open") does not state data: name a record, an
 item or a count. Otherwise the checker rejects it (`data_dependency_unstated`). The same goes the other way: expecting **no** results for a
 value that could exist in the store (a short or common value) is a data assumption; prefer a value that cannot match.
@@ -129,7 +128,7 @@ A case for a list narrowed by a value checks the narrowing itself, not just the 
   alert, a flash message, a `.messages` block), never inside the icon or control that triggered the action. Do not
   assert `text_contains` on a cart icon, a button or any element whose code is the button itself — cite or request
   (`ui_scan`) the page's message/notification container instead. If the map has no such target, add
-  `needs_clarification` asking where the message renders rather than guessing a locator.
+  a `manual_check` assertion (the message appears in the page's message area) rather than guessing a locator.
 - **Wait for the state the action actually produces, not its opposite.** After a successful "add" action the target
   state is "the thing now has content" (e.g. a minicart that is no longer empty, a count that increased) — never
   `wait_for` a target's "empty" class after you just added something to it. Read the obligation's `hints` for which
@@ -204,7 +203,7 @@ A case for a list narrowed by a value checks the narrowing itself, not just the 
    - to test "switching tab B back to A", the case opens the component, clicks B, then clicks A, and checks A's result;
    - the opener is the element the code binds the open action to (the click handler that adds the `open` class), not
      the container it opens and not a tab inside it. If the map has no target for it, put the question in `not_covered`
-     or `needs_clarification` instead of clicking a container;
+     or a `manual_check` instead of clicking a container;
    - a check is about what a user sees or what the accessibility tree shows: text, a heading, a field, a button, a link,
      `aria-selected` / `aria-expanded`, URL. Never a CSS class (`open`, `active`) or style, and never a template file as
      a target;
@@ -235,13 +234,20 @@ A case for a list narrowed by a value checks the narrowing itself, not just the 
    "found by the live probe from the text"), the task itself says what to check: write an ordinary case on that target, with
    `source: "task"` and the quote as `ref`; ask no question. A quoted text the live page does not show is not on the page as
    loaded: do not write a case that needs it without a step that makes it appear.
+8a. **Breadth and granularity.** A requirement that states several claims ("sorting by name orders alphabetically, sorting by price
+   orders lowest to highest, switching direction reverses it") is several cases, one claim each, never one case that checks them all.
+   When the task asks for case types (positive, negative, boundary, UI, accessibility), each requirement gets the types that fit it,
+   and every value, option or example the task names (each sort option, page size, filter, message) is its own case or its own
+   assertion. Prefer measurable assertions (URL, count, visible text, status) over `manual_check`: use `manual_check` only for what a
+   browser cannot measure (visual order, layout, focus order), and put it in a separate case so the measurable case stays automatable.
+   Use the live page's real controls and options (the UI map's targets and live labels) for steps; do not stop at one case per requirement.
 8. **Coverage.** Every requirement and every `must` obligation gets a case or a `not_covered` reason. A requirement with
-   `status: unclear` gets a case with `needs_clarification` (the question for a person). `not_covered` is only for what
+   `status: unclear` is stated by the task: it gets an ordinary case from the task's own words, with `manual_check` for what cannot be measured. **Never ask a question.** `not_covered` is only for what
    cannot be tested on the site (an email, a cron job, an admin-only screen); the judge checks each reason. A requirement
    whose `id` is bracketed like `[TC001]` or `[MAG-HOME-001]` and whose `text` already ends in a plain "Pass: ..." clause is
    a catalogue row: its `status` is `cited` even with `code: []`, because the row's own words are the whole pass condition
    (a generic web check such as "the favicon loads" is not made less ambiguous by any amount of code). Write an ordinary
-   case straight from that wording (`source: "task"`); never `needs_clarification` for one of these just because `code` is
+   case straight from that wording (`source: "task"`); never a question for one of these just because `code` is
    empty.
 
 ## Revisions

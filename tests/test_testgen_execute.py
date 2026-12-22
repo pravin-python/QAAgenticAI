@@ -326,3 +326,18 @@ def test_only_approved_cases_are_ever_runnable_whatever_else_is_asked():
         assert [c for c, v in d.items() if v.get("state") == "runnable"] == ["C1"]
         assert all(d[c]["verdict"] in ("skipped", "blocked") for c in ("C2", "C3", "C4", "C5", "C6"))
     assert "not approved" in ex.decide_cases(cases, only=None, allow_writes=True, missing={})["C2"]["reason"]
+
+
+def test_find_npx_searches_the_install_folder_when_path_is_stale(monkeypatch, tmp_path):
+    import os
+
+    from src.qa_gen.agentic.execute_stage import find_npx
+
+    node = tmp_path / "nodejs"
+    node.mkdir()
+    (node / "npx.cmd").write_text("", encoding="utf8")
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    monkeypatch.setenv("ProgramFiles", str(tmp_path))
+    monkeypatch.setenv("PATH", "C:\\nowhere")
+    found = find_npx()
+    assert found == str(node / "npx.cmd") and os.environ["PATH"].startswith(str(node))
