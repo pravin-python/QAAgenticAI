@@ -2,8 +2,10 @@ from __future__ import annotations
 
 """Ingestion, snapshots and index maintenance commands. Registered on the shared Typer `app` (see src/cli_common.py); `src.cli` imports this module."""
 
+import json
+import os
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from rich.json import JSON
 from rich.panel import Panel
@@ -15,8 +17,22 @@ from src.config import get_settings
 from src.db.schema import init_database
 from src.ingestion.pipeline import ingest_brd, ingest_project, ingest_repository, sync_repository
 from src.providers.registry import get_provider_registry
+from src.providers.usage_tracker import format_token_usage
 from src.retrieval.tools import list_projects as tool_list_projects
 from src.retrieval.tools import query_facts as tool_query_facts
+
+
+def _report_token_usage(stats: Dict[str, Any]) -> None:
+    """Print the run's token totals and, when the UI started this job, leave them in its result file (QA_INGEST_RESULT_FILE)."""
+    usage = stats.get("token_usage")
+    console.print(Panel(format_token_usage(usage), title="Token usage", border_style="green"))
+    out = os.environ.get("QA_INGEST_RESULT_FILE")
+    if out:
+        try:
+            Path(out).write_text(json.dumps({"project_id": stats.get("project_id"), "snapshot_id": stats.get("snapshot_id"),
+                                             "token_usage": usage}, indent=1), encoding="utf-8")
+        except OSError:
+            pass
 
 
 @app.command("init-db")
@@ -76,6 +92,7 @@ def cmd_ingest_repo(
         auto_framework_research=auto_framework_research,
     )
     console.print(Panel(JSON.from_data(stats), title=f"Repo Ingested: {project}"))
+    _report_token_usage(stats)
 
 
 @app.command("ingest-brd")
@@ -94,6 +111,7 @@ def cmd_ingest_brd(
         skip_embeddings=skip_embeddings,
     )
     console.print(Panel(JSON.from_data(stats), title=f"BRD Ingested: {project}"))
+    _report_token_usage(stats)
 
 
 @app.command("status")
@@ -132,6 +150,7 @@ def cmd_sync_repo(
         skip_embeddings=skip_embeddings,
     )
     console.print(Panel(JSON.from_data(stats), title=f"Incremental Sync Complete: {project}"))
+    _report_token_usage(stats)
 
 
 @app.command("rekey-embeddings")
@@ -175,6 +194,7 @@ def cmd_ingest_project(
         auto_framework_research=auto_framework_research,
     )
     console.print(Panel(JSON.from_data(stats), title=f"Project Ingested: {project}"))
+    _report_token_usage(stats)
 
 
 @app.command("ingest-book")

@@ -329,3 +329,123 @@ def summarize_model_usage(
         "totals": totals,
         "by_model": breakdown,
     }
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Per-run token totals: an ingest reports what its own model calls used, read back from model_usage_log
+# ----------------------------------------------------------------------------------------------------------------------
+def usage_baseline(database_url: Optional[str] = None) -> Optional[int]:
+    """Highest usage_id written so far (after flushing queued rows). Rows with a larger id belong to whatever runs next.
+    None when the log is unavailable (disabled, no table, no database)."""
+    try:
+        from src.db.connection import get_connection
+
+        flush_model_usage_logs()
+        with get_connection(_resolve_db_url(database_url)) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COALESCE(MAX(usage_id), 0) AS m FROM model_usage_log")
+                row = cur.fetchone()
+        return int(row["m"] if isinstance(row, dict) else row[0])
+    except Exception as exc:
+        logger.debug("usage_baseline unavailable: %s", exc)
+        return None
+
+
+def usage_since(baseline: Optional[int], project_id: str, database_url: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Token totals of one project's model calls logged after `baseline` (see usage_baseline): overall, per role
+    (embed / llm / rerank) and per model. Only successful calls are counted; failed ones are reported as `error_calls`.
+    `estimated` is True when any counted call had no provider-reported token count (then ~4 characters per token was used)."""
+    if baseline is None:
+        return None
+    try:
+        from src.db.connection import get_connection
+
+        flush_model_usage_logs()
+        with get_connection(_resolve_db_url(database_url)) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT provider, model_name, role,
+                           COUNT(*) FILTER (WHERE status = 'ok') AS calls,
+                           COUNT(*) FILTER (WHERE status <> 'ok') AS error_calls,
+                           COALESCE(SUM(item_count) FILTER (WHERE status = 'ok'), 0) AS items,
+                           COALESCE(SUM(input_tokens) FILTER (WHERE status = 'ok'), 0) AS input_tokens,
+                           COALESCE(SUM(output_tokens) FILTER (WHERE status = 'ok'), 0) AS output_tokens,
+                           COALESCE(SUM(total_tokens) FILTER (WHERE status = 'ok'), 0) AS total_tokens,
+                           COUNT(*) FILTER (WHERE status = 'ok' AND tokens_estimated) AS estimated_calls
+                    FROM model_usage_log
+                    WHERE usage_id > %s AND project_id = %s
+                    GROUP BY provider, model_name, role
+                    ORDER BY total_tokens DESC
+                    """,
+                    (int(baseline), project_id),
+                )
+                rows = [dict(r) for r in cur.fetchall()]
+    except Exception as exc:
+        logger.debug("usage_since unavailable: %s", exc)
+        return None
+
+    by_role: Dict[str, Dict[str, int]] = {}
+    by_model: List[Dict[str, Any]] = []
+    for r in rows:
+        agg = by_role.setdefault(r["role"], {"tokens": 0, "calls": 0, "items": 0})
+        agg["tokens"] += int(r["total_tokens"])
+        agg["calls"] += int(r["calls"])
+        agg["items"] += int(r["items"])
+        by_model.append({
+            "provider": r["provider"], "model": r["model_name"], "role": r["role"], "calls": int(r["calls"]),
+            "items": int(r["items"]), "input_tokens": int(r["input_tokens"]), "output_tokens": int(r["output_tokens"]),
+            "total_tokens": int(r["total_tokens"]), "estimated": int(r["estimated_calls"]) > 0,
+        })
+    return {
+        "total_tokens": sum(int(r["total_tokens"]) for r in rows),
+        "input_tokens": sum(int(r["input_tokens"]) for r in rows),
+        "output_tokens": sum(int(r["output_tokens"]) for r in rows),
+        "calls": sum(int(r["calls"]) for r in rows),
+        "error_calls": sum(int(r["error_calls"]) for r in rows),
+        "estimated": any(m["estimated"] for m in by_model),
+        "by_role": by_role,
+        "by_model": by_model,
+    }
+
+
+def with_token_usage(fn):
+    """Decorator for an ingest function: adds `token_usage` (see usage_since) to the stats dict it returns.
+    The project and database are read from the call's own `project_id` / `settings` arguments."""
+    import functools
+    import inspect
+
+    sig = inspect.signature(fn)
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        bound = sig.bind_partial(*args, **kwargs)
+        project_id = bound.arguments.get("project_id")
+        settings = bound.arguments.get("settings")
+        db_url = getattr(settings, "database_url", None)
+        baseline = usage_baseline(db_url) if project_id else None
+        result = fn(*args, **kwargs)
+        if isinstance(result, dict) and project_id:
+            usage = usage_since(baseline, project_id, db_url)
+            if usage is not None:
+                result["token_usage"] = usage
+        return result
+
+    return wrapper
+
+
+def format_token_usage(usage: Optional[Dict[str, Any]]) -> str:
+    """One readable block for the CLI / UI log."""
+    if not usage:
+        return "Token usage: not available (model usage log is off or unreachable)."
+    mark = " (some counts are estimates)" if usage.get("estimated") else ""
+    lines = [f"Token usage for this run: {usage['total_tokens']:,} total{mark}"]
+    for role, label in (("embed", "embeddings"), ("llm", "LLM"), ("rerank", "rerank")):
+        r = (usage.get("by_role") or {}).get(role)
+        if r:
+            lines.append(f"  {label:<11}{r['tokens']:>14,} tokens  ({r['items']:,} items in {r['calls']:,} calls)")
+    for m in usage.get("by_model") or []:
+        lines.append(f"    {m['provider']}/{m['model']} ({m['role']}): {m['total_tokens']:,}")
+    if usage.get("error_calls"):
+        lines.append(f"  {usage['error_calls']} failed call(s) not counted")
+    return "\n".join(lines)

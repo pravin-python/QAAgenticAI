@@ -17,7 +17,7 @@ from src.providers.models import LLMConfig, ProviderSpec
 from src.providers.registry import ProviderRegistry
 
 
-def test_default_provider_is_nvidia(monkeypatch):
+def test_default_providers_nvidia_llm_gemini_embeddings(monkeypatch):
     """The defaults come from providers.yaml, not from the developer's own `.env` (which may select another provider)."""
     from src.config import AppSettings
 
@@ -25,7 +25,7 @@ def test_default_provider_is_nvidia(monkeypatch):
         monkeypatch.delenv(var, raising=False)
     registry = ProviderRegistry(settings=AppSettings(_env_file=None))
     assert registry.active_llm_provider == "nvidia"
-    assert registry.active_embed_provider == "nvidia"
+    assert registry.active_embed_provider == "gemini"  # NVIDIA embeddings are unavailable; LLM + rerank stay on NVIDIA
     assert registry.active_rerank_provider == "nvidia"
     assert set(["nvidia", "gemini", "openai", "ollama"]).issubset(
         set(registry.list_providers().keys())
@@ -411,3 +411,73 @@ def test_nvidia_reranker_422_bisects_single_bad_passage_and_preserves_indices(mo
     # Valid items keep exact original indices (3, 2, 0) and highest logit (idx=3) wins!
     assert [it.index for it in items] == [3, 2, 0]
     assert items[0].score == 10.0
+
+
+def test_gemini_embedding_2_has_no_task_type_and_uses_prompt_prefixes():
+    emb = GeminiEmbedder("gemini", "gemini-embedding-2", 3072, "fake-key")
+    assert emb._is_embedding_v2
+    assert emb._format_for_task(["hello"], "query") == ["task: search result | query: hello"]
+    assert emb._format_for_task(["hello"], "passage") == ["title: none | text: hello"]
+
+    legacy = GeminiEmbedder("gemini", "gemini-embedding-001", 1024, "fake-key")
+    assert legacy._format_for_task(["hello"], "query") == ["hello"]
+
+    seen = {}
+
+    class _Models:
+        def embed_content(self, model, contents, config):
+            seen["config"] = config
+            return type("R", (), {"embeddings": [type("E", (), {"values": [0.1, 0.2, 0.3], "statistics": None})() for _ in contents]})()
+
+    client = type("C", (), {"models": _Models()})()
+    emb._call_batch(client, ["x"], "RETRIEVAL_QUERY")
+    assert seen["config"].task_type is None
+    assert seen["config"].output_dimensionality == 3072
+
+
+def test_gemini_embedding_2_sends_one_content_per_text():
+    """gemini-embedding-2 merges a list of plain strings into a single embedding, so each text must be its own Content."""
+    emb = GeminiEmbedder("gemini", "gemini-embedding-2", 3, "fake-key")
+    seen = {}
+
+    class _Models:
+        def embed_content(self, model, contents, config):
+            seen["contents"] = contents
+            return type("R", (), {"embeddings": [type("E", (), {"values": [0.1, 0.2, 0.3], "statistics": None})() for _ in contents]})()
+
+    client = type("C", (), {"models": _Models()})()
+    out = emb._call_batch(client, ["a", "b", "c"], "RETRIEVAL_DOCUMENT")
+    assert len(out) == 3
+    assert [c.parts[0].text for c in seen["contents"]] == ["a", "b", "c"]
+
+
+def test_gemini_bulk_passages_use_batch_but_live_calls_use_the_standard_api():
+    """Project ingest (several passages) -> Batch API; a query or anything under realtime_embedding() -> sync."""
+    emb = GeminiEmbedder("gemini", "gemini-embedding-2", 3, "k", batch_mode="batch_api", batch_min_texts=2)
+    calls = {"batch": 0, "sync": 0}
+
+    def _fake_batch(client, texts, task_type):
+        calls["batch"] += 1
+        return [[0.1, 0.2, 0.3] for _ in texts]
+
+    def _fake_sync(client, texts, task_type):
+        calls["sync"] += 1
+        return [[0.1, 0.2, 0.3] for _ in texts]
+
+    emb._run_batch_job = _fake_batch
+    emb._call_batch = _fake_sync
+    import google.genai as genai
+
+    real_client = genai.Client
+    genai.Client = lambda *a, **k: object()
+    try:
+        emb.embed_texts(["p1", "p2", "p3"], input_type="passage")
+        assert calls == {"batch": 1, "sync": 0}                     # bulk ingest
+        emb.embed_query("where is checkout?")
+        assert calls == {"batch": 1, "sync": 1}                     # live search query
+        emb.embed_realtime(["a", "b", "c"], input_type="passage")
+        assert calls == {"batch": 1, "sync": 2}                     # several passages, but a user is waiting
+        emb.embed_texts(["q1", "q2"], input_type="passage")
+        assert calls["batch"] == 2                                   # and ingest goes back to batch afterwards
+    finally:
+        genai.Client = real_client

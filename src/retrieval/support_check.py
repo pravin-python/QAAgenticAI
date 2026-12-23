@@ -121,7 +121,7 @@ def embedding_similarity(registry: Any = None) -> Optional[Similarity]:
     def vec(text: str, kind: str) -> List[float]:
         key = f"{kind}:{text}"
         if key not in cache:
-            cache[key] = embedder.embed_texts([text], input_type="query" if kind == "q" else "passage")[0]
+            cache[key] = embedder.embed_realtime([text], input_type="query" if kind == "q" else "passage")[0]  # a user is waiting: standard API
         return cache[key]
 
     def sim(claim: str, span: str) -> Optional[float]:

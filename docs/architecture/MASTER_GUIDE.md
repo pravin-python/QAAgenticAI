@@ -138,7 +138,7 @@ The complete list of commands is in Part 5, section 5.3 (46 when first counted; 
 3. Citations look like `[path:10-45@commit]` for code and `[doc:<source_id> p.12-14]` for documents.
 4. The grounding gate retries **once**, then abstains. The per-claim support check is **on but report-only** by default (`STRICT_SUPPORT` is off).
 5. Search is **hybrid**: lexical, trigram symbol, and vector branches, fused by reciprocal rank fusion (k = 60), then reranked. Wiki results are capped at a quarter of the results.
-6. The default LLM in `providers.yaml` is `meta/llama-3.3-70b-instruct` through NVIDIA NIM; embeddings use `nvidia/nemotron-3.5-embed-1b`.
+6. The default LLM in `providers.yaml` is `meta/llama-3.3-70b-instruct` through NVIDIA NIM; embeddings use `gemini-embedding-2` (3072 dims; the NVIDIA embed models are unavailable, so `embed_provider` is `gemini`), stored in database `agentqag`.
 7. A **requirement** is `tested` only through a marker in a test file, and `verified` only after a passing run is recorded.
 8. Each project has its **own partition** of the big tables, so one project's data never affects another's ranking.
 9. The offline evaluation baseline is 26 of 30 questions (87%, Wilson 95% interval 0.70 to 0.95). Endpoint questions are 0 of 3 because nested handlers are not symbol units.
@@ -458,7 +458,7 @@ Every LLM, embedding and reranker call goes through a registry (`src/providers/r
 | Provider | Kind | Default LLM | Embeddings | Reranker |
 |---|---|---|---|---|
 | `nvidia` (**default for all three roles**) | OpenAI-compatible (NVIDIA NIM) | `meta/llama-3.3-70b-instruct` | `nvidia/nemotron-3.5-embed-1b`, 2048 dims | `nvidia/nemotron-3.5-rerank-1b` |
-| `gemini` | native Google Gemini | `gemini-2.5-flash` (also `gemini-2.5-pro`) | `gemini-embedding-001`, 1024 dims | none |
+| `gemini` (**default for embeddings**) | native Google Gemini | `gemini-2.5-flash` (also `gemini-2.5-pro`) | `gemini-embedding-2`, 3072 dims (no `task_type`; queries/passages are prefixed `task: search result | query:` / `title: none | text:`) | none |
 | `openai` | OpenAI-compatible | `gpt-4.1-mini` (also `gpt-4.1`, `gpt-4o`) | `text-embedding-3-small`, 1024 dims | none |
 | `ollama` | OpenAI-compatible, local, key optional | `qwen2.5-coder:14b` (also `llama3.1:8b`) | `nomic-embed-text`, 768 dims | none |
 

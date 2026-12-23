@@ -21,7 +21,7 @@ from src.ingestion.sync_engine import compute_sync_impact
 from src.ingestion.lifecycle import record_publish
 from src.ingestion.wiki_compiler import WikiCompiler
 from src.providers.registry import ProviderRegistry, get_provider_registry
-from src.providers.usage_tracker import usage_scope
+from src.providers.usage_tracker import usage_scope, with_token_usage
 
 logger = logging.getLogger(__name__)
 
@@ -421,6 +421,7 @@ def _fail_snapshot(
         repo_db.mark_snapshot_failed(conn, snapshot_id, str(exc))
 
 
+@with_token_usage
 def ingest_repository(
     project_id: str,
     repo_source: str,
@@ -775,6 +776,7 @@ def sync_repository(
     )
 
 
+@with_token_usage
 def ingest_brd(
     project_id: str,
     brd_file: Path,
@@ -998,6 +1000,7 @@ def ingest_brd(
             raise
 
 
+@with_token_usage
 def ingest_project(
     project_id: str,
     repo_source: str,

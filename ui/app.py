@@ -681,7 +681,8 @@ def start_ingest_job(project: str, repo: str, *, branch: str, brd: Optional[Any]
         brd_path = INGEST / f"{project}__{job_id}__{_slug(Path(brd.name).stem)}{Path(brd.name).suffix.lower()}"
         brd_path.write_bytes(brd.getvalue())
         cmd.append(f"--brd={brd_path}")
-    env = {**os.environ, "NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "160", "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
+    env = {**os.environ, "NO_COLOR": "1", "TERM": "dumb", "COLUMNS": "160", "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8",
+           "QA_INGEST_RESULT_FILE": str(stem.with_suffix(".usage.json"))}  # the CLI leaves the run's token totals here
     with open(stem.with_suffix(".log"), "wb") as log:
         proc = subprocess.Popen(["bash", "-c", '"$@"; echo $? > "$0"', str(stem.with_suffix(".exit")), *cmd], cwd=ROOT, env=env,
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -695,7 +696,37 @@ def start_ingest_job(project: str, repo: str, *, branch: str, brd: Optional[Any]
 def ingest_jobs() -> List[Dict[str, Any]]:
     if not INGEST.is_dir():
         return []
-    return sorted((m for m in (read_json(p) for p in INGEST.glob("*.json")) if m), key=lambda m: m["started"], reverse=True)
+    # `<job>.usage.json` is the token-usage result the CLI writes, not a job record
+    return sorted((m for m in (read_json(p) for p in INGEST.glob("*.json") if not p.name.endswith(".usage.json")) if m),
+                  key=lambda m: m["started"], reverse=True)
+
+
+def ingest_token_usage(meta: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The token totals the finished ingest wrote (src/cli_ingest.py), or None while it runs / when it did not report any."""
+    data = read_json(Path(meta["stem"]).with_suffix(".usage.json"))
+    return (data or {}).get("token_usage") or None
+
+
+def show_token_usage(usage: Dict[str, Any]) -> None:
+    """Total tokens a project ingest used, split by embeddings / LLM / rerank, with the model behind each number."""
+    st.markdown("**Token usage for this run**")
+    roles = usage.get("by_role") or {}
+    cols = st.columns(4)
+    cols[0].metric("Total tokens", f"{usage['total_tokens']:,}")
+    for col, (role, label) in zip(cols[1:], (("embed", "Embedding tokens"), ("llm", "LLM tokens"), ("rerank", "Rerank tokens"))):
+        r = roles.get(role)
+        col.metric(label, f"{r['tokens']:,}" if r else "0", help=(f"{r['items']:,} items in {r['calls']:,} calls" if r else None))
+    if usage.get("by_model"):
+        st.dataframe(pd.DataFrame([{"Model": f"{m['provider']}/{m['model']}", "Used for": m["role"], "Calls": m["calls"], "Items": m["items"],
+                                    "Tokens": m["total_tokens"], "Estimated": "yes" if m["estimated"] else "no"} for m in usage["by_model"]]),
+                     hide_index=True, width="stretch")
+    notes = []
+    if usage.get("estimated"):
+        notes.append("Some counts are estimates (about 4 characters per token) because the provider did not report them.")
+    if usage.get("error_calls"):
+        notes.append(f"{usage['error_calls']} failed call(s) are not counted.")
+    if notes:
+        st.caption(" ".join(notes))
 
 
 def ingest_panel(meta: Dict[str, Any]) -> None:
@@ -711,6 +742,12 @@ def ingest_panel(meta: Dict[str, Any]) -> None:
         st.caption(f"{icon} · `{meta['project']}`{elapsed} · {meta['repo']}" + (f" · branch {meta['branch']}" if meta.get("branch") else "")
                    + (f" · BRD {meta['brd']}" if meta.get("brd") else ""))
         st.code(log_tail(meta) or "(no output yet)", language=None, height=220)
+        if status != "running":
+            usage = ingest_token_usage(meta)
+            if usage:
+                show_token_usage(usage)
+            elif status == "done":
+                st.caption("No token usage was recorded for this run (the model usage log is off, or the job predates this feature).")
         if status == "running" and st.button("Stop", key=f"stop_ingest_{Path(meta['stem']).name}"):
             stop_job(meta)
             st.rerun()
@@ -834,6 +871,7 @@ def view_project_list(ctx: Dict[str, Any]) -> None:
         ingest_panel(jobs[0])
         if len(jobs) > 1:
             st.dataframe(pd.DataFrame([{"Project": m["project"], "Repository": m["repo"], "Status": job_status(m),
+                                        "Tokens": (ingest_token_usage(m) or {}).get("total_tokens"),
                                         "Started": datetime.fromtimestamp(m["started"])} for m in jobs[1:]]),
                          hide_index=True, width="stretch",
                          column_config={"Started": st.column_config.DatetimeColumn(format="YYYY-MM-DD HH:mm")})

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import hashlib
 import json
@@ -19,6 +20,20 @@ from src.providers.usage_tracker import estimate_tokens, record_model_usage
 logger = logging.getLogger(__name__)
 
 InputType = Literal["passage", "query"]
+
+# True inside `realtime_embedding()`: whatever is embedded there goes through the standard (sync) API, never the Batch API.
+_force_sync: contextvars.ContextVar[bool] = contextvars.ContextVar("embed_force_sync", default=False)
+
+
+@contextlib.contextmanager
+def realtime_embedding():
+    """Embeddings requested while a user waits (a search, a support check) use the standard API for an immediate answer.
+    Bulk project ingest does not enter this block, so it keeps the cheaper Batch API."""
+    token = _force_sync.set(True)
+    try:
+        yield
+    finally:
+        _force_sync.reset(token)
 
 _GEMINI_TERMINAL_STATES = {
     "JOB_STATE_SUCCEEDED",
@@ -284,13 +299,15 @@ class BaseEmbedder(ABC):
         sync_worker: Callable[[List[str]], List[Optional[List[float]]]],
         batch_job_fn: Callable[[List[str]], List[Optional[List[float]]]],
     ) -> List[Optional[List[float]]]:
-        """Unified router: dedup -> Batch API for bulk passages (with 404/fallback) -> parallel sync waves."""
+        """Unified router: dedup -> Batch API for bulk passages (with 404/fallback) -> parallel sync waves.
+        Queries, and anything inside `realtime_embedding()`, always use the sync path."""
         if not texts:
             return []
 
         def _run_unique(unique: List[str]) -> List[Optional[List[float]]]:
             if (
                 input_type == "passage"
+                and not _force_sync.get()
                 and self.uses_async_batch_api
                 and len(unique) >= self.batch_min_texts
             ):
@@ -318,7 +335,14 @@ class BaseEmbedder(ABC):
         """Embed a batch of texts and return normalized float vectors."""
 
     def embed_query(self, query: str) -> List[float]:
-        return self.embed_texts([query], input_type="query")[0]
+        """A live search query: standard API, answered immediately."""
+        with realtime_embedding():
+            return self.embed_texts([query], input_type="query")[0]
+
+    def embed_realtime(self, texts: List[str], input_type: InputType = "query") -> List[Optional[List[float]]]:
+        """Like embed_texts, for a user who is waiting: never the Batch API, even for several passages."""
+        with realtime_embedding():
+            return self.embed_texts(texts, input_type=input_type)
 
 
 class OpenAICompatibleEmbedder(BaseEmbedder):
@@ -565,16 +589,35 @@ class GeminiEmbedder(BaseEmbedder):
             usage_db_url=usage_db_url,
         )
 
+    @property
+    def _is_embedding_v2(self) -> bool:
+        """gemini-embedding-2 has no `task_type`: the task is stated inside the text (see `_format_for_task`)."""
+        return "embedding-2" in (self.model_name or "").lower()
+
+    def _format_for_task(self, texts: List[str], input_type: InputType) -> List[str]:
+        """gemini-embedding-2 prompt formats: queries `task: search result | query: ...`, passages `title: none | text: ...`."""
+        if not self._is_embedding_v2:
+            return texts
+        prefix = "task: search result | query: " if input_type == "query" else "title: none | text: "
+        return [prefix + (t or " ") for t in texts]
+
     def _call_batch(self, client: Any, batch: List[str], task_type: str) -> List[Optional[List[float]]]:
         from google.genai import types
 
         def _send(chunk: List[str]) -> List[Optional[List[float]]]:
             t0 = time.perf_counter()
             try:
+                cfg_kwargs: Dict[str, Any] = {"output_dimensionality": self.dimensions}
+                if not self._is_embedding_v2:
+                    cfg_kwargs["task_type"] = task_type
+                # gemini-embedding-2 folds a list of plain strings into ONE embedding; one Content per text keeps them separate.
+                contents: Any = (
+                    [types.Content(parts=[types.Part(text=t)]) for t in chunk] if self._is_embedding_v2 else chunk
+                )
                 resp = client.models.embed_content(
                     model=self.model_name,
-                    contents=chunk,
-                    config=types.EmbedContentConfig(task_type=task_type, output_dimensionality=self.dimensions),
+                    contents=contents,
+                    config=types.EmbedContentConfig(**cfg_kwargs),
                 )
                 if len(resp.embeddings) != len(chunk):
                     raise RuntimeError(f"Gemini returned {len(resp.embeddings)} embeddings for {len(chunk)} inputs")
@@ -582,6 +625,8 @@ class GeminiEmbedder(BaseEmbedder):
                     int(getattr(getattr(emb, "statistics", None), "token_count", 0) or 0)
                     for emb in resp.embeddings
                 )
+                if stat_tokens <= 0:  # gemini-embedding-2 reports the billed count once per call, not per embedding
+                    stat_tokens = int(getattr(getattr(resp, "usage_metadata", None), "prompt_token_count", 0) or 0)
                 in_tok = stat_tokens if stat_tokens > 0 else estimate_tokens(chunk)
                 self._record_embed_usage(
                     operation="embed_sync",
@@ -613,7 +658,7 @@ class GeminiEmbedder(BaseEmbedder):
             req: Dict[str, Any] = {"content": {"parts": [{"text": txt}]}}
             if self.dimensions:
                 req["output_dimensionality"] = int(self.dimensions)
-            if task_type and "embedding-2" not in (self.model_name or "").lower():
+            if task_type and not self._is_embedding_v2:
                 req["task_type"] = task_type
             return json.dumps({"key": f"request_{idx}", "request": req}, ensure_ascii=False)
 
@@ -621,7 +666,8 @@ class GeminiEmbedder(BaseEmbedder):
 
         def _extract_gem_values(item: dict, _key: str) -> Any:
             resp = item.get("response") or {}
-            tc = resp.get("tokenCount") or resp.get("token_count")
+            usage_md = resp.get("usageMetadata") or resp.get("usage_metadata") or {}  # gemini-embedding-2 reports it here
+            tc = resp.get("tokenCount") or resp.get("token_count") or usage_md.get("promptTokenCount") or usage_md.get("prompt_token_count")
             if tc:
                 token_acc["in"] += int(tc)
                 token_acc["seen_usage"] = True
@@ -713,6 +759,7 @@ class GeminiEmbedder(BaseEmbedder):
 
         client = genai.Client(api_key=self.api_key)
         task_type = "RETRIEVAL_QUERY" if input_type == "query" else "RETRIEVAL_DOCUMENT"
+        texts = self._format_for_task(texts, input_type)
         return self._embed_with_batch_or_sync(
             texts,
             input_type,

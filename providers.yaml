@@ -4,7 +4,7 @@
 
 defaults:
   llm_provider: nvidia
-  embed_provider: nvidia
+  embed_provider: gemini
   rerank_provider: nvidia
 
 providers:
@@ -53,8 +53,8 @@ providers:
       temperature: 0.1
       max_tokens: 4096
     embeddings:
-      default_model: gemini-embedding-001
-      dimensions: 1024
+      default_model: gemini-embedding-2
+      dimensions: 3072   # native size of gemini-embedding-2 (no truncation); halfvec HNSW allows up to 4000
       batch_size: 100
       concurrency: 4
       batch_mode: batch_api
