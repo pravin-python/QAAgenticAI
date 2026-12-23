@@ -19,7 +19,7 @@ import xml.etree.ElementTree as ET
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse, urlsplit
 
 from src.ingestion.git_ingestor import _run_git
 from src.qa_gen.agentic.models import ContextBrief, Requirement
@@ -548,6 +548,43 @@ def catalogue_row_self_specified(req: Requirement) -> bool:
     return req.source == "task" and bool(_CATALOGUE_ROW_WITH_PASS.search(req.task_quote or req.text or ""))
 
 
+def _url_key(url: str, base: str) -> Optional[Tuple[str, Optional[int], str, str]]:
+    try:
+        p = urlsplit(urljoin(base, url))
+        if not p.hostname:
+            return None
+        return p.hostname.lower(), p.port, p.path.rstrip("/") or "/", p.query
+    except ValueError:
+        return None
+
+
+def _retarget_live_post_form_pages(brief: ContextBrief) -> List[Dict[str, str]]:
+    """Keep live-observed POST form actions as submit destinations, not pages for the browser to open directly."""
+    clues = (brief.kb or {}).get("live_clues") or {}
+    base = brief.url or ""
+    if not base:
+        return []
+    actions = {
+        key for form in clues.get("forms") or []
+        if isinstance(form, dict) and str(form.get("method") or "get").lower() == "post"
+        if (key := _url_key(str(form.get("action") or ""), base))
+    }
+    if not actions:
+        return []
+    target = urlsplit(base).path or "/"
+    moved: List[Dict[str, str]] = []
+    for req in brief.requirements:
+        old_pages = list(req.pages)
+        req.pages = [target if _url_key(page, base) in actions else page for page in req.pages]
+        for old, new in zip(old_pages, req.pages):
+            if old != new:
+                moved.append({"requirement": req.id, "from": old, "to": new})
+    still_used = {_url_key(page, base) for req in brief.requirements for page in req.pages}
+    brief.candidate_urls = [url for url in brief.candidate_urls
+                            if _url_key(url, base) not in actions or _url_key(url, base) in still_used]
+    return moved
+
+
 def behaviour_handler_missing(req: Requirement, cited: str, files: List[str]) -> bool:
     """A requirement that says a click opens, closes or toggles something, whose cited code is only markup and styles. The
     markup says WHAT is clicked and the styles what it looks like; the script that reacts is what the requirement is about.
@@ -626,6 +663,7 @@ def validate_brief(brief: ContextBrief, repo: RepoAtCommit, ledger: Optional[Evi
             if repo.repo_dir is not None and repo.head_matches:
                 block_hooks_found += _other_code_on_block(req, repo, theme_list, (brief.kb or {}).get("live_clues"))
 
+    post_form_actions_retargeted = _retarget_live_post_form_pages(brief)
     urls = _url_list([*brief.candidate_urls, *(p for r in brief.requirements for p in r.pages)])
     brief.candidate_urls = urls
     url_checks = [classify_url(u, brief.url, repo) for u in urls]
@@ -659,6 +697,7 @@ def validate_brief(brief: ContextBrief, repo: RepoAtCommit, ledger: Optional[Evi
         "other_code_on_cited_block": block_hooks_found,
         "behaviour_code_not_cited": no_handler,
         "pages_that_only_accept_post": post_pages,
+        "post_form_actions_retargeted": post_form_actions_retargeted,
         "urls": url_checks,
         "urls_needing_attention": [u["url"] for u in bad_urls],
         "repo_at_snapshot_commit": repo.head_matches,

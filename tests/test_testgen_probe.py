@@ -40,6 +40,20 @@ def test_probe_marks_hidden_target_and_adds_its_opener_as_a_target(tmp_path):
     assert len(m2.targets) == 3 and len(m2.targets[0].navigation) == 1
 
 
+def test_probe_preserves_form_method_for_live_write_safety(tmp_path):
+    run = _run(tmp_path)
+
+    def fake(cfg, out):
+        Path(out).write_text(json.dumps({"pages": {"/": {"status": 200, "inventory": [
+            {"role": "button", "name": "Subscribe", "form": {"id": "newsletter", "method": "post",
+                                                               "action": "https://shop.test/subscribe"}}
+        ]}}, "targets": {}}))
+
+    live_probe.run_probe(run, "https://shop.test", ["shop.test"], runner=fake)
+    m = UiMap.model_validate(json.loads((run / "ui_map.json").read_text()))
+    assert m.validation["live"]["inventory"]["/"][0]["form"]["method"] == "post"
+
+
 def test_probe_refuses_a_production_host_that_is_not_listed(tmp_path):
     import pytest
     run = _run(tmp_path)
@@ -235,11 +249,14 @@ def test_a_header_control_is_described_by_the_header_and_its_place_not_by_a_head
 def _label_run(tmp_path: Path, targets=()) -> Path:
     write_map(UiMap(run_id="r", project="p", kb={}, stage={}, targets=list(targets)), tmp_path)
     reqs = [
-        {"id": "R1", "text": 'Each hero slide has a "Shop Now" button', "task_quote": 'Each hero slide has a "Shop Now" button.',
+        {"id": "R1", "text": 'Each hero slide has a "Shop Now" button', "source": "task",
+         "task_quote": 'Each hero slide has a "Shop Now" button.',
          "pages": ["/"], "code": ["app/x/home_slider.xml:31-44@abc"]},
-        {"id": "R3", "text": 'A "Load More" button is below the products', "pages": ["/"], "code": ["app/x/home_classic.xml:254-272@abc"]},
-        {"id": "R2", "text": 'Opening the mini-cart shows "You have no items in your shopping cart."', "pages": ["/"], "code": []},
-        {"id": "R4", "text": 'the form at "/checkout/{id}" says "Hello"', "pages": ["/checkout/{id}"], "code": []},
+        {"id": "R3", "text": 'A "Load More" button is below the products', "source": "task", "pages": ["/"],
+         "code": ["app/x/home_classic.xml:254-272@abc"]},
+        {"id": "R2", "text": 'Opening the mini-cart shows "You have no items in your shopping cart."', "source": "task",
+         "pages": ["/"], "code": []},
+        {"id": "R4", "text": 'the form at "/checkout/{id}" says "Hello"', "source": "task", "pages": ["/checkout/{id}"], "code": []},
     ]
     (tmp_path / "requirements.json").write_text(json.dumps({"requirements": reqs, "candidate_urls": ["/"], "task": "t"}))
     return tmp_path
@@ -276,6 +293,83 @@ def test_a_page_with_labels_and_no_target_is_still_probed_and_a_shown_label_beco
     assert len(UiMap.model_validate(json.loads((run / "ui_map.json").read_text())).targets) == 1
 
 
+def test_a_shown_label_repairs_a_matching_target_whose_locator_missed(tmp_path):
+    target = UiTarget(id="T1", requirement_ids=["R1"], page="/", kind="button", name="Shop Now button",
+                      locator="page.locator('.wrong-shop-now')", code=["app/x/home_slider.xml:31-44@abc"])
+    run = _label_run(tmp_path, [target])
+
+    def fake(cfg, out):
+        Path(out).write_text(json.dumps({
+            "pages": {"/": {"status": 200, "error": None, "inventory": [
+                {"role": "link", "name": "Shop Now", "locator": "page.getByRole('link', { name: \"Shop Now\", exact: true })",
+                 "visible": True}
+            ]}},
+            "targets": {"T1": {"count": 0, "visible": False, "matches_nothing": True}},
+            "labels": {"/": {
+                "Shop Now": {"count": 1, "shown": 1, "role": "link",
+                             "locator": 'page.getByRole(\'link\', { name: "Shop Now" })',
+                             "samples": [{"role": "link", "name": "Shop Now", "text": ""}]},
+                "Load More": {"count": 0, "shown": 0, "role": None, "locator": None, "samples": []},
+            }},
+        }))
+
+    res = live_probe.run_probe(run, "https://shop.test", ["shop.test"], runner=fake)
+    m = UiMap.model_validate(json.loads((run / "ui_map.json").read_text()))
+    (t,) = m.targets
+    assert t.id == "T1" and t.kind == "link"
+    assert t.locator == 'page.getByRole(\'link\', { name: "Shop Now" })'
+    assert t.alternatives == ["page.locator('.wrong-shop-now')"]
+    assert t.live["visible"] is True and t.live["locator_replaced_from_label"] is True
+    assert "T1" == m.validation["live"]["labels"]["/"]["Shop Now"]["target"]
+    assert "R1" not in res["requirements_absent_live"]
+    assert m.validation["live"]["inventory"]["/"][0]["name"] == "Shop Now"
+
+
+def test_task_specified_requirement_with_only_failed_selectors_is_unverified_not_absent(tmp_path):
+    target = UiTarget(id="T1", requirement_ids=["R1"], page="/", kind="button", name="Shop Now button",
+                      locator="page.locator('.wrong-shop-now')", code=["app/x/home_slider.xml:31-44@abc"])
+    run = _label_run(tmp_path, [target])
+
+    def fake(cfg, out):
+        Path(out).write_text(json.dumps({
+            "pages": {"/": {"status": 200, "error": None}},
+            "targets": {"T1": {"count": 0, "visible": False, "matches_nothing": True}},
+            "labels": {"/": {
+                "Shop Now": {"count": 0, "shown": 0, "role": None, "locator": None, "samples": []},
+                "Load More": {"count": 0, "shown": 0, "role": None, "locator": None, "samples": []},
+            }},
+        }))
+
+    res = live_probe.run_probe(run, "https://shop.test", ["shop.test"], runner=fake)
+    m = UiMap.model_validate(json.loads((run / "ui_map.json").read_text()))
+    assert res["requirements_absent_live"] == []
+    assert res["requirements_unverified_live"] == ["R1"]
+    assert m.validation["live"]["requirements_unverified_live"] == ["R1"]
+    assert "none of R1's elements" not in (m.targets[0].note or "")
+
+
+def test_short_navigation_labels_do_not_match_as_substrings_of_other_labels(tmp_path):
+    run = _label_run(tmp_path)
+    m = UiMap(run_id="r", project="p", kb={}, stage={}, targets=[
+        UiTarget(id="T1", requirement_ids=["R2"], page="/", name="Women main nav link", locator="page.locator('.women')"),
+        UiTarget(id="T2", requirement_ids=["R2"], page="/", name="Men main nav link", locator="page.locator('.men')"),
+    ])
+    res = {
+        "pages": {"/": {"status": 200}},
+        "targets": {"T1": {"count": 0, "visible": False}, "T2": {"count": 0, "visible": False}},
+        "labels": {"/": {
+            "Women": {"count": 1, "shown": 1, "role": "link", "locator": "women-link",
+                      "samples": [{"role": "link", "name": "Women"}]},
+            "Men": {"count": 1, "shown": 1, "role": "link", "locator": "men-link",
+                    "samples": [{"role": "link", "name": "Men"}]},
+        }},
+    }
+
+    live_probe.apply_labels(m, run, res, {"/": {"Women": ["R2"], "Men": ["R2"]}})
+
+    assert m.targets[0].locator == "women-link" and m.targets[1].locator == "men-link"
+
+
 def test_a_label_the_page_does_not_show_adds_a_note_to_the_targets_of_its_requirement(tmp_path):
     run = _label_run(tmp_path, [UiTarget(id="T1", requirement_ids=["R3"], page="/", name="more link", locator="page.locator('a.more')",
                                          code=["a.phtml:1-2@abc"])])
@@ -297,6 +391,19 @@ def test_the_designer_is_shown_the_live_labels(tmp_path):
     m = UiMap(run_id="r", project="p", kb={}, stage={}, targets=[], validation={"live": {"labels": {"/": {
         "Shop Now": {"shown": 3, "count": 3, "role": "link", "says": "3 shown (link)", "requirements": ["R1"], "target": "T1"}}}}})
     assert map_for_prompt(m)["live_labels"] == [{"page": "/", "text": "Shop Now", "live": "3 shown (link)", "requirements": ["R1"], "target": "T1"}]
+
+
+def test_a_task_specified_requirement_and_inventory_reach_the_designer():
+    from src.qa_gen.agentic.designer import _requirement_for_prompt, map_for_prompt
+    from src.qa_gen.agentic.models import Requirement
+
+    r = Requirement(id="R1", text="My Account opens the account panel", task_quote="My Account opens the account panel",
+                    status="unclear", unclear_reason="no click handler citation", pages=["/"])
+    inventory = {"/": [{"role": "button", "name": "My Account", "locator": "page.getByRole('button', { name: \"My Account\" })"}]}
+    m = UiMap(run_id="r", project="p", kb={}, stage={}, targets=[], validation={"live": {"inventory": inventory}})
+    d = _requirement_for_prompt(r, m)
+    assert d["status"] == "task_specified" and d["task_specified"] is True
+    assert map_for_prompt(m)["live_inventory"] == inventory
 
 
 def test_an_unclear_requirement_with_a_shown_live_target_reaches_the_designer_as_live_confirmed():

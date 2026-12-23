@@ -129,6 +129,20 @@ def test_caps_ids_and_determinism():
     assert all("past the cap" in o.reason for o in kept if o.level == "should")
 
 
+def test_task_specified_unclear_requirement_gets_a_case_obligation_not_a_question():
+    req = {"id": "R10", "text": "Watches carousel contains eight products", "source": "task",
+           "task_quote": "The carousel contains eight products", "status": "unclear"}
+    obls = _plan(reqs=[req], m={"targets": []}, facts=[])
+    assert len(obls) == 1 and obls[0].kind == "positive_flow"
+
+
+def test_vague_unclear_task_requirement_still_asks_for_clarification():
+    req = {"id": "R10", "text": "Search works properly", "source": "task",
+           "task_quote": "Search should work properly", "status": "unclear"}
+    obls = _plan(reqs=[req], m={"targets": []}, facts=[])
+    assert len(obls) == 1 and obls[0].kind == "needs_clarification"
+
+
 def test_max_limits_give_at_and_above_and_value_limits_on_fields():
     facts = [_fact("L1", "limit", "maxlength", ["R1"], value=20, target_ids=["T1"]),
              _fact("L2", "limit", "min", ["R2"], value=1, target_ids=["T1"])]

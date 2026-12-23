@@ -120,6 +120,29 @@ def _ledger(brief: ContextBrief, m: UiMap) -> EvidenceLedger:
     return led
 
 
+def test_task_specified_unclear_requirement_is_uncovered_not_a_clarification(repo):
+    brief, m = _brief(), _map()
+    brief.requirements[0].status = "unclear"
+    cs = set_from_output(DesignerOutput(cases=[]), brief, m, {}, None)
+
+    validate_cases(cs, brief, m, repo, _ledger(brief, m))
+
+    assert "R1" in cs.validation["requirements_not_covered"]
+    assert "R1" not in cs.validation["requirements_need_question"]
+
+
+def test_designer_cannot_turn_a_task_specified_outcome_into_a_question(repo):
+    brief, m = _brief(), _map()
+    brief.requirements[0].status = "unclear"
+    output = DesignerOutput(cases=[_case("C1", reqs=("R1",), steps=[], assertions=[],
+                                         needs_clarification="What should happen?")])
+    cs = set_from_output(output, brief, m, {}, None)
+
+    validate_cases(cs, brief, m, repo, _ledger(brief, m))
+
+    assert any(p["code"] == "clarification_but_task_specified" for p in cs.validation["problems"])
+
+
 def _case(cid="C1", reqs=("R2",), steps=None, assertions=None, **kw):
     return {"id": cid, "title": f"case {cid}", "type": kw.pop("type", "negative"), "requirement_ids": list(reqs),
             "steps": steps if steps is not None else [{"action": "goto", "url": "/brands"},
@@ -602,6 +625,14 @@ def test_an_assertion_holding_the_value_or_a_reason_naming_it_closes_the_gap(rep
     assert cs.validation["requirement_gaps"] == []
 
 
+def test_a_visible_target_named_active_does_not_prove_its_active_state(repo):
+    visible = {"kind": "visible", "target": "the active search box", "source": "task",
+               "ref": "searching adds ?keyword= to the URL and marks the search box active"}
+    cs = _gap_gate(repo, [_case("C1", reqs=("R1",), type="functional", steps=_SEARCH, assertions=[_URL_ONLY, visible])])
+    assert any(g["code"] == "clause_unchecked" and g["value"] == "active"
+               for g in cs.validation["requirement_gaps"])
+
+
 def test_a_case_covering_a_list_filter_without_reading_the_items_is_a_coverage_gap(repo):
     from src.qa_gen.agentic.expected_facts import Fact
     from src.qa_gen.agentic.obligations import Obligation
@@ -617,6 +648,148 @@ def test_a_case_covering_a_list_filter_without_reading_the_items_is_a_coverage_g
              "ref": "searching adds ?keyword= to the URL and marks the search box active"}
     cs = _gap_gate(repo, [{**url_only, "assertions": [_URL_ONLY, items]}], facts=[f], obligations=[o])
     assert "filter_results_unchecked" not in {g["code"] for g in cs.validation["requirement_gaps"]}
+
+
+def _custom_gap_gate(repo, text, quote, page_should, case, *, status="cited"):
+    brief, m = _brief(), _map()
+    brief.task = quote
+    r = brief.requirements[0]
+    r.text, r.task_quote = text, quote
+    r.status = status
+    if status == "unclear":
+        r.source = "task"
+    r.page_should.contain, r.page_should.do = page_should.get("contain", []), page_should.get("do", [])
+    output = DesignerOutput.model_validate({"cases": [case]})
+    cs = set_from_output(output, brief, m, {}, None)
+    return validate_cases(cs, brief, m, repo, _ledger(brief, m))
+
+
+def test_explicit_task_cardinality_is_checked_against_the_asserted_count(repo):
+    quote = "The carousel contains eight products."
+    case = _case("C1", reqs=("R1",), type="functional", steps=[{"action": "goto", "url": "/brands"}],
+                 assertions=[{"kind": "count", "target": "the carousel product cards", "expected": 1,
+                              "source": "task", "ref": quote}])
+    cs = _custom_gap_gate(repo, quote, quote, {"contain": ["8 products"]}, case, status="unclear")
+    assert any(g["code"] == "task_count_mismatch" and g["value"] == "8 product"
+               for g in cs.validation["requirement_gaps"])
+    assert not cs.validation["ok"]
+
+    case["assertions"][0]["expected"] = 8
+    cs = _custom_gap_gate(repo, quote, quote, {"contain": ["8 products"]}, case, status="unclear")
+    assert not [g for g in cs.validation["requirement_gaps"] if g["code"].startswith("task_count_")]
+    assert not [p for p in cs.validation["problems"] if p["code"] == "literal_not_in_source"]
+
+
+def test_minimum_task_count_requires_a_greater_than_or_equal_assertion(repo):
+    quote = "At least eight products appear in the carousel."
+    case = _case("C1", reqs=("R1",), type="functional", steps=[{"action": "goto", "url": "/brands"}],
+                 assertions=[{"kind": "count", "target": "carousel product cards", "expected": 8, "count_op": "gte",
+                              "source": "task", "ref": quote}])
+    cs = _custom_gap_gate(repo, quote, quote, {}, case)
+    assert not [g for g in cs.validation["requirement_gaps"] if g["code"].startswith("task_count_")]
+
+
+def test_navigation_requires_a_destination_check_after_a_click(repo):
+    quote = "Selecting a product card opens its matching product page."
+    page_should = {"do": ["selecting a product card opens its matching product page"]}
+    case = _case("C1", reqs=("R1",), type="functional", steps=[
+        {"action": "goto", "url": "/brands"}, {"action": "click", "target": "the product card"}],
+        assertions=[{"kind": "visible", "target": "the product card", "source": "task", "ref": quote}])
+    cs = _custom_gap_gate(repo, quote, quote, page_should, case)
+    assert any(g["code"] == "navigation_destination_unchecked" for g in cs.validation["requirement_gaps"])
+
+    case["assertions"].append({"kind": "url_contains", "expected": "product", "after_step": 2,
+                               "source": "task", "ref": quote})
+    cs = _custom_gap_gate(repo, quote, quote, page_should, case)
+    assert not [g for g in cs.validation["requirement_gaps"] if g["code"] == "navigation_destination_unchecked"]
+
+
+def test_state_change_needs_a_post_action_assertion_about_the_changed_subject(repo):
+    quote = "Select the Blue option; the product preview changes to 'Blue preview'."
+    case = _case("C1", reqs=("R1",), type="functional", steps=[
+        {"action": "goto", "url": "/brands"}, {"action": "click", "target": "the Blue option"}],
+        assertions=[{"kind": "visible", "target": "the Blue option", "source": "task", "ref": quote}])
+    cs = _custom_gap_gate(repo, quote, quote, {"do": ["selecting an option changes the preview"]}, case)
+    assert any(g["code"] == "changed_state_unchecked" for g in cs.validation["requirement_gaps"])
+
+    case["assertions"].append({"kind": "text_equals", "target": "the product preview", "expected": "Blue preview",
+                               "after_step": 2, "source": "task", "ref": quote})
+    cs = _custom_gap_gate(repo, quote, quote, {"do": ["selecting an option changes the preview"]}, case)
+    assert not [g for g in cs.validation["requirement_gaps"] if g["code"] == "changed_state_unchecked"]
+
+
+def test_disabled_end_state_must_follow_the_action_that_reaches_that_end(repo):
+    quote = "The Previous and Next carousel controls are disabled at the appropriate ends."
+    page_should = {"do": ["the controls disable at the start and end"]}
+    case = _case("C1", reqs=("R1",), type="functional", steps=[
+        {"action": "goto", "url": "/brands"}, {"action": "click", "target": "the Next slide button"},
+        {"action": "click", "target": "the Previous slide button"}],
+        assertions=[{"kind": "disabled", "target": "the Next slide button", "after_step": 3,
+                      "source": "task", "ref": quote},
+                     {"kind": "disabled", "target": "the Previous slide button", "after_step": 1,
+                      "source": "task", "ref": quote}])
+    cs = _custom_gap_gate(repo, quote, quote, page_should, case)
+    assert any(g["code"] == "end_state_order_unchecked" for g in cs.validation["requirement_gaps"])
+
+    case["steps"].append({"action": "click", "target": "the Next slide button"})
+    case["assertions"][0]["after_step"] = 4
+    cs = _custom_gap_gate(repo, quote, quote, page_should, case)
+    assert not [g for g in cs.validation["requirement_gaps"] if g["code"] == "end_state_order_unchecked"]
+
+
+def test_quoted_task_values_images_and_console_health_are_not_inferred_from_visibility(repo):
+    quote = "The title is 'Home Page'; images load and there are no browser console errors."
+    case = _case("C1", reqs=("R1",), type="functional", steps=[{"action": "goto", "url": "/brands"}],
+                 assertions=[{"kind": "visible", "target": "the page title", "source": "task", "ref": quote}])
+    cs = _custom_gap_gate(repo, quote, quote, {"do": ["images load", "no browser console errors"]}, case)
+    codes = {g["code"] for g in cs.validation["requirement_gaps"]}
+    assert {"task_literal_unchecked", "image_load_unchecked", "console_health_unchecked"} <= codes
+    assert not cs.validation["ok"]
+
+
+def test_quoted_navigation_labels_with_apostrophes_are_not_split_into_false_literals(repo):
+    quote = "\"What's New\" opens its matching section."
+    case = _case("C1", reqs=("R1",), type="functional", steps=[
+        {"action": "goto", "url": "/brands"}, {"action": "click", "target": "the What's New link"}],
+        assertions=[{"kind": "url_contains", "expected": "new", "after_step": 2, "source": "task", "ref": quote}])
+    cs = _custom_gap_gate(repo, quote, quote, {}, case)
+    assert not [g for g in cs.validation["requirement_gaps"] if g["code"] == "task_literal_unchecked"]
+
+
+def test_link_name_matching_does_not_confuse_men_with_women(repo):
+    quote = "The 'Men' navigation link opens its section."
+    case = _case("C1", reqs=("R1",), type="functional", steps=[
+        {"action": "goto", "url": "/brands"}, {"action": "click", "target": "the Women navigation link"}],
+        assertions=[{"kind": "visible", "target": "the Women navigation link", "source": "task", "ref": quote}])
+    cs = _custom_gap_gate(repo, quote, quote, {"contain": ["Men"]}, case)
+    codes = {g["code"] for g in cs.validation["requirement_gaps"]}
+    assert {"task_literal_unchecked", "page_should_unchecked"} <= codes
+
+
+def test_post_form_write_is_inferred_from_live_inventory_not_the_model_flag(repo):
+    brief, m = _brief(), _map()
+    m.validation["live"] = {"inventory": {"/brands": [
+        {"role": "button", "name": "Subscribe", "form": {"method": "post", "action": "/newsletter/subscribe"}}
+    ]}}
+    case = _case("C1", reqs=("R1",), steps=[
+        {"action": "goto", "url": "/brands"}, {"action": "fill", "target": "T1", "data": "test@example.invalid"},
+        {"action": "click", "target": "the newsletter Subscribe button"}],
+        assertions=[{"kind": "visible", "target": "T1", "source": "task", "ref": brief.task}])
+    cs = set_from_output(DesignerOutput.model_validate({"cases": [case]}), brief, m, {}, None)
+    validate_cases(cs, brief, m, repo, _ledger(brief, m))
+    assert cs.cases[0].writes_data
+    assert any(w["code"] == "auto_fixed:writes_data_inferred" for w in cs.validation["warnings"])
+    assert any(p["code"] == "writes_without_cleanup" for p in cs.validation["problems"])
+
+
+def test_common_mutating_control_is_guarded_even_without_probe_metadata(repo):
+    brief, m = _brief(), _map()
+    case = _case("C1", reqs=("R1",), steps=[
+        {"action": "goto", "url": "/brands"}, {"action": "click", "target": "the Add to Cart button"}],
+        assertions=[{"kind": "visible", "target": "the cart counter", "source": "task", "ref": brief.task}])
+    cs = set_from_output(DesignerOutput.model_validate({"cases": [case]}), brief, m, {}, None)
+    validate_cases(cs, brief, m, repo, _ledger(brief, m))
+    assert cs.cases[0].writes_data
 
 
 

@@ -160,6 +160,8 @@ def map_for_prompt(m: UiMap) -> Dict[str, Any]:
 
     v = m.validation or {}
     live_labels = (v.get("live") or {}).get("labels") or {}
+    live_inventory = (v.get("live") or {}).get("inventory") or {}
+    unverified_live = (v.get("live") or {}).get("requirements_unverified_live") or []
     targets = []
     for t in m.targets:
         if not t.locator:  # a case cannot act on or check it (the gate: "UI target has no locator")
@@ -195,6 +197,8 @@ def map_for_prompt(m: UiMap) -> Dict[str, Any]:
         **({"live_labels": [{"page": p, "text": k, "live": v["says"], "requirements": v["requirements"],
                              **({"target": v["target"]} if v.get("target") else {})}
                             for p, ls in sorted(live_labels.items()) for k, v in ls.items()]} if live_labels else {}),
+        **({"live_inventory": live_inventory} if live_inventory else {}),
+        **({"live_unverified_requirements": unverified_live} if unverified_live else {}),
     }
 
 
@@ -202,7 +206,7 @@ def _requirement_for_prompt(r: Any, m: UiMap) -> Dict[str, Any]:
     """One requirement for the designer. An `unclear` one whose quoted text the live probe found shown on the page is no longer a
     question for a person: the code could not say what happens, but the page has the thing the task names, so it is written as
     `live_confirmed` with the target to check (the obligation planner does the same)."""
-    from src.qa_gen.agentic.obligations import _shown_live
+    from src.qa_gen.agentic.obligations import _shown_live, task_specifies_behavior
 
     d = {"id": r.id, "text": r.text, "task_quote": r.task_quote, "status": r.status, "code": r.code,
          "page_should": r.page_should.model_dump(), "pages": r.pages, "unclear_reason": r.unclear_reason}
@@ -218,6 +222,11 @@ def _requirement_for_prompt(r: Any, m: UiMap) -> Dict[str, Any]:
         d.update(status="live_confirmed", unclear_reason=None,
                  live_note=f"The code did not say what happens, but the live page shows the text the task quotes (target {', '.join(live)}). "
                            "Write an ordinary case on that target from the task's own words (`source: task`); do not ask a question.")
+    elif r.status == "unclear" and task_specifies_behavior(r):
+        d.update(status="task_specified", unclear_reason=None, task_specified=True,
+                 live_note="The user task explicitly specifies the expected behavior. Missing repository evidence is not a reason "
+                           "to ask a clarification question. Write an ordinary case from the task's own words (`source: task`); "
+                           "use the live inventory when no mapped target is usable.")
     return d
 
 
@@ -236,7 +245,12 @@ def design_prompt(brief: ContextBrief, m: UiMap, test_data: Dict[str, Any], fact
         "STAGE 2 OUTPUT (the UI map: where and how to reach each thing; never the expected result). A target with "
         "`live.visible` false is on the page but HIDDEN when it loads: start the case with the click in its `navigation` / "
         "`live.reveal` (a click step on the opener) and only then wait for, assert or use the target; `live_labels` lists the texts the task "
-        "quotes as the live page showed them (a text it shows has a target, named there; one it does not show is not on the page as loaded); `live.disabled` true means it is on the page but disabled until the user does something (type in the field), so do not click it first:\n"
+        "quotes as the live page showed them (a text it shows has a target, named there; one it does not show is not on the page as loaded); "
+        "`live_inventory` is a browser-observed list of accessible controls, headings, and images with usable locators where available. Prefer those observed locators "
+        "over guessing CSS selectors when mapped targets are missing or fail live; do not treat an unverified selector as proof that a visible "
+        "feature is absent. `live_unverified_requirements` are task-specified outcomes whose mapped selectors all missed; this is not evidence "
+        "that the feature is absent. Use the inventory and still write a case from the task. `live.disabled` true means it is on the page but "
+        "disabled until the user does something (type in the field), so do not click it first:\n"
         + json.dumps(map_for_prompt(m), indent=1, ensure_ascii=False),
         "USER TEST DATA (use it before inventing values; secrets only by name as {{secret.NAME}}):\n"
         + json.dumps(data, indent=1, ensure_ascii=False),
@@ -272,7 +286,16 @@ def design_prompt(brief: ContextBrief, m: UiMap, test_data: Dict[str, Any], fact
         "the UI map, the facts, the excerpts or tool results only. Read with the tools only what is still missing "
         "(a message or limit not in the facts or excerpts), in as few calls as you can.\n\n"
         "Write the test cases, then reply with the JSON object only: plain JSON, every value a literal (a 128-character "
-        "input is written out in full, never as code such as \"a\".repeat(128) or a concatenation).")
+        "input is written out in full, never as code such as \"a\".repeat(128) or a concatenation). "
+        "Cover each distinct outcome in `task_quote` and `page_should`, not just the first clause: preserve explicit counts "
+        "exactly; check a navigation destination after the click; check the affected value/state after an interaction that "
+        "changes something; and make each enabled/disabled end-state assertion occur after the action that reaches that end. "
+        "A visible image is not proof that it loaded, and page visibility is not proof that the browser console is clean. "
+        "Mark a case `writes_data: true` when it submits a live POST form; include cleanup or unique test data and never treat "
+        "a production submission as a safe test. "
+        "For a `task_specified` requirement, the user task itself is the expected behavior: do not ask for clarification because code "
+        "does not document it. Use the live inventory to identify the control and write an ordinary case. Ask only when the task itself "
+        "does not define a testable outcome.")
     return "\n\n".join(parts)
 
 
@@ -282,8 +305,8 @@ def revision_prompt(issues: List[str]) -> str:
         "The checker (code gates) found these problems in your test cases:\n- "
         + "\n- ".join(issues)
         + "\n\nFix them: read the code you need, then reply with the COMPLETE corrected JSON object only (all cases, not "
-          "just the changed ones). Where neither the task nor the code says what should happen, set needs_clarification "
-          "with the question instead of guessing. Drop a case you cannot fix and say why in `not_covered` if its "
+          "just the changed ones). For a task-specified requirement, lack of code evidence is not a reason to ask: use the user task "
+          "and live inventory. Ask only if the task itself does not define a testable outcome. Drop a case you cannot fix and say why in `not_covered` if its "
           "requirement is left without a case."
     )
 
@@ -312,7 +335,8 @@ def targeted_revision_prompt(revision: Dict[str, Any], notes: Optional[Sequence[
                "add, or to replace the entry with the same requirement_id and obligation_id], \"drop\": [ids of failing "
                "cases you remove, or the requirement id / obligation id of a not_covered entry you withdraw]}. Use "
                "`\"fact\": \"<id>\"` to assert a harvested fact. Read code only for what is not shown here. "
-               "Where neither the task nor the code says what should happen, set needs_clarification instead of guessing.")
+               "For a task-specified requirement, lack of code evidence is not a reason to ask: use the user task and live inventory. "
+               "Ask only if the task itself does not define a testable outcome.")
     return "\n\n".join(out)
 
 

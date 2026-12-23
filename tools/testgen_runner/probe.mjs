@@ -3,7 +3,8 @@
 // clicks at most one opener per hidden target; it never types, submits or logs in.
 // Usage: node probe.mjs <input.json> <output.json>
 //   input:  { "base": "https://host", "hosts": ["host"], "pages": [{ "path": "/", "targets": [{ "id": "T1", "locator": "page.locator('#x')", "tokens": ["search"] }] }] }
-//   output: { "pages": { "/": { "status": 200, "error": null } }, "targets": { "T1": { "count": 1, "visible": false, ... } },
+//   output: { "pages": { "/": { "status": 200, "error": null, "inventory": [{ "role": "button", "name": "...",
+//             "form": { "method": "post", "action": "..." } }] } }, "targets": { "T1": { "count": 1, "visible": false, ... } },
 //             "labels": { "/": { "Shop Now": { "count": 3, "shown": 3, "role": "link", "locator": "...", "samples": [...] } } } }
 //   A page may also list `labels`: texts the task quotes ("Shop Now"). For each, the probe says whether the text is on the page as
 //   loaded, how many copies a visitor sees, and what element holds it. This works with no targets at all.
@@ -26,7 +27,7 @@ const NAV_MS = Number(process.env.PROBE_NAV_MS || 60000);
 function describeEl(el) {
   const clean = (v) => (v || '').replace(/\s+/g, ' ').trim().slice(0, 60);
   const tag = el.tagName.toLowerCase();
-  const roles = { a: 'link', button: 'button', select: 'combobox', textarea: 'textbox', img: 'image', nav: 'navigation', ul: 'list', ol: 'list',
+  const roles = { a: 'link', button: 'button', select: 'combobox', textarea: 'textbox', img: 'img', nav: 'navigation', ul: 'list', ol: 'list',
     li: 'listitem', form: 'form', table: 'table', header: 'banner', footer: 'contentinfo', aside: 'complementary', main: 'main', h1: 'heading',
     h2: 'heading', h3: 'heading', h4: 'heading', h5: 'heading', h6: 'heading', label: 'label', section: 'region', dialog: 'dialog' };
   let role = el.getAttribute('role') || roles[tag] || '';
@@ -34,10 +35,11 @@ function describeEl(el) {
   const labelled = el.getAttribute('aria-labelledby');
   const byId = labelled ? clean(labelled.split(/\s+/).map((i) => (document.getElementById(i) || {}).textContent || '').join(' ')) : '';
   const img = el.querySelector('img[alt]');
-  const own = el.getAttribute('aria-label') || byId || (tag === 'img' ? el.getAttribute('alt') : '') || el.getAttribute('title')
+  const labelText = el.labels ? clean(Array.from(el.labels).map((label) => label.textContent || '').join(' ')) : '';
+  const own = el.getAttribute('aria-label') || byId || labelText || (tag === 'img' ? el.getAttribute('alt') : '') || el.getAttribute('title')
     || el.getAttribute('placeholder') || (img && img.getAttribute('alt')) || '';
   const text = clean(el.innerText || el.textContent);
-  const interactive = ['button', 'link', 'textbox', 'checkbox', 'radio', 'combobox', 'searchbox', 'tab', 'menuitem', 'image', 'heading'].includes(role);
+  const interactive = ['button', 'link', 'textbox', 'checkbox', 'radio', 'combobox', 'searchbox', 'tab', 'menuitem', 'img', 'heading'].includes(role);
   // a control pinned to the window (a scroll-to-top button, a chat bubble) is not "inside" the heading that happens to precede it in the DOM
   let pinned = '';
   for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
@@ -89,6 +91,42 @@ const shownFlags = (loc) => loc.evaluateAll((els) => els.slice(0, 12).map((el) =
   return r.right > 1 && r.bottom > 1 && r.left < window.innerWidth - 1;
 })).catch(() => []);
 const anyShown = async (loc) => (await shownFlags(loc)).some(Boolean);
+const accessibleInventory = async (pg) => pg.locator(
+  'a,button,input:not([type="hidden"]),select,textarea,[role="tab"],[role="tabpanel"],[role="region"],h1,h2,h3,img'
+).evaluateAll((els, describeSource) => {
+  const describe = new Function(`return (${describeSource})`)();
+  return els.slice(0, 160).map((el) => {
+    const d = describe(el);
+    const r = el.getBoundingClientRect();
+    let visible = r.width > 0 && r.height > 0 && r.right > 1 && r.bottom > 1 && r.left < window.innerWidth;
+    const fixed = getComputedStyle(el).position === 'fixed';
+    for (let n = el; visible && n && n.nodeType === 1; n = n.parentElement) {
+      const style = getComputedStyle(n);
+      if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) visible = false;
+      if (n !== el && !fixed && (style.overflowX !== 'visible' || style.overflowY !== 'visible')) {
+        const clip = n.getBoundingClientRect();
+        if (clip.width < 1 || clip.height < 1 || r.right <= clip.left || r.left >= clip.right || r.bottom <= clip.top || r.top >= clip.bottom) {
+          visible = false;
+        }
+      }
+    }
+    const role = d.role || '';
+    const name = d.name || '';
+    const locator = role && name
+      ? `page.getByRole(${JSON.stringify(role)}, { name: ${JSON.stringify(name)}, exact: true })`
+      : (el.id ? `page.locator(${JSON.stringify(`[id="${el.id.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"]`)})` : null);
+    const form = el.closest('form');
+    return {
+      role, name, text: d.text || '', locator, visible,
+      ...(el.href ? { href: el.href } : {}),
+      ...(form ? { form: { id: form.id || '', method: (form.method || 'get').toLowerCase(), action: form.action || '' } } : {}),
+      ...(el.placeholder ? { placeholder: el.placeholder } : {}),
+      ...(el.required ? { required: true } : {}),
+      ...(el.disabled ? { disabled: true } : {}),
+      ...(el.tagName.toLowerCase() === 'img' ? { src: el.currentSrc || el.src, alt: el.alt || '', loaded: el.complete && el.naturalWidth > 0 } : {}),
+    };
+  }).filter((item) => item.role || item.text);
+}, describeEl.toString()).catch(() => []);
 // A slow site binds its click handlers late: after `domcontentloaded` a header icon can still do nothing (seen live: the search icon was
 // "not an opener" because it was clicked 1 s after load, and every case then skipped the step that opens the search). Wait for `load`,
 // and after a click give the page up to 2.5 s to show the element.
@@ -112,6 +150,7 @@ try {
       await settle(page); await page.waitForTimeout(300); // late scripts that hide or move things
     } catch (e) { error = String(e.message || e).split('\n')[0]; }
     out.pages[pg.path] = { status, error };
+    if (!error) out.pages[pg.path].inventory = await accessibleInventory(page);
     let dirty = false;  // a click of an earlier target changed the page: every target is judged on a freshly loaded page
     for (const t of pg.targets || []) {
       if (dirty && !error) {
@@ -288,9 +327,13 @@ try {
             const rl = page.getByRole(rec.role, { name: label, exact: false });
             const rflags = await shownFlags(rl);
             rec.role_shown = rflags.filter(Boolean).length;
-            rec.locator = `page.getByRole('${rec.role}', { name: ${JSON.stringify(label)} })`;
+            const visibleIndex = rflags.indexOf(true);
+            rec.locator = `page.getByRole('${rec.role}', { name: ${JSON.stringify(label)} })`
+              + (visibleIndex >= 0 ? `.nth(${visibleIndex})` : '');
           } else {
-            rec.locator = `page.getByText(${JSON.stringify(label)}, { exact: false })`;
+            const visibleIndex = flags.indexOf(true);
+            rec.locator = `page.getByText(${JSON.stringify(label)}, { exact: false })`
+              + (visibleIndex >= 0 ? `.nth(${visibleIndex})` : '');
           }
         } catch (e) { rec.error = String(e.message || e).split('\n')[0]; }
       }

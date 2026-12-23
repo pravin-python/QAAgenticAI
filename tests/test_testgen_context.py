@@ -489,6 +489,19 @@ def test_reserved_word_action_and_post_only_controller(repo: RepoAtCommit):
     assert any("only accepts POST" in i for i in issues_for_revision(brief))
 
 
+def test_live_post_form_action_is_retargeted_to_the_page_that_contains_the_form(repo: RepoAtCommit):
+    action = "https://shop.test/newsletter/subscriber/new/"
+    brief = _brief([Requirement(id="R1", text="Newsletter email is required",
+                                task_quote="Newsletter email is required", pages=[action])], urls=[action])
+    brief.kb["live_clues"] = {"forms": [{"action": "/newsletter/subscriber/new/", "method": "post"}]}
+
+    validate_brief(brief, repo, None, require_ledger=False)
+
+    assert brief.requirements[0].pages == ["/"]
+    assert brief.candidate_urls == ["/"]
+    assert brief.validation["post_form_actions_retargeted"] == [{"requirement": "R1", "from": action, "to": "/"}]
+
+
 def test_a_citation_one_line_off_the_value_is_widened(repo: RepoAtCommit):
     # Seen live (car newsletter): data-validate is on line 23, the researcher cited line 22.
     _w(repo.repo_dir, "app/design/t/subscribe.phtml",

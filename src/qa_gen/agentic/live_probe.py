@@ -409,6 +409,13 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
     live_msgs = add_live_messages(m, run_dir, res)
     label_info = apply_labels(m, run_dir, res, labels)
     absent = requirements_absent_live(m, res)
+    from src.qa_gen.agentic.obligations import task_specifies_behavior
+
+    requirements_file = run_dir / "requirements.json"
+    requirements = json.loads(requirements_file.read_text(encoding="utf-8")).get("requirements", []) if requirements_file.exists() else []
+    specified = {str(r["id"]) for r in requirements if isinstance(r, dict) and r.get("id") and task_specifies_behavior(r)}
+    unverified = sorted(set(absent) & specified)
+    absent = [rid for rid in absent if rid not in specified]
     for rid in absent:
         for t in m.targets:
             if rid in t.requirement_ids and not getattr(t, "runtime", False) and "LIVE PROBE: none of" not in (t.note or ""):
@@ -416,14 +423,18 @@ def run_probe(run_dir: Path, base_url: str, allow_hosts: Sequence[str] = (), *, 
                     f"LIVE PROBE: none of {rid}'s elements is on the live page (as loaded, openers and alternatives "
                     "tried): the feature may be off in this store (an admin setting, a theme or a module). Do not write "
                     "cases that need it until that is confirmed.")
+    inventory = {p: d.get("inventory", []) for p, d in (res.get("pages") or {}).items() if d.get("inventory")}
     m.validation = {**(m.validation or {}), "live": {"ok": True, "base": base, "requirements_absent_live": absent,
-                                                      "fewer_live_than_implied": few, **({"labels": label_info} if label_info else {})}}
+                                                      **({"requirements_unverified_live": unverified} if unverified else {}),
+                                                      "fewer_live_than_implied": few, **({"labels": label_info} if label_info else {}),
+                                                      **({"inventory": inventory} if inventory else {})}}
     write_map(m, run_dir)
     if live_msgs:
         m.validation["live"]["runtime_messages_added"] = live_msgs
         write_map(m, run_dir)
     return {"ok": True, "targets": len(res.get("targets") or {}), "hidden_on_load": hidden, "revealed_by_click": revealed,
             "requirements_absent_live": absent, "runtime_messages_added": [x["target"] for x in live_msgs],
+            "requirements_unverified_live": unverified,
             "labels": {p: {k: v["shown"] for k, v in ls.items()} for p, ls in label_info.items()},
             "pages": res.get("pages")}
 
@@ -466,10 +477,35 @@ def apply_labels(m: Any, run_dir: Path, res: Dict[str, Any], wanted: Dict[str, D
             info.setdefault(page, {})[label] = {"shown": int(rec.get("shown") or 0), "count": int(rec.get("count") or 0),
                                                 "role": rec.get("role"), "says": label_words(label, rec), "requirements": rids,
                                                 **({"held_by": words} if words else {})}
-            low = label.lower()
             if rec.get("shown"):
-                named = any(t.page == page and (low in (t.name or "").lower() or low in (t.locator or "").lower()) for t in m.targets)
-                if named:
+                label_pattern = re.compile(r"(?<!\w)" + re.escape(label) + r"(?!\w)", re.I)
+                matching = [t for t in m.targets if t.page == page and set(t.requirement_ids) & set(rids)
+                            and (label_pattern.search(t.name or "") or label_pattern.search(t.locator or ""))]
+                working = next((t for t in matching if (res.get("targets") or {}).get(t.id, {}).get("visible")), None)
+                if working:
+                    info[page][label]["target"] = working.id
+                    continue
+                if matching and rec.get("locator"):
+                    t = matching[0]
+                    old = t.locator
+                    if old and old != rec["locator"] and old not in t.alternatives:
+                        t.alternatives.insert(0, old)
+                    t.locator = rec["locator"]
+                    if rec.get("role") in ("link", "button"):
+                        t.kind = rec["role"]
+                    t.note = re.sub(r'\s*LIVE PROBE: this locator matched nothing[^.]*\.', "", t.note or "").strip() or None
+                    t.live = {"count": int(rec.get("count") or 0), "visible": True,
+                              "shown_count": int(rec.get("shown") or 0), "locator_replaced_from_label": True,
+                              **({"described": words} if words else {})}
+                    t.note = ((t.note + " ") if t.note else "") + (
+                        f'found by the live probe from the text "{label}" the task quotes: {label_words(label, rec)}')
+                    target_rec = (res.get("targets") or {}).setdefault(t.id, {})
+                    target_rec.update(count=int(rec.get("count") or 0), visible=True, shown_count=int(rec.get("shown") or 0),
+                                      matches_nothing=False, working_locator=rec["locator"], described=(rec.get("samples") or [None])[0])
+                    info[page][label]["target"] = t.id
+                    continue
+                if matching:
+                    info[page][label]["target"] = matching[0].id
                     continue
                 n = 1 + max([int(re.sub(r"\D", "", x.id) or 0) for x in m.targets] or [0])
                 role = rec.get("role") if rec.get("role") in ("link", "button") else None

@@ -266,6 +266,25 @@ last_plan_dropped: List[Obligation] = []  # the `dropped` of the last plan() cal
 
 
 _LIMIT_IN_TEXT = re.compile(r"\b(min(?:imum)?|max(?:imum)?|length|chars?|characters?|digits?|limit|at\s+least|at\s+most|between\s+\d+)\b", re.I)
+_TASK_OUTCOME = re.compile(
+    r"\b(?:open|close|show|display|contain|return|navigate|select|change|load|filter|require|reject|indicate|include|render|"
+    r"have|has|"
+    r"appear|visible|disabled|enabled|work|submit|add|remove|update|match|link|fail|error|without)\w*\b",
+    re.I,
+)
+_VAGUE_TASK_OUTCOME = re.compile(
+    r"\b(?:look(?:s)? good|work(?:s|ing)? (?:well|correctly|properly)|as expected|make it better|user[- ]friendly|"
+    r"appropriate behavio[u]?r)\b",
+    re.I,
+)
+
+
+def task_specifies_behavior(r: Any) -> bool:
+    """Whether a task-mode requirement carries a concrete user-specified outcome, even if code cannot verify it."""
+    quote = str(_get(r, "task_quote") or "").strip()
+    text = str(_get(r, "text") or "").strip()
+    return (_get(r, "source") == "task" and len(quote.split()) >= 3 and bool(_TASK_OUTCOME.search(text))
+            and not _VAGUE_TASK_OUTCOME.search(f"{text} {quote}"))
 
 
 def _wants_boundary_in_main(r: Any) -> bool:
@@ -300,7 +319,8 @@ def plan(brief: Any, m: Any, facts: Optional[Sequence[Any]], test_data: Optional
         rid = _get(r, "id")
         rt = sorted((t for t in targets if rid in (_get(t, "requirement_ids") or [])), key=lambda t: _id_key(_get(t, "id")))
         rf = sorted((f for f in fl if rid in f.requirement_ids), key=lambda f: (-_score(f, rid), f.cite, f.id))
-        if (_get(r, "status") or "cited") == "unclear" and not _shown_live(rt):
+        if ((_get(r, "status") or "cited") == "unclear" and not _shown_live(rt)
+                and not task_specifies_behavior(r)):
             out.append(_clarification(r))
             continue
         negatives = _negatives(r, rt, rf, order)

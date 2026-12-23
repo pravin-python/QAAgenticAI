@@ -597,7 +597,7 @@ def _check_source(a: Assertion, case: TestCase, cx: _Ctx, out: Dict[str, List[An
     missing: List[str] = []
     own: Optional[List[str]] = None
     for f in literal_fragments(expected, a.kind):
-        if has_value(text, f):
+        if has_value(text, f) or (a.kind == "count" and f.isdigit() and _number_written(text, int(f))):
             present.append(f)
             continue
         own = case_values(case, cx.data) if own is None else own  # values the case entered itself need no source
@@ -1199,9 +1199,15 @@ def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
     case.trace.ui_target_ids = used_targets
 
     if case.needs_clarification:
-        from src.qa_gen.agentic.obligations import _shown_live
+        from src.qa_gen.agentic.obligations import _shown_live, task_specifies_behavior
 
         for rid in case.requirement_ids:
+            requirement = cx.req.get(rid)
+            if requirement and requirement.status == "unclear" and task_specifies_behavior(requirement):
+                out["problems"].append(_problem(case, "clarification_but_task_specified", "case",
+                                                f"{rid}: the task specifies a testable expected behavior; use the task as the "
+                                                "expected result and write an ordinary case instead of asking for a clarification"))
+                break
             rt = [t for t in cx.m.targets if rid in t.requirement_ids]
             live = [t.id for t in rt if "found by the live probe from the text" in (t.note or "")]
             if live and _shown_live(rt):
@@ -1215,6 +1221,11 @@ def _check_case(case: TestCase, cx: _Ctx, out: Dict[str, List[Any]]) -> None:
     elif not case.assertions:
         out["problems"].append(_problem(case, "nothing_checked", "case", "no assertion and no needs_clarification question"))
 
+    if not case.writes_data and _post_form_submission(case, cx):
+        case.writes_data = True
+        out["warnings"].append(_problem(case, "auto_fixed:writes_data_inferred", "case",
+                                        "a clicked live control belongs to a POST form; marked this case as writing data "
+                                        "so execution requires the write guard"))
     if case.writes_data and not case.cleanup and not any(m.group(3) in ("unique", "run_id") for s in case.steps
                                                          for m in PLACEHOLDER.finditer(str(s.data or ""))):
         out["problems"].append(_problem(case, "writes_without_cleanup", "case",
@@ -1770,10 +1781,19 @@ def _gap_norm(v: Any) -> str:
     return str(v or "").strip().lower().lstrip("?&#")
 
 
+def _contains_text(hay: str, phrase: str) -> bool:
+    if not phrase:
+        return False
+    if not re.fullmatch(r"[\w\s]+", phrase):
+        return phrase in hay
+    pattern = re.escape(phrase).replace(r"\ ", r"\s+")
+    return re.search(rf"(?<!\w){pattern}(?!\w)", hay) is not None
+
+
 # Clauses of a requirement: each outcome it names needs a check of its own. Concepts are generic UI outcomes.
 _CLAUSE_SPLIT = re.compile(r"\s*(?:,\s*(?:and\s+)?|;|\bwhile\b|\bwhereas\b|\band\s+(?=(?:it|they|the|its|then|also|displays?|shows?|hides?|marks?|opens?|closes?)\b)|\bthen\b)\s*", re.I)
 _CONCEPTS = (
-    # (name, words in the requirement clause, words an assertion (expected, attribute, says, target) must hold)
+    # (name, words in the requirement clause, words an assertion's expected value or attribute must hold)
     ("active", r"\b(?:marks?|marked|active|selected|highlight\w*|current|expanded|checked)\b",
      r"active|selected|current|expanded|checked|highlight|aria-|open|[-+]"),
     ("hidden", r"\b(?:hid(?:e|es|ing|den)|clos(?:e|es|ed|ing)|collaps\w+|disappear\w*|remov\w+|dismiss\w*|not\s+(?:shown|displayed|visible))\b",
@@ -1782,11 +1802,293 @@ _CONCEPTS = (
      r"display|show|shown|appear|reveal|open|visible|text|heading|contain"),
 )
 _OTHER = re.compile(r"\b(?:previous|prior|other|another|earlier|last|first)\b", re.I)
+_QUOTED_TASK_VALUE = re.compile(r"""(?<!\w)"([^"\n]{2,100})"|(?<!\w)'([^'\n]{2,100})'|“([^”\n]{2,100})”|‘([^’\n]{2,100})’""")
+_COUNT_ENTITY = re.compile(
+    r"\b(?:products?|items?|entries|records?|users?|accounts?|customers?|orders?|articles?|categories|brands?|"
+    r"cards?|slides?|links?|images?|options?|results?|sections?|controls?|rows?)\b", re.I)
+_ONES = r"one|two|three|four|five|six|seven|eight|nine"
+_TENS = r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety"
+_COUNT_NUMBER = re.compile(
+    r"\b(?P<number>\d{1,4}|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|" + _TENS + r"(?:[- ](?:" + _ONES + r"))?)"
+    r"\s+(?:of\s+)?(?P<entity>" + _COUNT_ENTITY.pattern + r")\b", re.I)
+_NUMBER_WORDS = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
+    "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+    "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20,
+    "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+_CHANGE_VERB = re.compile(r"\b(?:chang\w*|updat\w*|switch\w*|toggl\w*|increas\w*|decreas\w*|"
+                          r"increment\w*|decrement\w*|refresh\w*|reflect\w*)\b", re.I)
+_CHANGE_SUBJECT_STOP = {
+    "a", "an", "the", "and", "or", "to", "of", "for", "from", "with", "without", "when", "after", "before",
+    "if", "then", "is", "are", "be", "it", "they", "this", "that", "user", "click", "clicking", "select",
+    "selecting", "different", "new", "should", "will", "can", "does", "do", "control", "button", "option",
+    "value", "state",
+}
+_ROUTE_OUTCOME = re.compile(r"\b(?:destination|destinations|new tab|correct page|product page|external link|"
+                            r"external links|redirect|redirects|url|route)\b", re.I)
+_NAV_VERB = re.compile(r"\b(?:navigate|navigates|open|opens|go|goes|redirect|redirects|link|links)\b", re.I)
+_POST_WRITE_ACTIONS = {"submit", "subscribe", "save", "send", "register", "order", "cart", "update", "join",
+                       "wishlist", "compare", "purchase", "checkout", "delete", "remove"}
+_WEAK_TARGET_WORDS = {"a", "an", "the", "button", "link", "field", "form", "control", "click", "on", "to", "of"}
 
 
 def _assertion_hay(a: Assertion) -> str:
-    return " ".join(str(x or "") for x in (a.kind, "not" if a.negate else "", _expected_str(a.expected) if a.expected is not None else "",
-                                           a.attribute, a.says, a.target)).lower()
+    return " ".join(str(x or "") for x in (a.kind, "not" if a.negate else "",
+                                           _expected_str(a.expected) if a.expected is not None else "", a.attribute)).lower()
+
+
+def _requirement_text(r: Any) -> str:
+    page_should = getattr(r, "page_should", None)
+    if isinstance(page_should, dict):
+        should_contain = page_should.get("contain") or []
+        should_do = page_should.get("do") or []
+    else:
+        should_contain = getattr(page_should, "contain", []) or []
+        should_do = getattr(page_should, "do", []) or []
+    return " ".join(str(v) for v in (
+        getattr(r, "text", ""), getattr(r, "task_quote", ""), *should_contain, *should_do
+    ) if v)
+
+
+def _as_count(value: Any) -> Optional[int]:
+    text = _expected_str(value).strip().lower()
+    if text.isdigit():
+        return int(text)
+    parts = text.replace("-", " ").split()
+    if len(parts) == 2 and parts[0] in _NUMBER_WORDS and parts[1] in _NUMBER_WORDS:
+        return _NUMBER_WORDS[parts[0]] + _NUMBER_WORDS[parts[1]]
+    return _NUMBER_WORDS.get(text)
+
+
+def _explicit_counts(text: str) -> List[Tuple[int, str, str]]:
+    out = []
+    for match in _COUNT_NUMBER.finditer(text):
+        word = match.group("number").lower()
+        number = _as_count(word)
+        if number is None:
+            continue
+        prefix = text[max(0, match.start() - 24):match.start()].lower()
+        op = "gte" if re.search(r"\b(?:at least|minimum of?)\s*$", prefix) else (
+            "lte" if re.search(r"\b(?:at most|up to|maximum of?)\s*$", prefix) else "eq")
+        entity = re.sub(r"s$", "", match.group("entity").lower())
+        item = (number, entity, op)
+        if item not in out:
+            out.append(item)
+    return out
+
+
+def _number_written(text: str, expected: int) -> bool:
+    return any(_as_count(match.group("number")) == expected for match in _COUNT_NUMBER.finditer(text))
+
+
+def _assertion_text(a: Assertion) -> str:
+    return " ".join(str(x or "") for x in (
+        a.target, a.locator, a.attribute, a.says,
+        _expected_str(a.expected) if a.expected is not None else "",
+    )).lower()
+
+
+def _change_subjects(text: str) -> set[str]:
+    subjects: set[str] = set()
+    for match in _CHANGE_VERB.finditer(text):
+        before = text[max(0, match.start() - 64):match.start()]
+        after = text[match.end():match.end() + 64].split(",", 1)[0].split(";", 1)[0]
+        tokens = re.findall(r"[a-z0-9]+", before.lower())[-4:] + re.findall(r"[a-z0-9]+", after.lower())[:5]
+        subjects.update(token.rstrip("s") for token in tokens if len(token) > 2 and token not in _CHANGE_SUBJECT_STOP)
+    return subjects
+
+
+def _matches_entity(assertion: Assertion, entity: str) -> bool:
+    hay = _assertion_text(assertion)
+    return bool(re.search(rf"\b{re.escape(entity)}s?\b", hay))
+
+
+def _task_literal_gaps(r: Any, cases: Sequence[TestCase], reasons: str) -> List[Dict[str, Any]]:
+    quote = str(getattr(r, "task_quote", "") or "")
+    if not quote:
+        return []
+    assertion_text = " ".join(" ".join(str(x or "") for x in (
+        _expected_str(a.expected) if a.expected is not None else "", a.attribute, a.locator
+    )).lower() for c in cases for a in c.assertions)
+    interaction_text = " ".join(str(step.target or step.locator or "").lower() for c in cases for step in c.steps
+                                if step.action in {"click", "select", "check", "uncheck"})
+    out = []
+    for match in _QUOTED_TASK_VALUE.finditer(quote):
+        value = next((group for group in match.groups() if group is not None), "").strip()
+        normalized = value.lower()
+        if (not value or _contains_text(assertion_text, normalized) or _contains_text(interaction_text, normalized)
+                or _contains_text(reasons, normalized)):
+            continue
+        out.append({
+            "requirement_id": r.id, "code": "task_literal_unchecked", "value": value,
+            "detail": f"{r.id} explicitly names {value!r} in the task, but no assertion of "
+                      f"{', '.join(c.id for c in cases)} checks that value; add an assertion for it or explain in "
+                      "`not_covered` why it cannot be checked",
+        })
+    return out
+
+
+def _count_gaps(r: Any, cases: Sequence[TestCase], reasons: str) -> List[Dict[str, Any]]:
+    out = []
+    for expected, entity, op in _explicit_counts(_requirement_text(r)):
+        if _contains_text(reasons, f"{expected} {entity}"):
+            continue
+        assertions = [a for c in cases for a in c.assertions if a.kind == "count" and not a.negate
+                      and (_matches_entity(a, entity) or sum(x.kind == "count" for c0 in cases for x in c0.assertions) == 1)]
+        if not assertions:
+            out.append({
+                "requirement_id": r.id, "code": "task_count_unchecked", "value": f"{expected} {entity}",
+                "detail": f"{r.id} specifies {expected} {entity}, but no count assertion checks that quantity",
+            })
+            continue
+        correct = [a for a in assertions if _as_count(a.expected) == expected
+                   and (a.count_op or "eq").lower() == op]
+        if not correct:
+            got = [f"{a.count_op or 'eq'} {_expected_str(a.expected)}" for a in assertions]
+            out.append({
+                "requirement_id": r.id, "code": "task_count_mismatch", "value": f"{expected} {entity}",
+                "detail": f"{r.id} specifies {op} {expected} {entity}, but its count assertion(s) expect "
+                          f"{', '.join(got)}",
+            })
+    return out
+
+
+def _navigation_gap(r: Any, cases: Sequence[TestCase], reasons: str) -> Optional[Dict[str, Any]]:
+    text = _requirement_text(r)
+    if re.search(r"\bdestinations?\b", reasons):
+        return None
+    if not _NAV_VERB.search(text) or not _ROUTE_OUTCOME.search(text):
+        return None
+    if re.search(r"\b(?:slides?|carousel|between tabs)\b", text, re.I) and not re.search(
+            r"\b(?:product page|correct page|destination|new tab|external link|url|route)\b", text, re.I):
+        return None
+    valid = False
+    for case in cases:
+        clicks = [i for i, step in enumerate(case.steps, 1) if step.action == "click"]
+        if not clicks:
+            continue
+        for assertion in case.assertions:
+            if assertion.kind != "url_contains" or assertion.negate or not assertion.expected:
+                continue
+            expected = _expected_str(assertion.expected).strip().strip("/")
+            if not expected or expected == "/":
+                continue
+            after = assertion.after_step or len(case.steps)
+            if any(after >= i for i in clicks):
+                valid = True
+                break
+        if valid:
+            break
+    if valid:
+        return None
+    return {
+        "requirement_id": r.id, "code": "navigation_destination_unchecked", "value": "destination",
+        "detail": f"{r.id} requires navigation to a destination, but no case checks a non-root URL after clicking a link; "
+                  "assert the destination URL after the click, not only that the link is visible or enabled",
+    }
+
+
+def _changed_state_gap(r: Any, cases: Sequence[TestCase], reasons: str) -> Optional[Dict[str, Any]]:
+    text = _requirement_text(r)
+    if any(_contains_text(reasons, phrase) for phrase in ("changed state", "preview", "state change")):
+        return None
+    if not _CHANGE_VERB.search(text):
+        return None
+    # A presence check can pass even when an interaction leaves the relevant value unchanged.
+    state_kinds = {"attribute", "value", "text_contains", "text_equals", "url_contains", "count"}
+    for case in cases:
+        actions = [i for i, step in enumerate(case.steps, 1) if step.action in {"click", "select", "fill", "check", "uncheck"}]
+        if not actions:
+            continue
+        for assertion in case.assertions:
+            if assertion.kind not in state_kinds or assertion.negate:
+                continue
+            after = assertion.after_step or len(case.steps)
+            if not any(after >= i for i in actions):
+                continue
+            hay = _assertion_text(assertion)
+            subjects = _change_subjects(text)
+            if not subjects or any(re.search(rf"\b{re.escape(s.lower())}\b", hay) for s in subjects):
+                return None
+    return {
+        "requirement_id": r.id, "code": "changed_state_unchecked", "value": "changed state",
+        "detail": f"{r.id} says an interaction changes or updates state, but no post-action value/text/attribute assertion "
+                  "checks the changed subject; visibility of the control or page alone does not prove a change",
+    }
+
+
+def _end_state_order_gap(r: Any, cases: Sequence[TestCase], reasons: str) -> Optional[Dict[str, Any]]:
+    text = _requirement_text(r)
+    if any(_contains_text(reasons, phrase) for phrase in ("end state", "end-state", "carousel")):
+        return None
+    if not re.search(r"\b(?:disabled|enabled)\b", text, re.I) or not re.search(
+            r"\b(?:ends?|start|beginning|appropriate ends?)\b", text, re.I):
+        return None
+    direction = re.compile(r"\b(next|forward|right|previous|prev|back|left)\b", re.I)
+    if re.search(r"\b(?:next|forward|right)\b", text, re.I) and re.search(
+            r"\b(?:previous|prev|back|left)\b", text, re.I):
+        found = {
+            "previous" if (match := direction.search(str(a.target or a.locator or "")))
+            and match.group(1).lower() in {"previous", "prev", "back", "left"} else "next"
+            for case in cases for a in case.assertions if a.kind in {"disabled", "enabled"}
+            and direction.search(str(a.target or a.locator or ""))
+        }
+        if found != {"next", "previous"}:
+            return {
+                "requirement_id": r.id, "code": "end_state_unchecked", "value": "both ends",
+                "detail": f"{r.id} requires the controls at both ends to be checked, but cases assert only "
+                          f"{', '.join(sorted(found)) or 'neither'} direction; add a disabled/enabled check for each end",
+            }
+    for case in cases:
+        for assertion in case.assertions:
+            if assertion.kind not in {"disabled", "enabled"}:
+                continue
+            target = str(assertion.target or assertion.locator or "").lower()
+            match = direction.search(target)
+            if not match:
+                continue
+            expected_direction = "previous" if match.group(1).lower() in {"previous", "prev", "back", "left"} else "next"
+            after = assertion.after_step or len(case.steps)
+            interactions = [s for i, s in enumerate(case.steps, 1) if i <= after and s.action == "click"
+                            and direction.search(str(s.target or s.locator or ""))]
+            if not interactions:
+                continue
+            last_direction = direction.search(str(interactions[-1].target or interactions[-1].locator or ""))
+            actual_direction = ("previous" if last_direction and last_direction.group(1).lower() in {"previous", "prev", "back", "left"}
+                                else "next")
+            if actual_direction != expected_direction and assertion.kind == "disabled":
+                return {
+                    "requirement_id": r.id, "code": "end_state_order_unchecked", "value": expected_direction,
+                    "detail": f"{case.id} checks the {expected_direction} control as disabled after interacting with the "
+                              f"{actual_direction} control; assert the end state immediately after reaching that end",
+                }
+    return None
+
+
+def _post_form_submission(case: TestCase, cx: "_Ctx") -> bool:
+    inventory = (cx.m.validation or {}).get("live", {}).get("inventory") or {}
+    items = [item for page_items in inventory.values() if isinstance(page_items, list) for item in page_items
+             if isinstance(item, dict)]
+    for step in case.steps:
+        if step.action != "click":
+            continue
+        target_words = set(re.findall(r"[a-z0-9]+", str(step.target or step.locator or "").lower())) - _WEAK_TARGET_WORDS
+        if not target_words:
+            continue
+        if target_words.intersection(_POST_WRITE_ACTIONS):
+            return True
+        for item in items:
+            form = item.get("form")
+            if not isinstance(form, dict) or str(form.get("method") or "").lower() != "post":
+                continue
+            item_words = set(re.findall(r"[a-z0-9]+", " ".join(str(item.get(k) or "") for k in ("name", "text")).lower()))
+            if item.get("role") != "button" or not target_words.intersection(item_words):
+                continue
+            if target_words.intersection(_POST_WRITE_ACTIONS) or item_words.intersection(_POST_WRITE_ACTIONS):
+                return True
+    return False
 
 
 def clause_gaps(r: Any, cases: Sequence[TestCase], reasons: str) -> List[Dict[str, Any]]:
@@ -1795,7 +2097,7 @@ def clause_gaps(r: Any, cases: Sequence[TestCase], reasons: str) -> List[Dict[st
     hidden / negated-visible check, and when the clause says previous / other / another, a case that clicks two different
     elements first). A `not_covered` reason of the requirement that names the concept explains it."""
     gaps: List[Dict[str, Any]] = []
-    text = f"{r.text}"
+    text = f"{r.text} {r.task_quote or ''}"
     seen = set()
     asserts = [(c, a) for c in cases for a in c.assertions]
     for clause in (c.strip() for c in _CLAUSE_SPLIT.split(text) if c and c.strip()):
@@ -1808,11 +2110,13 @@ def clause_gaps(r: Any, cases: Sequence[TestCase], reasons: str) -> List[Dict[st
             for c, a in asserts:
                 hay = _assertion_hay(a)
                 if name == "hidden":
-                    good = a.kind == "hidden" or (a.negate and a.kind in {"visible", "text_contains"}) or re.search(holds, hay)
+                    good = (a.kind == "hidden" or (a.negate and a.kind in {"visible", "text_contains"}) or
+                            (a.kind in {"attribute", "value", "text_contains", "text_equals"} and re.search(holds, hay)))
                 elif name == "shown":
                     good = (a.kind in {"visible", "text_contains", "text_equals", "count"} and not a.negate) or re.search(holds, hay)
                 else:
-                    good = re.search(holds, hay)
+                    good = (a.kind in {"attribute", "value", "text_contains", "text_equals"} and not a.negate
+                            and re.search(holds, hay))
                 if not good:
                     continue
                 if two_elements:  # the previous one hidden needs a second element clicked in the case
@@ -1845,24 +2149,49 @@ def requirement_gaps(cs: CaseSet, cx: "_Ctx") -> List[Dict[str, Any]]:
       case of it checks the listed items (`each_text_matches`, or an assertion naming that fact): the URL alone proves only
       that the link was followed, not that the list was narrowed.
 
-    A gap does not block a case (the case is still right, only incomplete): it is a revision instruction for the designer,
-    shown to the judge, and the report marks the requirement only partly verified. A `not_covered` entry of the requirement
-    whose reason names the value explains a page_should gap."""
+    A gap does not itself invalidate a case, but it keeps the set from being marked complete: it is a revision instruction
+    for the designer, and the report marks the requirement only partly verified. Explicit task counts, quoted literals,
+    destination checks, state changes and end-state order are checked here too. A `not_covered` entry whose reason names
+    the limitation can explain a gap."""
     gaps: List[Dict[str, Any]] = []
     facts = {f.id: f for f in cx.facts}
     for r in cx.brief.requirements:
         if r.status == "unclear":
-            continue
+            from src.qa_gen.agentic.obligations import task_specifies_behavior
+            if not task_specifies_behavior(r):
+                continue
         cases = [c for c in cs.cases if r.id in c.requirement_ids and not c.needs_clarification]
         if not cases:
             continue  # requirement coverage reports it
         reasons = " ".join(_gap_norm(n.reason) for n in cs.not_covered if n.requirement_id == r.id)
+        gaps.extend(_task_literal_gaps(r, cases, reasons))
+        gaps.extend(_count_gaps(r, cases, reasons))
+        for gap in (_navigation_gap(r, cases, reasons), _changed_state_gap(r, cases, reasons),
+                    _end_state_order_gap(r, cases, reasons)):
+            if gap:
+                gaps.append(gap)
+        outcome_text = _requirement_text(r).lower()
+        if re.search(r"\bimages?\s+(?:must\s+)?load\b|\bimage loading\b", outcome_text) and not re.search(
+                r"\bimage load\b", reasons):
+            gaps.append({"requirement_id": r.id, "code": "image_load_unchecked", "value": "image load",
+                         "detail": f"{r.id} requires images to load, but visibility only proves an image element exists; "
+                                   "the runner has no image-load assertion, so explain the limitation in `not_covered` "
+                                   "instead of treating visibility as proof"})
+        if re.search(r"\bconsole\b.{0,50}\b(?:errors?|warnings?)\b|\b(?:errors?|warnings?)\b.{0,50}\bconsole\b",
+                     outcome_text) and not re.search(r"\bconsole\b", reasons):
+            gaps.append({"requirement_id": r.id, "code": "console_health_unchecked", "value": "console errors",
+                         "detail": f"{r.id} requires checking browser-console health, but no assertion verifies console "
+                                   "messages; explain the limitation in `not_covered` rather than claiming it passed"})
         hay = " ".join(_gap_norm(x) for c in cases for a in c.assertions
-                       for x in (_expected_str(a.expected) if a.expected is not None else "", a.attribute, a.locator))
+                       for x in (_expected_str(a.expected) if a.expected is not None else "", a.attribute, a.locator,
+                                 a.target if a.kind in {"visible", "hidden", "count", "each_text_matches"} else ""))
         words = _gap_norm(f"{r.text} {r.task_quote or ''}")
         for v in r.page_should.contain:
             nv = _gap_norm(v)
-            if not nv or not _TOKEN.fullmatch(nv) or nv not in words or nv in hay or nv in reasons:
+            if not nv or not _TOKEN.fullmatch(nv) or not _contains_text(words, nv) or _contains_text(reasons, nv):
+                continue
+            matches = _contains_text(hay, nv) or (nv.endswith("s") and _contains_text(hay, nv[:-1]))
+            if matches:
                 continue
             gaps.append({"requirement_id": r.id, "code": "page_should_unchecked", "value": v,
                          "detail": f"{r.id} says the page should show {v!r} ({r.text!r}), but no assertion of "
@@ -1919,7 +2248,7 @@ def recheck_obligations(cs: CaseSet, judge: Optional[Dict[str, Any]]) -> None:
     v["problem_counts"] = counts
     v["obligations"] = report
     v["ok"] = (not v["problems"] and not v.get("requirements_not_covered") and not v.get("requirements_need_question")
-               and not v.get("unknown_not_covered_ids"))
+               and not v.get("unknown_not_covered_ids") and not v.get("requirement_gaps"))
 
 
 def validate_cases(cs: CaseSet, brief: ContextBrief, m: UiMap, repo: RepoAtCommit, ledger: Optional[EvidenceLedger],
@@ -1959,7 +2288,12 @@ def validate_cases(cs: CaseSet, brief: ContextBrief, m: UiMap, repo: RepoAtCommi
         if r.id in reasons:
             continue
         if r.status == "unclear":
-            if not any(c.needs_clarification for c in cs.cases if r.id in c.requirement_ids):
+            from src.qa_gen.agentic.obligations import task_specifies_behavior
+
+            if task_specifies_behavior(r):
+                if not cov.get(r.id):
+                    not_covered.append(r.id)
+            elif not any(c.needs_clarification for c in cs.cases if r.id in c.requirement_ids):
                 need_question.append(r.id)
         elif not cov.get(r.id):
             not_covered.append(r.id)
@@ -1984,7 +2318,8 @@ def validate_cases(cs: CaseSet, brief: ContextBrief, m: UiMap, repo: RepoAtCommi
     if obligation_report is not None:
         cs.validation["obligations"] = obligation_report
     cs.validation["requirement_gaps"] = requirement_gaps(cs, cx)
-    cs.validation["ok"] = not out["problems"] and not not_covered and not need_question and not unknown_nc
+    cs.validation["ok"] = (not out["problems"] and not not_covered and not need_question and not unknown_nc
+                           and not cs.validation["requirement_gaps"])
     return cs
 
 
