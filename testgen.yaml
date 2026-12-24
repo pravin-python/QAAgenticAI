@@ -4,7 +4,7 @@
 #          Leave it out when stores use different themes: every theme in app/design/frontend is then checked.
 #   sites: the site URLs of the project (host only matters; www. ignored). `qa_kb.py testgen` uses them to pick the project.
 projects:
-  car:
+  mycarspares:
     theme: Mgs/unero   # seen on https://mycarspares.co.uk/ (59 asset paths under frontend/Mgs/unero/), 2026-12-09
     sites: [https://mycarspares.co.uk]   # URLs of this project's site; `qa_kb.py testgen` picks the project from them
     execute:

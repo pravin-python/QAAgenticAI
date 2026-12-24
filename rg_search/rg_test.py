@@ -26,7 +26,7 @@ from rich.console import Console
 from rich.markdown import Markdown
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
-PROJECT_ID = "magento"
+PROJECT_ID = "mycarspares"
 CODE_ROOT = (PROJECT_DIR / f"data/raw/{PROJECT_ID}/git_mirror").resolve()
 TESTGEN_CONFIG = PROJECT_DIR / "testgen.yaml"  # projects.<id>.theme = the live storefront theme
 NVIDIA_API_BASE = "https://integrate.api.nvidia.com/v1"
@@ -35,6 +35,8 @@ MAX_TOOL_OUTPUT = 8000  # chars returned to the model per tool call
 MAX_ANSWER_TOKENS = 16384  # per model reply; whole-page test guides run past 4k tokens
 MAX_EMPTY_RETRIES = 2
 MAX_READ_LINES = 300
+
+TOKEN_USAGE = {"input": 0, "output": 0, "calls": 0}  # running totals of the investigation's LLM calls
 
 # Files that hold credentials: never searched, never read, never sent to the API.
 SECRET_GLOBS = ["!**/auth.json", "!**/.env*", "!app/etc/env.php", "!**/*.pem", "!**/*.key"]
@@ -101,6 +103,12 @@ Conditional elements (never drop them):
   lists every layout file that merges into it; read the theme's files fully. Include custom theme/module
   blocks (extra info rows, banners, badges), not only the standard Magento ones; conditional ones with
   "if exists".
+  
+SITE CONTEXT:-
+# Home Page
+- Contains Active owl carousel 
+- Featured Collections
+- Popular Products with tabs
 """
 
 # Per-mode extra investigation focus and final-answer format, appended to INVESTIGATION_PROMPT.
@@ -765,6 +773,10 @@ def ask(question: str, model: str | None = None, max_turns: int = 500,
             temperature=0.1,
             max_tokens=MAX_ANSWER_TOKENS,
         )
+        if resp.usage:
+            TOKEN_USAGE["input"] += resp.usage.prompt_tokens or 0
+            TOKEN_USAGE["output"] += resp.usage.completion_tokens or 0
+        TOKEN_USAGE["calls"] += 1
         choice = resp.choices[0]
         msg = choice.message
         if not msg.tool_calls:
@@ -839,6 +851,29 @@ def main() -> None:
     mode = args.mode or ("test" if args.checklist else "dev")
 
     console = Console()
+    try:
+        _run(args, mode, console)
+    finally:
+        _print_token_usage(console)
+
+
+def _print_token_usage(console: Console) -> None:
+    """Total input/output tokens of this run: the investigation, plus the checklist conversion if it ran."""
+    rows = [("investigation", TOKEN_USAGE)]
+    if gen := sys.modules.get("checklist.generate_from_kb"):  # loaded only when --checklist reached the conversion
+        rows.append(("checklist", gen.TOKEN_USAGE))
+    rows = [(name, u) for name, u in rows if u["calls"]]
+    if not rows:
+        return
+    console.rule("tokens")
+    for name, u in rows:
+        console.print(f"{name:<14} input {u['input']:>10,}  output {u['output']:>9,}  ({u['calls']} calls)")
+    if len(rows) > 1:
+        tin, tout = sum(u["input"] for _, u in rows), sum(u["output"] for _, u in rows)
+        console.print(f"{'total':<14} input {tin:>10,}  output {tout:>9,}")
+
+
+def _run(args: argparse.Namespace, mode: str, console: Console) -> None:
     answer = ask(" ".join(args.question), model=args.model, max_turns=args.max_turns,
                  include_vendor=not args.no_vendor, verbose=args.verbose, review=not args.no_review,
                  review_turns=args.review_turns, mode=mode, theme=args.theme)
