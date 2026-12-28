@@ -13,6 +13,7 @@ tools against data/raw/mycarspares/git_mirror until it can cite file:line eviden
 from __future__ import annotations
 
 import argparse
+import difflib
 import json
 import os
 import re
@@ -35,6 +36,7 @@ MAX_TOOL_OUTPUT = 8000  # chars returned to the model per tool call
 MAX_ANSWER_TOKENS = 16384  # per model reply; whole-page test guides run past 4k tokens
 MAX_EMPTY_RETRIES = 2
 MAX_READ_LINES = 300
+MAX_DIFF_LINES = 120  # diff_override: unified-diff lines shown before the selector summary
 
 TOKEN_USAGE = {"input": 0, "output": 0, "calls": 0}  # running totals of the investigation's LLM calls
 
@@ -75,6 +77,17 @@ How to investigate (do all that apply before answering):
 3. Verify, don't assume: never claim a template/class is used for a route without reading the layout
    or wiring that connects them. Read the file around each match before relying on it.
 4. Before answering, ask yourself which branches you have not opened yet, and open them.
+
+Work efficiently (thorough means covering the branches that can change the answer, not opening everything):
+- Start from the trigger: the element the user clicks or the page they open. Find its handler (onclick,
+  data-mage-init, x-magento-init, a Knockout binding, a form action) and follow it to the template/JS that runs.
+- When tool calls do not depend on each other, make them in the same turn (several rg_search calls, or
+  read_file on two files).
+- For "X is missing / not showing / stopped working" questions, call diff_override early on the template that
+  should render X: theme overrides often drop markup or add inline styles. A class the live theme's CSS still
+  styles but no used template outputs means its markup was removed.
+- Stop once the evidence settles the answer: the cause is in a file the site uses, you have read those lines,
+  and nothing you have seen contradicts it. Then check only the branches that could still change the answer.
 
 Which file the site really uses ({THEME_LINE}):
 - Magento renders the first match of: live theme -> its parent themes -> the module (app/code or vendor).
@@ -231,6 +244,25 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "diff_override",
+            "description": "What a theme override changed: unified diff of the copy the site uses against the copy it "
+                           "replaces (parent theme or module), plus CSS classes/ids the override dropped or added, and "
+                           "which dropped ones the live theme's CSS still styles. Use it when an element is missing or "
+                           "behaves differently than the module or parent theme would make it.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ref": {"type": "string", "description": (
+                        "Template or web file as for resolve_file: 'Magento_Search::form.mini.phtml', "
+                        "'Magento_Checkout/js/view/minicart', or a repo path of any copy of it.")},
+                },
+                "required": ["ref"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "resolve_file",
             "description": "Which file the live site really uses for a template, JS file, Knockout template or layout, "
                            "following Magento theme fallback (live theme -> parent themes -> module) and requirejs "
@@ -287,6 +319,7 @@ class ThemeResolver:
         self.chain = self._chain(self.theme) if self.theme else []
         self._status_cache: dict[str, str | None] = {}
         self._rjs: tuple[dict, dict] | None = None
+        self._css_cache: dict[str, str] | None = None
 
     # ---- repository scan -------------------------------------------------------------------------------------
     def _exists(self, rel: str) -> bool:
@@ -341,11 +374,19 @@ class ThemeResolver:
         rest = sorted((m, d) for m, d in self.modules.items() if m not in self.enabled)
         return listed + rest
 
-    def references(self, needle: str, globs: list[str]) -> list[str]:
-        """file:line hits of a fixed string (a template path or id) in code that could render it."""
-        roots = [d for d in ("app/code", "app/design", "vendor") if (self.root / d).is_dir()]
-        cmd = ["rg", "--no-ignore", "--no-heading", "--line-number", "--color", "never", "--fixed-strings",
+    def references(self, needle: str, globs: list[str], roots: list[str] | None = None,
+                   regex: bool = False) -> list[str]:
+        """file:line hits of a template path or id in code that could render it: a fixed string unless regex,
+        searched in roots (default: app/code, app/design and vendor)."""
+        if roots is None:
+            roots = ["app/code", "app/design", "vendor"]
+        roots = [d for d in roots if (self.root / d).is_dir()]
+        if not roots:
+            return []
+        cmd = ["rg", "--no-ignore", "--no-heading", "--line-number", "--color", "never",
                "--max-columns", "200", "--max-columns-preview"]
+        if not regex:
+            cmd.append("--fixed-strings")
         for g in globs:
             cmd += ["--glob", g]
         for g in SECRET_GLOBS + [f"!**/{d}/**" for d in FIXTURE_DIRS]:
@@ -363,8 +404,12 @@ class ThemeResolver:
         return "live theme " + " -> ".join(self.chain) + " -> module"
 
     # ---- fallback ------------------------------------------------------------------------------------------------
-    def candidates(self, kind: str, module: str, rel: str) -> list[str]:
-        """Existing copies of <module> <kind>/<rel> (kind: templates | web), in fallback order: first one is used."""
+    def candidates(self, kind: str, module: str | None, rel: str) -> list[str]:
+        """Existing copies of <module> <kind>/<rel> (kind: templates | web), in fallback order: first one is used.
+        kind 'theme-web' is a theme's own web/<rel> (js/custom.js, css/x.css): live theme -> parents -> lib/web."""
+        if kind == "theme-web":
+            paths = [f"{self.themes[t]['dir']}/web/{rel}" for t in self.chain] + [f"lib/web/{rel}"]
+            return [p for p in paths if self._exists(p)]
         paths = [f"{self.themes[t]['dir']}/{module}/{kind}/{rel}" for t in self.chain]
         if d := self.modules.get(module):
             paths += [f"{d}/view/frontend/{kind}/{rel}", f"{d}/view/base/{kind}/{rel}"]
@@ -395,6 +440,9 @@ class ThemeResolver:
                 parts = p[len(prefix):].split("/")
                 if len(parts) >= 3 and MODULE_NAME_RE.match(parts[0]) and parts[1] in ("templates", "web", "layout"):
                     return {"kind": parts[1], "module": parts[0], "rel": "/".join(parts[2:]), "theme": name,
+                            "area": "frontend"}
+                if len(parts) >= 2 and parts[0] == "web":  # the theme's own web/ (js/custom.js, css/...)
+                    return {"kind": "theme-web", "module": None, "rel": "/".join(parts[1:]), "theme": name,
                             "area": "frontend"}
                 return {"kind": "theme", "module": None, "rel": "/".join(parts), "theme": name, "area": "frontend"}
         best = None
@@ -493,9 +541,16 @@ class ThemeResolver:
             return "\n".join(head)
         info = self.identify(ref)
         if info is None:
+            if self.candidates("theme-web", None, ref.removeprefix("web/")):  # 'js/custom.js' as a layout loads it
+                return self._resolve_theme_web(ref.removeprefix("web/"), head)
             raise ToolError(f"'{ref}' is not a storefront template, web or layout file of a module or theme")
         if info["kind"] == "layout":
             return self._resolve_layout(info["rel"].rsplit("/", 1)[-1].removesuffix(".xml"), head)
+        if info["kind"] == "theme-web":
+            if info["theme"] not in self.chain:
+                return "\n".join(head + [f"web file of {info['theme']} (NOT the live theme or its parent: not used): "
+                                         f"{ref}"])
+            return self._resolve_theme_web(info["rel"], head)
         if info["kind"] == "theme":
             used = "" if info["theme"] in self.chain else " (NOT the live theme or its parent: not used)"
             return "\n".join(head + [f"theme-level file of {info['theme']}{used}: {ref}"])
@@ -525,6 +580,9 @@ class ThemeResolver:
             if len(found) > 1:
                 out.append("overridden (not used):")
                 out += [f"  - {p}" for p in found[1:]]
+                removed, added = self._line_delta(found[1], found[0])
+                out.append(f"the active copy differs from {found[1]}: -{removed}/+{added} lines "
+                           f"(diff_override shows what changed)")
             out += self._reference_lines(kind, module, rel)
         other = [f"{info['dir']}/{module}/{kind}/{rel}" for t, info in self.themes.items() if t not in self.chain]
         other = [p for p in other if self._exists(p)]
@@ -535,15 +593,184 @@ class ThemeResolver:
             out += self.js_notes(js_id or f"{module}/{rel[:-3]}")
         return "\n".join(out)
 
+    def _resolve_theme_web(self, rel: str, head: list[str]) -> str:
+        """A theme's own web/<rel> (not under a module folder): live theme -> parent themes -> lib/web."""
+        out = head + [f"theme web file web/{rel} (loaded by layout <script src>/<css src> or requirejs)"]
+        found = self.candidates("theme-web", None, rel)
+        if not found:
+            return "\n".join(out + ["no such file in the live theme chain or lib/web"])
+        out.append(f"ACTIVE COPY (what the site loads): {found[0]}")
+        if len(found) > 1:
+            out.append("overridden (not used):")
+            out += [f"  - {p}" for p in found[1:]]
+            removed, added = self._line_delta(found[1], found[0])
+            out.append(f"the active copy differs from {found[1]}: -{removed}/+{added} lines "
+                       f"(diff_override shows what changed)")
+        stem = rel[:-3] if rel.endswith(".js") else rel
+        hits = self.references(rf"""['"]{re.escape(stem)}(\.js)?['"]""", ["*.xml", "*.phtml", "*.js"],
+                               roots=[self.themes[t]["dir"] for t in self.chain] + ["app/code"], regex=True)
+        live = [h for h in hits if not self.status(h.split(":", 1)[0])]
+        if live:
+            more = f" (+{len(live) - 6} more)" if len(live) > 6 else ""
+            out += [f"loaded by ('{rel}'){more}:"] + [f"  - {h}" for h in live[:6]]
+        return "\n".join(out)
+
+    # ---- override diff -------------------------------------------------------------------------------------------
+    def _lines(self, rel_path: str) -> list[str]:
+        return (self.root / rel_path).read_text(errors="replace").splitlines()
+
+    def _line_delta(self, old: str, new: str) -> tuple[int, int]:
+        """(lines removed, lines added) going from file old to file new."""
+        ops = difflib.SequenceMatcher(None, self._lines(old), self._lines(new), autojunk=False).get_opcodes()
+        removed = sum(i2 - i1 for tag, i1, i2, _, _ in ops if tag in ("replace", "delete"))
+        added = sum(j2 - j1 for tag, _, _, j1, j2 in ops if tag in ("replace", "insert"))
+        return removed, added
+
+    def _locate(self, ref: str) -> tuple[str, str, str]:
+        """(kind, module, rel) of a template / web file reference in any form resolve() accepts."""
+        ref = (ref or "").strip()
+        if not ref:
+            raise ToolError("ref is empty")
+        if "::" in ref:
+            module, rest = ref.split("::", 1)
+        elif (info := self.identify(ref)) is not None:
+            if info["kind"] == "layout":
+                raise ToolError(f"'{ref}' is a layout file: layouts merge rather than replace, use resolve_file")
+            if info["kind"] not in ("templates", "web", "theme-web"):
+                raise ToolError(f"'{ref}' is a theme-level file with no fallback copy to compare")
+            return info["kind"], info["module"], info["rel"]
+        elif self.candidates("theme-web", None, ref.removeprefix("web/")):  # 'js/custom.js' as a layout loads it
+            return "theme-web", None, ref.removeprefix("web/")
+        elif "/" in ref and MODULE_NAME_RE.match(ref.split("/", 1)[0]):
+            module, rest = ref.split("/", 1)
+            rest = self._strip_view_prefix(rest)
+            if not rest.startswith(("templates/", "web/")) and not rest.endswith(".phtml") \
+                    and "." not in rest.rsplit("/", 1)[-1]:  # a JS or Knockout template id
+                js, ko = f"{rest}.js", f"template/{rest}.html"
+                ko_only = self.candidates("web", module, ko) and not self.candidates("web", module, js)
+                return "web", module, ko if ko_only else js
+        else:
+            raise ToolError(f"'{ref}' is not a template or web file of a module or theme")
+        rest = self._strip_view_prefix(rest)
+        if rest.startswith("layout/") or rest.endswith(".xml"):
+            raise ToolError(f"'{ref}' is a layout file: layouts merge rather than replace, use resolve_file")
+        for kind in ("templates", "web"):
+            if rest.startswith(kind + "/"):
+                return kind, module, rest[len(kind) + 1:]
+        return ("templates" if rest.endswith(".phtml") else "web"), module, rest
+
+    @staticmethod
+    def _markup_selectors(text: str) -> set[str]:
+        """'.class' and '#id' tokens from class/id attributes, with PHP tags blanked so conditional classes count."""
+        text = re.sub(r"<\?(?:php|=)?.*?\?>", " ", text, flags=re.DOTALL)
+        out = set()
+        for attr, value in re.findall(r"""\b(class|id)\s*=\s*["']([^"']*)["']""", text):
+            for token in value.split():
+                if re.fullmatch(r"[A-Za-z_][\w-]*", token):
+                    out.add(("." if attr == "class" else "#") + token)
+        return out
+
+    def _theme_css_selectors(self) -> dict[str, str]:
+        """'.class' / '#id' -> first 'file:line' styling it in the live theme chain's .less/.css files."""
+        if self._css_cache is not None:
+            return self._css_cache
+        found: dict[str, str] = {}
+        for t in self.chain:  # live theme first, so its own stylesheet is the one cited
+            cmd = ["rg", "--no-ignore", "--no-heading", "--line-number", "--color", "never", "--only-matching",
+                   "--sort", "path", "--glob", "*.{less,css}", "--glob", "!**/*.min.css",
+                   "-e", r"[.#][A-Za-z_][\w-]*", "--", self.themes[t]["dir"]]
+            try:
+                proc = subprocess.run(cmd, cwd=self.root, capture_output=True, text=True, timeout=60)
+            except subprocess.TimeoutExpired:
+                continue
+            for line in proc.stdout.splitlines():
+                path, num, token = line.rsplit(":", 2)
+                found.setdefault(token, f"{path}:{num}")
+        self._css_cache = found
+        return found
+
+    def _orphans(self, selectors: list[str], exclude: set[str]) -> list[str]:
+        """The selectors whose name no used template, Knockout template, JS or layout file outputs (files in
+        exclude, such as the copies being compared, do not count)."""
+        if not selectors:
+            return []
+        names = {s[1:] for s in selectors}
+        roots = [d for d in ("app/code", "app/design", "vendor") if (self.root / d).is_dir()]
+        cmd = ["rg", "--no-ignore", "--no-heading", "--color", "never", "--only-matching", "--fixed-strings",
+               "--glob", "*.{phtml,html,js,xml}", "--glob", "!**/*.min.js"]
+        for g in SECRET_GLOBS + NOISE_GLOBS + [f"!**/{d}/**" for d in FIXTURE_DIRS]:
+            cmd += ["--glob", g]
+        for n in sorted(names):
+            cmd += ["-e", n]
+        try:
+            proc = subprocess.run(cmd + ["--", *roots], cwd=self.root, capture_output=True, text=True, timeout=90)
+        except subprocess.TimeoutExpired:
+            return []
+        used = set()
+        for line in proc.stdout.splitlines():
+            path, _, token = line.rpartition(":")
+            if token in names and path not in exclude and not self.status(path):
+                used.add(token)
+        return [s for s in selectors if s[1:] not in used]
+
+    def diff_override(self, ref: str) -> str:
+        kind, module, rel = self._locate(ref)
+        found = self.candidates(kind, module, rel)
+        out = [self.chain_text(), f"theme web file web/{rel}" if kind == "theme-web" else f"{module} {kind}/{rel}"]
+        if not found:
+            return "\n".join(out + ["no such file in the live theme chain or the module"])
+        if len(found) == 1:
+            return "\n".join(out + [f"not an override: {found[0]} is the only copy in the live theme chain and the "
+                                    f"module, so there is nothing it replaces"])
+        active, base = found[0], found[1]
+        old, new = self._lines(base), self._lines(active)
+        removed, added = self._line_delta(base, active)
+        out.append(f"ACTIVE COPY {active} replaces {base}: -{removed}/+{added} lines")
+        if not removed and not added:
+            return "\n".join(out + ["the two copies are identical"])
+
+        dropped = sorted(self._markup_selectors("\n".join(old)) - self._markup_selectors("\n".join(new)))
+        gained = sorted(self._markup_selectors("\n".join(new)) - self._markup_selectors("\n".join(old)))
+        css = self._theme_css_selectors()
+        if dropped:
+            out.append(f"classes/ids the override DROPPED: {' '.join(dropped)}")
+            orphans = self._orphans([s for s in dropped if s in css], exclude=set(found))
+            if orphans:
+                out.append("dropped, still styled by the theme's CSS, and output by no other used file "
+                           "(the element is gone from the page):")
+                out += [f"  - {s} ({css[s]})" for s in orphans]
+        if gained:
+            out.append(f"classes/ids the override added: {' '.join(gained)}")
+
+        diff = list(difflib.unified_diff(old, new, fromfile=base, tofile=active, n=1, lineterm=""))
+        out.append("")
+        out += [line[:300] for line in diff[:MAX_DIFF_LINES]]
+        if len(diff) > MAX_DIFF_LINES:
+            out.append(f"... {len(diff) - MAX_DIFF_LINES} more diff lines: read_file the two copies for the rest")
+        return "\n".join(out)
+
     def _reference_lines(self, kind: str, module: str, rel: str) -> list[str]:
         """Who references a template / Knockout template; warns when nothing in use does."""
         if kind == "templates":
-            needle, globs = rel, ["*.xml", "*.php", "*.phtml"]
+            # 'Module::rel' anywhere. A bare 'rel' resolves against the block class's own module, so it counts only
+            # inside the module itself (and its theme override folders), or on a line that names one of the
+            # module's classes (CMS content: {{block class="Vendor\Module\Block\X" template="rel"}}). A bare name
+            # counted everywhere matches unrelated modules' files of the same name (sidebar.phtml, head.phtml).
+            globs = ["*.xml", "*.php", "*.phtml"]
+            needle = f"{module}::{rel}"
+            own = [self.modules[module] + "/"] if module in self.modules else []
+            own += [f"{self.themes[t]['dir']}/{module}/" for t in self.chain]
+            namespace = module.replace("_", "\\") + "\\"
+            hits = self.references(needle, globs)
+            hits += [h for h in self.references(rf"""['"]{re.escape(rel)}['"]""", globs, regex=True)
+                     if h.startswith(tuple(own)) or namespace in h.split(":", 2)[-1].replace("\\\\", "\\")]
+            hits = list(dict.fromkeys(hits))
+            needle = f"{needle}' or '{rel}"  # printed as ('Module::rel' or 'rel')
         elif kind == "web" and rel.startswith("template/") and rel.endswith(".html"):
             needle, globs = f"{module}/{rel[len('template/'):-len('.html')]}", ["*.js", "*.xml", "*.phtml", "*.html"]
+            hits = self.references(needle, globs)
         else:
             return []
-        hits = self.references(needle, globs)
         live = [h for h in hits if not self.status(h.split(":", 1)[0])]
         if not live:
             dead = f" (only in unused files: {', '.join(h.split(':', 1)[0] for h in hits[:3])})" if hits else ""
@@ -577,7 +804,7 @@ class ThemeResolver:
                 note = f"module {info['module']} is disabled in app/etc/config.php"
             elif info["theme"] and self.chain and info["theme"] not in self.chain:
                 note = f"theme {info['theme']} is not the live theme {self.theme} or its parent"
-            elif info["kind"] in ("templates", "web"):
+            elif info["kind"] in ("templates", "web", "theme-web"):
                 found = self.candidates(info["kind"], info["module"], info["rel"])
                 if found and found[0] != path:
                     note = f"overridden; the site uses {found[0]}"
@@ -630,6 +857,13 @@ class CodeTools:
         if SECRET_NAME_RE.search(ref):
             raise ToolError("access to credential file is blocked")
         return self.resolver.resolve(ref)
+
+    def diff_override(self, ref: str) -> str:
+        if not self.resolver:
+            raise ToolError("resolver not available")
+        if SECRET_NAME_RE.search(ref):
+            raise ToolError("access to credential file is blocked")
+        return self.resolver.diff_override(ref)
 
     def _resolve(self, rel: str | None) -> Path:
         target = (self.root / (rel or ".").lstrip("/")).resolve()
@@ -705,7 +939,7 @@ class CodeTools:
         try:
             args = json.loads(raw_args or "{}")
             fn = {"rg_search": self.rg_search, "read_file": self.read_file, "list_dir": self.list_dir,
-                  "resolve_file": self.resolve_file}.get(name)
+                  "resolve_file": self.resolve_file, "diff_override": self.diff_override}.get(name)
             if fn is None:
                 raise ToolError(f"unknown tool: {name}")
             out = fn(**args)
